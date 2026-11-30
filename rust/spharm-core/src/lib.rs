@@ -37,8 +37,8 @@ use spharm_math::GridType;
 use crate::engine::{compute_tile_size, FullGridEngine, TypedTables, VectorMode};
 use crate::reduced::{ReducedEngine, TypedReducedBasis};
 use crate::spectral::{
-    apply_invlap_batch, apply_lap_batch, apply_multsmoothfact_batch, eval_specintrp,
-    nmdim_from_ntrunc, ntrunc_from_nmdim,
+    apply_invlap_batch, apply_invlap_inplace, apply_lap_batch, apply_multsmoothfact_batch,
+    eval_specintrp, nmdim_from_ntrunc, ntrunc_from_nmdim,
 };
 
 /// Run `f`, releasing the Python GIL around it when `detach` is true.
@@ -1092,17 +1092,15 @@ impl RustSpharmCore {
 
         if nt > 0 {
             maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
-                // Four spectral work buffers per field (vrt, div, psispec, chispec); choose how many fields to process per tile.
-                let per_field_bytes = 4 * nmdim * std::mem::size_of::<Complex<T>>();
+                // Two spectral work buffers per field (vrt -> psispec, div -> chispec in place).
+                let per_field_bytes = 2 * nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
                 let mut vrt = vec![T::complex_zero(); tile_max * nmdim];
                 let mut div = vec![T::complex_zero(); tile_max * nmdim];
-                let mut psispec = vec![T::complex_zero(); tile_max * nmdim];
-                let mut chispec = vec![T::complex_zero(); tile_max * nmdim];
 
                 for start in (0..nt).step_by(tile_max) {
                     let t = (nt - start).min(tile_max);
-                    // Per tile: (1) vorticity and divergence spectra of (u, v); (2) inverse Laplacian with rsphere of each (psi = invlap(vrt), chi = invlap(div), invlap.f); (3) synthesise psi and chi on the grid.
+                    // Per tile: (1) vorticity and divergence spectra of (u, v); (2) inverse Laplacian in place; (3) paired synthesis of psi and chi.
                     let u_sub = u.slice(s![start..start + t, .., ..]);
                     let v_sub = v.slice(s![start..start + t, .., ..]);
                     self.engine.getvrtdivspec(
@@ -1114,33 +1112,15 @@ impl RustSpharmCore {
                         south_to_north,
                         VectorMode::VrtDiv,
                     );
-                    apply_invlap_batch(
-                        &vrt[..t * nmdim],
-                        &mut psispec[..t * nmdim],
-                        t,
-                        nmdim,
-                        ntrunc,
-                        rsphere,
-                    );
-                    apply_invlap_batch(
-                        &div[..t * nmdim],
-                        &mut chispec[..t * nmdim],
-                        t,
-                        nmdim,
-                        ntrunc,
-                        rsphere,
-                    );
-                    let psi_v = ArrayView2::from_shape((t, nmdim), &psispec[..t * nmdim]).unwrap();
-                    let chi_v = ArrayView2::from_shape((t, nmdim), &chispec[..t * nmdim]).unwrap();
-                    self.engine.spectogrd(
+                    apply_invlap_inplace(&mut vrt[..t * nmdim], t, nmdim, ntrunc, rsphere);
+                    apply_invlap_inplace(&mut div[..t * nmdim], t, nmdim, ntrunc, rsphere);
+                    let psi_v = ArrayView2::from_shape((t, nmdim), &vrt[..t * nmdim]).unwrap();
+                    let chi_v = ArrayView2::from_shape((t, nmdim), &div[..t * nmdim]).unwrap();
+                    self.engine.spectogrd_pair(
                         &psi_v,
-                        ntrunc,
-                        &mut psi[start * plane..(start + t) * plane],
-                        south_to_north,
-                    );
-                    self.engine.spectogrd(
                         &chi_v,
                         ntrunc,
+                        &mut psi[start * plane..(start + t) * plane],
                         &mut chi[start * plane..(start + t) * plane],
                         south_to_north,
                     );
