@@ -116,6 +116,7 @@ jobs:
         id: py
         shell: bash
         run: |
+          shopt -s nullglob
           if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
             VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
           else
@@ -123,12 +124,19 @@ jobs:
           fi
           interps=""
           for v in $VERS; do
-            p=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -path "*/${v}.*/*/bin/python${v}" \( -type f -o -type l \) ! -name "*t" 2>/dev/null | sort -V | tail -n 1)
-            if [ -z "$p" ]; then
+            matches=("$RUNNER_TOOL_CACHE"/Python/${v}.*/*/bin/python${v})
+            found=""
+            for p in "${matches[@]}"; do
+              if [ -x "$p" ]; then
+                found="$p"
+              fi
+            done
+            if [ -z "$found" ]; then
               echo "Missing Python $v under $RUNNER_TOOL_CACHE/Python" >&2
+              ls -la "$RUNNER_TOOL_CACHE/Python" >&2 || true
               exit 1
             fi
-            interps="$interps $p"
+            interps="$interps $found"
           done
           interps="$(echo "$interps" | xargs)"
           echo "Resolved interpreters: $interps"
@@ -149,7 +157,10 @@ jobs:
         run: |
           ls -lh dist/*.whl
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            PY312=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -path "*/3.12.*/*/bin/python3.12" \( -type f -o -type l \) ! -name "*t" 2>/dev/null | sort -V | tail -n 1)
+            shopt -s nullglob
+            matches=("$RUNNER_TOOL_CACHE"/Python/3.12.*/*/bin/python3.12)
+            PY312="${matches[${#matches[@]}-1]}"
+            test -x "$PY312"
             "$PY312" -m pip install --upgrade pip numpy
             WHL=$(find dist -name '*-cp312-*arm64.whl' | head -n 1)
             "$PY312" -m pip install --no-deps "$WHL"
