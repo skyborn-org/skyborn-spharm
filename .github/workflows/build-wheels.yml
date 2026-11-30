@@ -116,9 +116,22 @@ jobs:
         id: py
         shell: bash
         run: |
-          interps=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -type f -name "python3" ! -name "*t" 2>/dev/null | sort -V | tr '\n' ' ')
+          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
+            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+          else
+            VERS="3.12"
+          fi
+          interps=""
+          for v in $VERS; do
+            p=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -path "*/${v}.*/*/bin/python${v}" \( -type f -o -type l \) ! -name "*t" 2>/dev/null | sort -V | tail -n 1)
+            if [ -z "$p" ]; then
+              echo "Missing Python $v under $RUNNER_TOOL_CACHE/Python" >&2
+              exit 1
+            fi
+            interps="$interps $p"
+          done
+          interps="$(echo "$interps" | xargs)"
           echo "Resolved interpreters: $interps"
-          test -n "$interps"
           echo "interps=$interps" >> "$GITHUB_OUTPUT"
 
       - name: Build wheels with maturin-action
@@ -136,7 +149,7 @@ jobs:
         run: |
           ls -lh dist/*.whl
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-            PY312=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -path '*3.12*' -name 'python3' ! -name '*t' | head -n 1)
+            PY312=$(find "$RUNNER_TOOL_CACHE/Python" -maxdepth 4 -path "*/3.12.*/*/bin/python3.12" \( -type f -o -type l \) ! -name "*t" 2>/dev/null | sort -V | tail -n 1)
             "$PY312" -m pip install --upgrade pip numpy
             WHL=$(find dist -name '*-cp312-*arm64.whl' | head -n 1)
             "$PY312" -m pip install --no-deps "$WHL"
@@ -195,9 +208,15 @@ jobs:
         id: py
         shell: pwsh
         run: |
-          $interps = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\*\x64\python.exe" | Sort-Object FullName | ForEach-Object { $_.FullName }) -join ' '
+          $vers = if ($env:FULL_MATRIX -eq 'true') { @('3.9','3.10','3.11','3.12','3.13','3.14','3.15') } else { @('3.12') }
+          $list = @()
+          foreach ($v in $vers) {
+            $p = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\$v.*\x64\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+            if (-not $p) { throw "Missing Python $v under $env:RUNNER_TOOL_CACHE\Python" }
+            $list += $p
+          }
+          $interps = $list -join ' '
           Write-Host "Resolved interpreters: $interps"
-          if (-not $interps) { throw "No Python interpreters found" }
           "interps=$interps" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Build wheels with maturin-action

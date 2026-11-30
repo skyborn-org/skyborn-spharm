@@ -29,8 +29,20 @@ jobs:
     name: Rust Unit Tests & Doc Check
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
 
     steps:
+      - name: Select test matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"macos-15","python-version":"3.12"},{"os":"macos-15","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -50,28 +62,11 @@ jobs:
   test:
     name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
     needs: [rust-check]
-    if: ${{ !matrix.main_only || github.event_name != 'pull_request' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            python-version: "3.10"
-            main_only: false
-          - os: ubuntu-latest
-            python-version: "3.12"
-            main_only: false
-          - os: ubuntu-latest
-            python-version: "3.15"
-            main_only: false
-          - os: macos-15
-            python-version: "3.12"
-            main_only: true
-          - os: macos-15
-            python-version: "3.15"
-            main_only: true
+      matrix: ${{ fromJSON(needs.rust-check.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
