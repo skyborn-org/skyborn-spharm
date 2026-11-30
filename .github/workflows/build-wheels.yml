@@ -5,7 +5,17 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "fortran_ref/**"
+      - "LICENSE*"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Build full cp39-cp315 matrix (otherwise cp312 smoke test)"
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -16,91 +26,243 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  FULL_MATRIX: ${{ github.event_name == 'push' || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) }}
+
 jobs:
-  build_wheels:
-    name: Build wheel ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-    runs-on: ${{ matrix.buildplat[0] }}
-    strategy:
-      fail-fast: false
-      matrix:
-        buildplat:
-          - [ubuntu-latest, manylinux_x86_64]
-          - [ubuntu-latest, manylinux2014_x86_64]
-          - [macos-15-intel, macosx_x86_64]
-          - [macos-15, macosx_arm64]
-          - [windows-2022, win_amd64]
-        python: ["cp39", "cp310", "cp311", "cp312", "cp313", "cp314", "cp315"]
+  build_linux:
+    name: Build Linux wheels (manylinux2014 x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain (macOS / Windows)
-        if: ${{ !startsWith(matrix.buildplat[1], 'manylinux') }}
-        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.buildplat[1] == 'macosx_x86_64' && 'x86_64-apple-darwin' || '' }}
+          persist-credentials: false
 
-      - name: Build wheels (Windows)
-        if: matrix.buildplat[1] == 'win_amd64'
-        uses: pypa/cibuildwheel@v4.3.5
-        with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          CIBW_SKIP: "*-win32 *-musllinux*"
-          CIBW_TEST_COMMAND: python -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; print('skyborn-spharm ok')"
+      - name: Select Python interpreters
+        id: py
+        shell: bash
+        run: |
+          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
+            echo "interps=python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15" >> "$GITHUB_OUTPUT"
+          else
+            echo "interps=python3.12" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Build wheels (macOS)
-        if: startsWith(matrix.buildplat[1], 'macosx')
-        uses: pypa/cibuildwheel@v4.3.5
+      - name: Build wheels with maturin-action
+        uses: PyO3/maturin-action@v1
         with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          CIBW_SKIP: "*-win32 *-musllinux*"
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-          CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET="11.0"
-          CIBW_TEST_COMMAND: python -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; print('skyborn-spharm ok')"
+          command: build
+          manylinux: "2014"
+          cache: kache
+          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
 
-      - name: Build wheels (Linux manylinux_2_28)
-        if: matrix.buildplat[1] == 'manylinux_x86_64'
-        uses: pypa/cibuildwheel@v4.3.5
+      - uses: actions/setup-python@v6
         with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          CIBW_SKIP: "*-win32 *-musllinux*"
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_BEFORE_ALL_LINUX: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          CIBW_ENVIRONMENT_LINUX: PATH="/root/.cargo/bin:$PATH"
-          CIBW_TEST_COMMAND: python -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; print('skyborn-spharm ok')"
+          python-version: "3.12"
 
-      # glibc 2.17 wheels: required by CentOS 7 / RHEL 7 HPC nodes (e.g. gdou_sugon).
-      - name: Build wheels (Linux manylinux2014)
-        if: matrix.buildplat[1] == 'manylinux2014_x86_64'
-        uses: pypa/cibuildwheel@v4.3.5
-        with:
-          output-dir: wheelhouse
-        env:
-          CIBW_BUILD: ${{ matrix.python }}-manylinux_x86_64
-          CIBW_SKIP: "*-win32 *-musllinux*"
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
-          CIBW_BEFORE_ALL_LINUX: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-          CIBW_ENVIRONMENT_LINUX: PATH="/root/.cargo/bin:$PATH"
-          CIBW_TEST_SKIP: "*"
+      - name: Smoke test Linux wheel
+        run: |
+          python -m pip install --upgrade pip numpy
+          WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
+          echo "Testing $WHL"
+          pip install --no-deps "$WHL"
+          python -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; import numpy as np; s = SpharmTransform(36, 19); g = np.ones((19, 36)); assert np.allclose(s.spectogrd(s.grdtospec(g)), g); print('linux wheel ok')"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.python }}-${{ matrix.buildplat[1] }}
-          path: ./wheelhouse/*.whl
+          name: wheels-linux
+          path: dist/*.whl
 
-  build_sdist:
-    runs-on: ubuntu-latest
+  build_macos:
+    name: Build macOS wheels (${{ matrix.target }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Python 3.12 (PR smoke)
+        if: ${{ env.FULL_MATRIX != 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Setup Python 3.9-3.15 (Full matrix)
+        if: ${{ env.FULL_MATRIX == 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.9
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
+
+      - name: Resolve Python interpreter paths
+        id: py
+        shell: bash
+        run: |
+          shopt -s nullglob
+          if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
+            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+          else
+            VERS="3.12"
+          fi
+          interps=""
+          for v in $VERS; do
+            matches=("$RUNNER_TOOL_CACHE"/Python/${v}.*/*/bin/python${v})
+            found=""
+            for p in "${matches[@]}"; do
+              if [ -x "$p" ]; then
+                found="$p"
+              fi
+            done
+            if [ -z "$found" ]; then
+              echo "Missing Python $v under $RUNNER_TOOL_CACHE/Python" >&2
+              ls -la "$RUNNER_TOOL_CACHE/Python" >&2 || true
+              exit 1
+            fi
+            interps="$interps $found"
+          done
+          interps="$(echo "$interps" | xargs)"
+          echo "Resolved interpreters: $interps"
+          echo "interps=$interps" >> "$GITHUB_OUTPUT"
+
+      - name: Build wheels with maturin-action
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          cache: kache
+          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+
+      - name: Verify macOS wheels
+        shell: bash
+        run: |
+          ls -lh dist/*.whl
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            shopt -s nullglob
+            matches=("$RUNNER_TOOL_CACHE"/Python/3.12.*/*/bin/python3.12)
+            PY312="${matches[${#matches[@]}-1]}"
+            test -x "$PY312"
+            "$PY312" -m pip install --upgrade pip numpy
+            WHL=$(find dist -name '*-cp312-*arm64.whl' | head -n 1)
+            "$PY312" -m pip install --no-deps "$WHL"
+            "$PY312" -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; print('macos arm64 wheel ok')"
+          else
+            WHL=$(find dist -name '*-cp312-*x86_64.whl' | head -n 1)
+            test -f "$WHL"
+            python3 -B -c "
+          import zipfile, glob
+          w = glob.glob('dist/*x86_64.whl')
+          assert w, 'Missing x86_64 wheel'
+          with zipfile.ZipFile(w[0]) as zf:
+              sos = [n for n in zf.namelist() if n.endswith('.so')]
+          assert sos, 'Missing compiled extension'
+          print('Verified cross-compiled x86_64 wheels:', len(w))
+          "
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist/*.whl
+
+  build_windows:
+    name: Build Windows wheels (win_amd64)
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12 (PR smoke)
+        if: ${{ env.FULL_MATRIX != 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Setup Python 3.9-3.15 (Full matrix)
+        if: ${{ env.FULL_MATRIX == 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.9
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
+
+      - name: Resolve Python interpreter paths
+        id: py
+        shell: pwsh
+        run: |
+          $vers = if ($env:FULL_MATRIX -eq 'true') { @('3.9','3.10','3.11','3.12','3.13','3.14','3.15') } else { @('3.12') }
+          $list = @()
+          foreach ($v in $vers) {
+            $p = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\$v.*\x64\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+            if (-not $p) { throw "Missing Python $v under $env:RUNNER_TOOL_CACHE\Python" }
+            $list += $p
+          }
+          $interps = $list -join ' '
+          Write-Host "Resolved interpreters: $interps"
+          "interps=$interps" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build wheels with maturin-action
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: x86_64-pc-windows-msvc
+          cache: kache
+          args: --release --out dist --compatibility pypi -i ${{ steps.py.outputs.interps }}
+
+      - name: Smoke test Windows wheel
+        shell: pwsh
+        run: |
+          $py312 = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\3.12.*\x64\python.exe" | Select-Object -First 1).FullName
+          & $py312 -m pip install --upgrade pip numpy
+          $whl = (Get-ChildItem dist\*-cp312-*win_amd64.whl | Select-Object -First 1).FullName
+          & $py312 -m pip install --no-deps $whl
+          & $py312 -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap; print('windows wheel ok')"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows
+          path: dist/*.whl
+
+  build_sdist:
+    name: Build source distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - run: |
           python -m pip install --upgrade pip build
           python -m build --sdist
@@ -111,17 +273,20 @@ jobs:
 
   publish:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
-    needs: [build_wheels, build_sdist]
+    needs: [build_linux, build_macos, build_windows, build_sdist]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: "wheel-*"
+          pattern: "wheels-*"
           path: dist-artifacts/wheels
           merge-multiple: true
       - uses: actions/download-artifact@v8

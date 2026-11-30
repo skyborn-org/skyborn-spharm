@@ -2,33 +2,85 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "fortran_ref/**"
+      - "LICENSE*"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "fortran_ref/**"
+      - "LICENSE*"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
+  rust-check:
+    name: Rust Unit Tests & Doc Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+
+    steps:
+      - name: Select test matrix
+        id: set-matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"macos-15","python-version":"3.12"},{"os":"macos-15","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --release --workspace
+
+      - name: Check Rust documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
   test:
     name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    needs: [rust-check]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-        python-version: ["3.10", "3.12", "3.15"]
+      matrix: ${{ fromJSON(needs.rust-check.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Run Rust unit tests
-        if: runner.os == 'Linux' && matrix.python-version == '3.12'
-        run: cargo test --release --manifest-path rust/spharm-core/Cargo.toml
+          cache: pip
 
       - name: Install dependencies and build
         run: |
