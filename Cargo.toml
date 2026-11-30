@@ -2,6 +2,7 @@
 members = [
     "rust/spharm-math",
     "rust/spharm-core",
+    "rust/skyborn-gridfill",
 ]
 resolver = "2"
 
