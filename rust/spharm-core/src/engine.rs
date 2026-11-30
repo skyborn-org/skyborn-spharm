@@ -112,6 +112,39 @@ pub trait FaerGemmFloat: ShtFloat + SpharmFloat {
         rhs: &[Self],
         j0: usize,
     );
+
+    /// Matrix product for synthesis skipping the first `j0` latitude rows:
+    /// `dst[j0..stride, :] (=|+=) P^T[j0..stride, :] * rhs` where `p_blk` is row-major
+    /// `(k_dim, stride)` (so `P^T` is column-major `(stride, k_dim)`), `rhs` is row-major
+    /// `(k_dim, ncols)`, and `dst` is row-major `(stride, ncols)`. Rows `0..j0` of `dst` are
+    /// untouched; if `j0 >= stride` or `k_dim == 0`, rows `j0..stride` are zero-filled only for
+    /// `Accum::Replace`.
+    #[allow(clippy::too_many_arguments)]
+    fn faer_gemm_subrows_t(
+        dst: &mut [Self],
+        stride: usize,
+        ncols: usize,
+        accum: Accum,
+        p_blk: &[Self],
+        k_dim: usize,
+        rhs: &[Self],
+        j0: usize,
+    );
+
+    /// Matrix product writing into a column slice `dst[:, dst_col_offset..dst_col_offset + rhs_ncols]`
+    /// of a row-major `(dst_nrows, dst_total_ncols)` matrix `dst`.
+    #[allow(clippy::too_many_arguments)]
+    fn faer_gemm_dst_subcols(
+        dst: &mut [Self],
+        dst_nrows: usize,
+        dst_total_ncols: usize,
+        dst_col_offset: usize,
+        accum: Accum,
+        p_blk: &[Self],
+        k_dim: usize,
+        rhs: &[Self],
+        rhs_ncols: usize,
+    );
 }
 
 // Implements `FaerGemmFloat` for a concrete float type using `faer::linalg::matmul::matmul` (sequential).
@@ -185,19 +218,93 @@ macro_rules! impl_faer_gemm {
                     return;
                 }
                 let active = stride.saturating_sub(j0);
-                if active == 0 {
-                    if matches!(accum, Accum::Replace) {
+                if active == 0 || nrows == 0 || ncols == 0 {
+                    if matches!(accum, Accum::Replace) && nrows > 0 && ncols > 0 {
                         dst[..nrows * ncols].fill(Self::ZERO);
                     }
                     return;
                 }
-                let p_mat = MatRef::from_row_major_slice(p_blk, nrows, stride);
+                let p_mat = MatRef::from_row_major_slice(&p_blk[..nrows * stride], nrows, stride);
                 let p_sub = p_mat.subcols(j0, active);
-                let r_mat = MatRef::from_row_major_slice(rhs, stride, ncols);
+                let r_mat = MatRef::from_row_major_slice(&rhs[..stride * ncols], stride, ncols);
                 let r_sub = r_mat.subrows(j0, active);
                 let d_mat =
                     MatMut::from_row_major_slice_mut(&mut dst[..nrows * ncols], nrows, ncols);
                 matmul(d_mat, accum, p_sub, r_sub, 1.0 as $ty, Par::Seq);
+            }
+
+            #[inline]
+            fn faer_gemm_subrows_t(
+                dst: &mut [Self],
+                stride: usize,
+                ncols: usize,
+                accum: Accum,
+                p_blk: &[Self],
+                k_dim: usize,
+                rhs: &[Self],
+                j0: usize,
+            ) {
+                if j0 == 0 {
+                    Self::faer_gemm(
+                        dst,
+                        stride,
+                        ncols,
+                        accum,
+                        p_blk,
+                        stride,
+                        k_dim,
+                        false,
+                        rhs,
+                        k_dim,
+                        ncols,
+                    );
+                    return;
+                }
+                let active = stride.saturating_sub(j0);
+                if active == 0 || k_dim == 0 || ncols == 0 {
+                    if matches!(accum, Accum::Replace) && active > 0 && ncols > 0 {
+                        dst[j0 * ncols..stride * ncols].fill(Self::ZERO);
+                    }
+                    return;
+                }
+                let p_mat =
+                    MatRef::from_column_major_slice(&p_blk[..k_dim * stride], stride, k_dim);
+                let p_sub = p_mat.subrows(j0, active);
+                let r_mat = MatRef::from_row_major_slice(&rhs[..k_dim * ncols], k_dim, ncols);
+                let d_mat = MatMut::from_row_major_slice_mut(
+                    &mut dst[j0 * ncols..stride * ncols],
+                    active,
+                    ncols,
+                );
+                matmul(d_mat, accum, p_sub, r_mat, 1.0 as $ty, Par::Seq);
+            }
+
+            #[inline]
+            fn faer_gemm_dst_subcols(
+                dst: &mut [Self],
+                dst_nrows: usize,
+                dst_total_ncols: usize,
+                dst_col_offset: usize,
+                accum: Accum,
+                p_blk: &[Self],
+                k_dim: usize,
+                rhs: &[Self],
+                rhs_ncols: usize,
+            ) {
+                if dst_nrows == 0 || k_dim == 0 || rhs_ncols == 0 {
+                    return;
+                }
+                let d_mat = MatMut::from_row_major_slice_mut(
+                    &mut dst[..dst_nrows * dst_total_ncols],
+                    dst_nrows,
+                    dst_total_ncols,
+                );
+                let d_sub = d_mat.subcols_mut(dst_col_offset, rhs_ncols);
+                let p_mat =
+                    MatRef::from_column_major_slice(&p_blk[..k_dim * dst_nrows], dst_nrows, k_dim);
+                let r_mat =
+                    MatRef::from_row_major_slice(&rhs[..k_dim * rhs_ncols], k_dim, rhs_ncols);
+                matmul(d_sub, accum, p_mat, r_mat, 1.0 as $ty, Par::Seq);
             }
         }
     };
@@ -206,6 +313,34 @@ macro_rules! impl_faer_gemm {
 // Instantiate the GEMM helpers for single and double precision (SPHEREPACK single/double variants).
 impl_faer_gemm!(f32);
 impl_faer_gemm!(f64);
+
+/// Add small padding when an inner matrix stride is a power-of-2 multiple >= 64 to avoid L1/L2 cache-set conflict misses.
+#[inline]
+pub(crate) fn padded_stride(s: usize) -> usize {
+    if s >= 64 && (s & 63) == 0 {
+        s + 8
+    } else {
+        s
+    }
+}
+
+/// Partition a packed triangular workspace of length `>= nmdim * cols` into per-wavenumber mutable slices `(m, slice_of_len_(ntrunc + 1 - m)*cols)`.
+pub(crate) fn split_triangular_mut<T>(
+    buf: &mut [T],
+    mmax: usize,
+    ntrunc: usize,
+    cols: usize,
+) -> Vec<(usize, &mut [T])> {
+    let mut blocks = Vec::with_capacity(mmax);
+    let mut rem = buf;
+    for m in 0..mmax {
+        let len = (ntrunc + 1 - m) * cols;
+        let (head, tail) = rem.split_at_mut(len);
+        blocks.push((m, head));
+        rem = tail;
+    }
+    blocks
+}
 
 /// Number of fields to process per tile so that scratch memory stays within `MAX_SCRATCH_BYTES`.
 ///
@@ -434,18 +569,22 @@ impl FullGridEngine {
         let scratch_len = r2c.get_scratch_len();
 
         let contiguous = grid.as_slice();
+        let nthreads = rayon::current_num_threads().max(1);
+        let max_cols = 2 * max_tile;
+        let max_fe_stride = padded_stride(imid * max_cols);
+        let max_fo_stride = padded_stride(imm1 * max_cols);
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
 
         // Allocate reusable tile buffers once
-        // Fourier buffers: for each m in 0..mmax, Fe_m has shape (imid, 2*max_tile), Fo_m has (imm1, 2*max_tile)
-        let mut f_even = vec![T::ZERO; mmax * imid * 2 * max_tile];
-        let mut f_odd = vec![T::ZERO; mmax * imm1 * 2 * max_tile];
-        // Per-m spectral output buffer: C_m(max_rows, 2*max_tile)
+        let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
+        let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
         let max_rows_even = sc.p_even.rows_for_m(0, ntrunc).max(1);
-        let mut spec_buf_m = vec![T::ZERO; mmax * max_rows_even * 2 * max_tile];
+        let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
 
-        // Pre-FFT folded rows: (tile * (imid + imm1)) rows of length nlon
-        // Actually we can do fold + r2c in parallel over (k, i) and scatter into (k, i, m) then pack into f_even/f_odd,
-        // OR store complex spectra directly per (k, i) in `spec_even_ki` and `spec_odd_ki`!
         let mut fft_even_ki = vec![T::complex_zero(); max_tile * imid * mmax];
         let mut fft_odd_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
 
@@ -453,239 +592,282 @@ impl FullGridEngine {
         while start < nt {
             let tile = (nt - start).min(max_tile);
             let cols = 2 * tile;
-            let par_fields = tile >= 2 && tile * nlat * nlon >= PAR_WORK_THRESHOLD;
+            let fe_m_stride = padded_stride(imid * cols);
+            let fo_m_stride = padded_stride(imm1 * cols);
+            let work_elems = tile * nlat * nlon;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
+            let fold_row_pair = |k: usize,
+                                 i: usize,
+                                 real_e: &mut [T],
+                                 real_o: &mut [T],
+                                 cpx_buf: &mut [Complex<T>],
+                                 scratch: &mut [Complex<T>],
+                                 fe_row: &mut [Complex<T>],
+                                 fo_row: &mut [Complex<T>]| {
+                let r_n = if south_to_north { nlat - 1 - i } else { i };
+                let r_s = if south_to_north { i } else { nlat - 1 - i };
+                if let Some(sl) = contiguous {
+                    let base_n = (k * nlat + r_n) * nlon;
+                    let base_s = (k * nlat + r_s) * nlon;
+                    let row_n = &sl[base_n..base_n + nlon];
+                    let row_s = &sl[base_s..base_s + nlon];
+                    for j in 0..nlon {
+                        let vn = row_n[j];
+                        let vs = row_s[j];
+                        real_e[j] = (vn + vs) * inv_nlon;
+                        real_o[j] = (vn - vs) * inv_nlon;
+                    }
+                } else {
+                    for j in 0..nlon {
+                        let vn = grid[[k, r_n, j]];
+                        let vs = grid[[k, r_s, j]];
+                        real_e[j] = (vn + vs) * inv_nlon;
+                        real_o[j] = (vn - vs) * inv_nlon;
+                    }
+                }
+                r2c.process_with_scratch(real_e, cpx_buf, scratch)
+                    .expect("realfft r2c failed");
+                if has_nyquist {
+                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+                }
+                fe_row.copy_from_slice(&cpx_buf[..mmax]);
+
+                r2c.process_with_scratch(real_o, cpx_buf, scratch)
+                    .expect("realfft r2c failed");
+                if has_nyquist {
+                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+                }
+                fo_row.copy_from_slice(&cpx_buf[..mmax]);
+            };
+
+            let fold_eq_row = |k: usize,
+                               real_e: &mut [T],
+                               cpx_buf: &mut [Complex<T>],
+                               scratch: &mut [Complex<T>],
+                               fe_k: &mut [Complex<T>]| {
+                let i = imid - 1;
+                let r_eq = imid - 1;
+                if let Some(sl) = contiguous {
+                    let base_eq = (k * nlat + r_eq) * nlon;
+                    let row_eq = &sl[base_eq..base_eq + nlon];
+                    for j in 0..nlon {
+                        real_e[j] = row_eq[j] * inv_nlon;
+                    }
+                } else {
+                    for j in 0..nlon {
+                        real_e[j] = grid[[k, r_eq, j]] * inv_nlon;
+                    }
+                }
+                r2c.process_with_scratch(real_e, cpx_buf, scratch)
+                    .expect("realfft r2c failed");
+                if has_nyquist {
+                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+                }
+                fe_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
+            };
+
+            let init_fft_scratch = || {
+                (
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); scratch_len],
+                )
+            };
+
             // Step 1: Fold N/S + r2c along lon
-            let do_fold_r2c = |(tk, (fe_k, fo_k)): (usize, (&mut [Complex<T>], &mut [Complex<T>]))| {
-                let k = start + tk;
-                let mut real_e = vec![T::ZERO; nlon];
-                let mut real_o = vec![T::ZERO; nlon];
-                let mut cpx_buf = vec![T::complex_zero(); nfreq];
-                let mut scratch = vec![T::complex_zero(); scratch_len];
-
-                // Fortran (shaec1, isym = 0), for i = 1,...,imm1 with nlp1 = nlat+1:
-                //   ge(i,j,k) = tsn*(g(i,j,k)+g(nlp1-i,j,k)), the part symmetric about the equator
-                //   go(i,j,k) = tsn*(g(i,j,k)-g(nlp1-i,j,k)), the part antisymmetric about the equator
-                // Followed by hrfftf along longitude (here a real-to-complex FFT). Row r_n is the northern row i and r_s its mirror.
-                for i in 0..imm1 {
-                    let r_n = if south_to_north { nlat - 1 - i } else { i };
-                    let r_s = if south_to_north { i } else { nlat - 1 - i };
-                    if let Some(sl) = contiguous {
-                        let base_n = (k * nlat + r_n) * nlon;
-                        let base_s = (k * nlat + r_s) * nlon;
-                        let row_n = &sl[base_n..base_n + nlon];
-                        let row_s = &sl[base_s..base_s + nlon];
-                        for j in 0..nlon {
-                            let vn = row_n[j];
-                            let vs = row_s[j];
-                            real_e[j] = (vn + vs) * inv_nlon;
-                            real_o[j] = (vn - vs) * inv_nlon;
+            if work_elems >= PAR_WORK_THRESHOLD {
+                if tile >= nthreads || tile >= 8 {
+                    fft_even_ki[..tile * imid * mmax]
+                        .par_chunks_mut(imid * mmax)
+                        .zip(fft_odd_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
+                        .enumerate()
+                        .for_each_init(init_fft_scratch, |st, (tk, (fe_k, fo_k))| {
+                            let k = start + tk;
+                            let (real_e, real_o, cpx_buf, scratch) = st;
+                            for i in 0..imm1 {
+                                fold_row_pair(
+                                    k,
+                                    i,
+                                    real_e,
+                                    real_o,
+                                    cpx_buf,
+                                    scratch,
+                                    &mut fe_k[i * mmax..(i + 1) * mmax],
+                                    &mut fo_k[i * mmax..(i + 1) * mmax],
+                                );
+                            }
+                            if is_odd_nlat {
+                                fold_eq_row(k, real_e, cpx_buf, scratch, fe_k);
+                            }
+                        });
+                } else {
+                    for tk in 0..tile {
+                        let k = start + tk;
+                        let fe_k = &mut fft_even_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                        let fo_k = &mut fft_odd_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                        fe_k[..imm1 * mmax]
+                            .par_chunks_mut(mmax)
+                            .zip(fo_k[..imm1 * mmax].par_chunks_mut(mmax))
+                            .enumerate()
+                            .for_each_init(init_fft_scratch, |st, (i, (fe_row, fo_row))| {
+                                let (real_e, real_o, cpx_buf, scratch) = st;
+                                fold_row_pair(k, i, real_e, real_o, cpx_buf, scratch, fe_row, fo_row);
+                            });
+                        if is_odd_nlat {
+                            let (mut real_e, _, mut cpx_buf, mut scratch) = init_fft_scratch();
+                            fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k);
                         }
-                    } else {
-                        for j in 0..nlon {
-                            let vn = grid[[k, r_n, j]];
-                            let vs = grid[[k, r_s, j]];
-                            real_e[j] = (vn + vs) * inv_nlon;
-                            real_o[j] = (vn - vs) * inv_nlon;
-                        }
                     }
-                    r2c.process_with_scratch(&mut real_e, &mut cpx_buf, &mut scratch)
-                        .expect("realfft r2c failed");
-                    // Nyquist (m = nlon/2, even nlon) handling: halve the coefficient and drop its imaginary part (Fortran loop 36).
-                    if has_nyquist {
-                        cpx_buf[nlon / 2] =
-                            Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                    }
-                    fe_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                    r2c.process_with_scratch(&mut real_o, &mut cpx_buf, &mut scratch)
-                        .expect("realfft r2c failed");
-                    if has_nyquist {
-                        cpx_buf[nlon / 2] =
-                            Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                    }
-                    fo_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
                 }
-
-                // Odd nlat: equator row has no mirror. Fortran: ge(imid,j,k) = tsn*g(imid,j,k) (loop 25); it enters only the symmetric part.
-                if is_odd_nlat {
-                    let i = imid - 1;
-                    let r_eq = imid - 1;
-                    if let Some(sl) = contiguous {
-                        let base_eq = (k * nlat + r_eq) * nlon;
-                        let row_eq = &sl[base_eq..base_eq + nlon];
-                        for j in 0..nlon {
-                            real_e[j] = row_eq[j] * inv_nlon;
-                        }
-                    } else {
-                        for j in 0..nlon {
-                            real_e[j] = grid[[k, r_eq, j]] * inv_nlon;
-                        }
-                    }
-                    r2c.process_with_scratch(&mut real_e, &mut cpx_buf, &mut scratch)
-                        .expect("realfft r2c failed");
-                    if has_nyquist {
-                        cpx_buf[nlon / 2] =
-                            Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                    }
-                    fe_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-                }
-            };
-            if par_fields {
-                fft_even_ki[..tile * imid * mmax]
-                    .par_chunks_mut(imid * mmax)
-                    .zip(fft_odd_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                    .enumerate()
-                    .for_each(do_fold_r2c);
             } else {
-                fft_even_ki[..tile * imid * mmax]
-                    .chunks_mut(imid * mmax)
-                    .zip(fft_odd_ki[..tile * imm1 * mmax].chunks_mut(imm1 * mmax))
-                    .enumerate()
-                    .for_each(do_fold_r2c);
+                let (mut real_e, mut real_o, mut cpx_buf, mut scratch) = init_fft_scratch();
+                for tk in 0..tile {
+                    let k = start + tk;
+                    let fe_k = &mut fft_even_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                    let fo_k = &mut fft_odd_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                    for i in 0..imm1 {
+                        fold_row_pair(
+                            k,
+                            i,
+                            &mut real_e,
+                            &mut real_o,
+                            &mut cpx_buf,
+                            &mut scratch,
+                            &mut fe_k[i * mmax..(i + 1) * mmax],
+                            &mut fo_k[i * mmax..(i + 1) * mmax],
+                        );
+                    }
+                    if is_odd_nlat {
+                        fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k);
+                    }
+                }
             }
 
-            // Step 2: Pack (k, i, m) -> f_even[m, i, 2*k..2*k+2] & f_odd[m, i, 2*k..2*k+2]
-            let fe_m_stride = imid * cols;
-            let fo_m_stride = imm1 * cols;
-            let do_pack_m = |(m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
+            // Step 2: Cache-line-friendly strip pack (strips of 8 m's) into f_even / f_odd
+            let pack_strip = |(strip_idx, (fe_strip, fo_strip)): (usize, (&mut [T], &mut [T]))| {
+                let m0 = strip_idx * 8;
+                let m_cnt = fe_strip.len() / fe_m_stride;
                 for i in 0..imid {
-                    let dst_row = &mut fe_m[i * cols..(i + 1) * cols];
                     for tk in 0..tile {
-                        let c = fft_even_ki[(tk * imid + i) * mmax + m];
-                        dst_row[2 * tk] = c.re;
-                        dst_row[2 * tk + 1] = c.im;
+                        let src_base = (tk * imid + i) * mmax + m0;
+                        for dm in 0..m_cnt {
+                            let c = fft_even_ki[src_base + dm];
+                            let dst_idx = dm * fe_m_stride + i * cols + 2 * tk;
+                            fe_strip[dst_idx] = c.re;
+                            fe_strip[dst_idx + 1] = c.im;
+                        }
                     }
                 }
                 for i in 0..imm1 {
-                    let dst_row = &mut fo_m[i * cols..(i + 1) * cols];
                     for tk in 0..tile {
-                        let c = fft_odd_ki[(tk * imm1 + i) * mmax + m];
-                        dst_row[2 * tk] = c.re;
-                        dst_row[2 * tk + 1] = c.im;
+                        let src_base = (tk * imm1 + i) * mmax + m0;
+                        for dm in 0..m_cnt {
+                            let c = fft_odd_ki[src_base + dm];
+                            let dst_idx = dm * fo_m_stride + i * cols + 2 * tk;
+                            fo_strip[dst_idx] = c.re;
+                            fo_strip[dst_idx + 1] = c.im;
+                        }
                     }
                 }
             };
             if par_m {
                 f_even[..mmax * fe_m_stride]
-                    .par_chunks_mut(fe_m_stride)
-                    .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(fo_m_stride))
+                    .par_chunks_mut(8 * fe_m_stride)
+                    .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(8 * fo_m_stride))
                     .enumerate()
-                    .for_each(do_pack_m);
+                    .for_each(pack_strip);
             } else {
                 f_even[..mmax * fe_m_stride]
-                    .chunks_mut(fe_m_stride)
-                    .zip(f_odd[..mmax * fo_m_stride].chunks_mut(fo_m_stride))
+                    .chunks_mut(8 * fe_m_stride)
+                    .zip(f_odd[..mmax * fo_m_stride].chunks_mut(8 * fo_m_stride))
                     .enumerate()
-                    .for_each(do_pack_m);
+                    .for_each(pack_strip);
             }
 
-            // Fortran (shaec1): symmetric part ge couples to n - m even harmonics, a(mp1,np1) += zb(i,np1,i3)*ge(i,2*mp1-2) and
-            // b(mp1,np1) += zb(i,np1,i3)*ge(i,2*mp1-1) for np1 = mp1, mp1+2, ..., ndo (zfin(2,...)).
-            // Here (cos, sin) Fourier parts are the real and imaginary parts of the FFT bin, and the sum over i is a matrix product
-            // of the even Z table with f_even for each m.
-            // Step 3: Legendre GEMM per m -> store into out_spec
-            let spec_m_stride = max_rows_even * cols;
-            let do_gemm_even = |(m, spec_m): (usize, &mut [T])| {
-                let ne = sc.z_even.rows_for_m(m, ntrunc);
-                if ne > 0 && imid > 0 {
-                    let z_blk = sc.z_even.block_for_m(m, ntrunc);
-                    let fe_m = &f_even[m * fe_m_stride..(m + 1) * fe_m_stride];
-                    T::faer_gemm(
-                        spec_m,
-                        ne,
-                        cols,
-                        Accum::Replace,
-                        z_blk,
-                        ne,
-                        imid,
-                        true,
-                        fe_m,
-                        imid,
-                        cols,
-                    );
-                }
-            };
-            if par_m {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .par_chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_gemm_even);
-            } else {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_gemm_even);
-            }
-
-            // Copy the n - m even rows (n = m + 2r, packed index offset(m) + 2r) into the complex output.
-            // Copy even rows into out_spec
-            for m in 0..mmax {
-                let ne = sc.z_even.rows_for_m(m, ntrunc);
-                if ne > 0 {
-                    let m_base = spectral_offset(m, ntrunc);
-                    let spec_m = &spec_buf_m[m * spec_m_stride..];
-                    for r in 0..ne {
-                        let nm = m_base + 2 * r;
-                        let src_row = &spec_m[r * cols..(r + 1) * cols];
-                        for tk in 0..tile {
-                            out_spec[(start + tk) * nmdim + nm] =
-                                Complex::new(src_row[2 * tk], src_row[2 * tk + 1]);
+            // Step 3: Single merged Rayon pass for even + odd Legendre GEMMs into compact triangular spec_tri
+            {
+                let mut tri_blocks =
+                    split_triangular_mut(&mut spec_tri[..m_active_len * cols], mmax, ntrunc, cols);
+                let run_gemm_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
+                    let m = *m;
+                    let ne = sc.z_even.rows_for_m(m, ntrunc);
+                    if ne > 0 && imid > 0 {
+                        let z_blk = sc.z_even.block_for_m(m, ntrunc);
+                        let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
+                        T::faer_gemm(
+                            tmp,
+                            ne,
+                            cols,
+                            Accum::Replace,
+                            z_blk,
+                            ne,
+                            imid,
+                            true,
+                            fe_m,
+                            imid,
+                            cols,
+                        );
+                        for r in 0..ne {
+                            tri_m[(2 * r) * cols..(2 * r + 1) * cols]
+                                .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
                         }
+                    }
+                    let no = sc.z_odd.rows_for_m(m, ntrunc);
+                    if no > 0 && imm1 > 0 {
+                        let z_blk = sc.z_odd.block_for_m(m, ntrunc);
+                        let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
+                        T::faer_gemm(
+                            tmp,
+                            no,
+                            cols,
+                            Accum::Replace,
+                            z_blk,
+                            no,
+                            imm1,
+                            true,
+                            fo_m,
+                            imm1,
+                            cols,
+                        );
+                        for r in 0..no {
+                            tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols]
+                                .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
+                        }
+                    }
+                };
+                if par_m {
+                    tri_blocks
+                        .par_iter_mut()
+                        .with_max_len(1)
+                        .for_each_init(|| vec![T::ZERO; max_rows_even * cols], run_gemm_m);
+                } else {
+                    let mut tmp = vec![T::ZERO; max_rows_even * cols];
+                    for blk in &mut tri_blocks {
+                        run_gemm_m(&mut tmp, blk);
                     }
                 }
             }
 
-            // Fortran: antisymmetric part go couples to n - m odd harmonics (zfin(1,...), np1 = mp1+1, mp1+3, ..., ndo), summing over i = 1,...,imm1.
-            // Odd parity GEMM
-            let do_gemm_odd = |(m, spec_m): (usize, &mut [T])| {
-                let no = sc.z_odd.rows_for_m(m, ntrunc);
-                if no > 0 && imm1 > 0 {
-                    let z_blk = sc.z_odd.block_for_m(m, ntrunc);
-                    let fo_m = &f_odd[m * fo_m_stride..(m + 1) * fo_m_stride];
-                    T::faer_gemm(
-                        spec_m,
-                        no,
-                        cols,
-                        Accum::Replace,
-                        z_blk,
-                        no,
-                        imm1,
-                        true,
-                        fo_m,
-                        imm1,
-                        cols,
-                    );
+            // Step 4: Sequential contiguous scatter per field (parallel across tile)
+            let scatter_field = |(tk, out_row): (usize, &mut [Complex<T>])| {
+                for nm in 0..m_active_len {
+                    let idx = nm * cols + 2 * tk;
+                    out_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
                 }
             };
-            if par_m {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .par_chunks_mut(spec_m_stride)
+            let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
+            if tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD {
+                out_slice
+                    .par_chunks_mut(nmdim)
                     .enumerate()
-                    .for_each(do_gemm_odd);
+                    .for_each(scatter_field);
             } else {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .chunks_mut(spec_m_stride)
+                out_slice
+                    .chunks_mut(nmdim)
                     .enumerate()
-                    .for_each(do_gemm_odd);
-            }
-
-            // Copy the n - m odd rows (n = m + 1 + 2r, packed index offset(m) + 1 + 2r) into the complex output.
-            for m in 0..mmax {
-                let no = sc.z_odd.rows_for_m(m, ntrunc);
-                if no > 0 {
-                    let m_base = spectral_offset(m, ntrunc);
-                    let spec_m = &spec_buf_m[m * spec_m_stride..];
-                    for r in 0..no {
-                        let nm = m_base + 1 + 2 * r;
-                        let src_row = &spec_m[r * cols..(r + 1) * cols];
-                        for tk in 0..tile {
-                            out_spec[(start + tk) * nmdim + nm] =
-                                Complex::new(src_row[2 * tk], src_row[2 * tk + 1]);
-                        }
-                    }
-                }
+                    .for_each(scatter_field);
             }
 
             start += tile;
@@ -737,7 +919,44 @@ impl FullGridEngine {
         out_grid: &mut [T],
         south_to_north: bool,
     ) {
-        let nt = spec.shape()[0];
+        self.spectogrd_batch(spec, None, ntrunc, out_grid, None, south_to_north);
+    }
+
+    /// Paired scalar spherical harmonic synthesis of two spectra `(spec_a, spec_b)` in a single pass.
+    ///
+    /// Shares the Legendre table loads, GEMMs, and parallel passes across both fields. Used by
+    /// `getpsichi` to synthesise streamfunction `psi` and velocity potential `chi` together.
+    ///
+    /// No direct Fortran counterpart.
+    pub fn spectogrd_pair<T: TypedTables>(
+        &self,
+        spec_a: &ndarray::ArrayView2<'_, Complex<T>>,
+        spec_b: &ndarray::ArrayView2<'_, Complex<T>>,
+        ntrunc: usize,
+        out_a: &mut [T],
+        out_b: &mut [T],
+        south_to_north: bool,
+    ) {
+        self.spectogrd_batch(
+            spec_a,
+            Some(spec_b),
+            ntrunc,
+            out_a,
+            Some(out_b),
+            south_to_north,
+        );
+    }
+
+    fn spectogrd_batch<T: TypedTables>(
+        &self,
+        spec_a: &ndarray::ArrayView2<'_, Complex<T>>,
+        spec_b: Option<&ndarray::ArrayView2<'_, Complex<T>>>,
+        ntrunc: usize,
+        out_a: &mut [T],
+        mut out_b: Option<&mut [T]>,
+        south_to_north: bool,
+    ) {
+        let nt = spec_a.shape()[0];
         if nt == 0 {
             return;
         }
@@ -745,230 +964,310 @@ impl FullGridEngine {
         let sc: &ScalarTables<T> = tables.ensure_scalar();
         let imid = tables.imid;
         let imm1 = tables.imm1;
-        // mmax = min0(nlat, nlon/2+1) (shsec1), here also limited to ntrunc+1 zonal wavenumbers.
         let mmax = tables.mmax_scalar.min(ntrunc + 1);
         let nlat = self.nlat;
         let nlon = self.nlon;
         let nfreq = nlon / 2 + 1;
-        // Odd nlat: the equator row (imid) is not mirrored; modl = mod(nlat,2), imm1 = imid-1 for odd nlat else imid (shsec1).
         let is_odd_nlat = nlat % 2 == 1;
-        // Even nlon: the Nyquist term m = nlon/2 exists when it lies below mmax (mdo = mmax-1 rule of shsec1).
         let has_nyquist = nlon % 2 == 0 && (nlon / 2) < mmax;
+        let nfields_per_k = if spec_b.is_some() { 2 } else { 1 };
+        let plane = nlat * nlon;
 
         let per_field_bytes =
-            (nlat * nlon + 2 * mmax * imid * 2 + 2 * nlat * nfreq) * T::BYTES;
+            (plane + 2 * mmax * imid * 2 + 2 * nlat * nfreq) * T::BYTES * nfields_per_k;
         let max_tile = compute_tile_size(per_field_bytes, nt);
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
         let scratch_len = c2r.get_scratch_len();
+        let nthreads = rayon::current_num_threads().max(1);
 
-        let mut f_even = vec![T::ZERO; mmax * imid * 2 * max_tile];
-        let mut f_odd = vec![T::ZERO; mmax * imm1 * 2 * max_tile];
+        let max_cols = 2 * max_tile * nfields_per_k;
+        let max_fe_stride = padded_stride(imid * max_cols);
+        let max_fo_stride = padded_stride(imm1 * max_cols);
+        let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
+        let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
         let max_rows = sc.p_even.rows_for_m(0, ntrunc).max(1);
-        let mut spec_buf_m = vec![T::ZERO; mmax * max_rows * 2 * max_tile];
 
         let mut start = 0usize;
         while start < nt {
             let tile = (nt - start).min(max_tile);
-            let cols = 2 * tile;
-            let fe_m_stride = imid * cols;
-            let fo_m_stride = imm1 * cols;
-            let spec_m_stride = max_rows * cols;
-            let par_fields = tile >= 2 && tile * nlat * nlon >= PAR_WORK_THRESHOLD;
+            let eff_t = tile * nfields_per_k;
+            let cols = 2 * eff_t;
+            let fe_m_stride = padded_stride(imid * cols);
+            let fo_m_stride = padded_stride(imm1 * cols);
+            let work_elems = eff_t * plane;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            // Fortran (shsec1): ge(i,2*mp1-2,k) += a(mp1,np1,k)*pb(i,np1,i3) and ge(i,2*mp1-1,k) += b(mp1,np1,k)*pb(i,np1,i3)
-            // for np1 = mp1, mp1+2, ..., ndo (n - m even, alin(2,...)). The sum over n is the matrix product P_even^T * spec_m.
-            // Even parity: pack spec_m then GEMM P_even^T * spec_m -> f_even
-            let do_even_m = |(m, (fe_m, spec_m)): (usize, (&mut [T], &mut [T]))| {
-                let ne = sc.p_even.rows_for_m(m, ntrunc);
-                if ne == 0 || imid == 0 {
-                    fe_m.fill(T::ZERO);
-                    return;
-                }
+            // Step 1 & 2 merged: single Rayon pass over m computes BOTH even and odd Legendre GEMMs using thread-local spec_m.
+            let do_syn_m = |spec_m: &mut Vec<T>, (m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
                 let m_base = spectral_offset(m, ntrunc);
-                // Nyquist term (even nlon, m = nlon/2): shsec1 doubles ge(i,nlon,k) before hrfftb, because the inverse real FFT does not
-                // double this bin as it does for 0 < m < nlon/2. Only the cosine (real) part is used; the imaginary part is set to zero below.
                 let nyq_scale = if has_nyquist && m == nlon / 2 {
                     T::TWO
                 } else {
                     T::ONE
                 };
-                for r in 0..ne {
-                    let nm = m_base + 2 * r;
-                    let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
-                    for tk in 0..tile {
-                        let c = spec[[start + tk, nm]];
-                        dst_row[2 * tk] = c.re * nyq_scale;
-                        // For m = 0 (and the Nyquist term) the sine part does not exist, so the imaginary part is dropped.
-                        dst_row[2 * tk + 1] = if m == 0 || (has_nyquist && m == nlon / 2) {
-                            T::ZERO
-                        } else {
-                            c.im
-                        };
+                let zero_im = m == 0 || (has_nyquist && m == nlon / 2);
+
+                let ne = sc.p_even.rows_for_m(m, ntrunc);
+                if ne == 0 || imid == 0 {
+                    fe_m[..imid * cols].fill(T::ZERO);
+                } else {
+                    for r in 0..ne {
+                        let nm = m_base + 2 * r;
+                        let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
+                        for tk in 0..tile {
+                            let ca = spec_a[[start + tk, nm]];
+                            dst_row[2 * tk] = ca.re * nyq_scale;
+                            dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
+                            if let Some(sb) = spec_b {
+                                let cb = sb[[start + tk, nm]];
+                                let idx = tile + tk;
+                                dst_row[2 * idx] = cb.re * nyq_scale;
+                                dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
+                            }
+                        }
                     }
+                    let p_blk = sc.p_even.block_for_m(m, ntrunc);
+                    T::faer_gemm(
+                        fe_m,
+                        imid,
+                        cols,
+                        Accum::Replace,
+                        p_blk,
+                        imid,
+                        ne,
+                        false,
+                        spec_m,
+                        ne,
+                        cols,
+                    );
                 }
-                let p_blk = sc.p_even.block_for_m(m, ntrunc);
-                T::faer_gemm(
-                    fe_m,
-                    imid,
-                    cols,
-                    Accum::Replace,
-                    p_blk,
-                    imid,
-                    ne,
-                    false,
-                    spec_m,
-                    ne,
-                    cols,
-                );
+
+                let no = sc.p_odd.rows_for_m(m, ntrunc);
+                if no == 0 || imm1 == 0 {
+                    fo_m[..imm1 * cols].fill(T::ZERO);
+                } else {
+                    for r in 0..no {
+                        let nm = m_base + 1 + 2 * r;
+                        let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
+                        for tk in 0..tile {
+                            let ca = spec_a[[start + tk, nm]];
+                            dst_row[2 * tk] = ca.re * nyq_scale;
+                            dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
+                            if let Some(sb) = spec_b {
+                                let cb = sb[[start + tk, nm]];
+                                let idx = tile + tk;
+                                dst_row[2 * idx] = cb.re * nyq_scale;
+                                dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
+                            }
+                        }
+                    }
+                    let p_blk = sc.p_odd.block_for_m(m, ntrunc);
+                    T::faer_gemm(
+                        fo_m,
+                        imm1,
+                        cols,
+                        Accum::Replace,
+                        p_blk,
+                        imm1,
+                        no,
+                        false,
+                        spec_m,
+                        no,
+                        cols,
+                    );
+                }
             };
             if par_m {
                 f_even[..mmax * fe_m_stride]
                     .par_chunks_mut(fe_m_stride)
-                    .zip(spec_buf_m[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
+                    .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(fo_m_stride))
                     .enumerate()
-                    .for_each(do_even_m);
+                    .for_each_init(|| vec![T::ZERO; max_rows * cols], do_syn_m);
             } else {
-                f_even[..mmax * fe_m_stride]
+                let mut spec_m = vec![T::ZERO; max_rows * cols];
+                for (m, (fe_m, fo_m)) in f_even[..mmax * fe_m_stride]
                     .chunks_mut(fe_m_stride)
-                    .zip(spec_buf_m[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
+                    .zip(f_odd[..mmax * fo_m_stride].chunks_mut(fo_m_stride))
                     .enumerate()
-                    .for_each(do_even_m);
+                {
+                    do_syn_m(&mut spec_m, (m, (fe_m, fo_m)));
+                }
             }
 
-            // Fortran (shsec1): go(i,2*mp1-2,k) += a(mp1,np1,k)*pb(i,np1,i3) and go(i,2*mp1-1,k) += b(mp1,np1,k)*pb(i,np1,i3)
-            // for np1 = mp1+1, mp1+3, ..., ndo (n - m odd, alin(1,...)), over i = 1,...,imm1.
-            // Odd parity: pack spec_m then GEMM P_odd^T * spec_m -> f_odd
-            let do_odd_m = |(m, (fo_m, spec_m)): (usize, (&mut [T], &mut [T]))| {
-                let no = sc.p_odd.rows_for_m(m, ntrunc);
-                if no == 0 || imm1 == 0 {
-                    fo_m.fill(T::ZERO);
-                    return;
-                }
-                let m_base = spectral_offset(m, ntrunc);
-                let nyq_scale = if has_nyquist && m == nlon / 2 {
-                    T::TWO
-                } else {
-                    T::ONE
-                };
-                for r in 0..no {
-                    let nm = m_base + 1 + 2 * r;
-                    let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
-                    for tk in 0..tile {
-                        let c = spec[[start + tk, nm]];
-                        dst_row[2 * tk] = c.re * nyq_scale;
-                        dst_row[2 * tk + 1] = if m == 0 || (has_nyquist && m == nlon / 2) {
-                            T::ZERO
-                        } else {
-                            c.im
-                        };
-                    }
-                }
-                let p_blk = sc.p_odd.block_for_m(m, ntrunc);
-                T::faer_gemm(
-                    fo_m,
-                    imm1,
-                    cols,
-                    Accum::Replace,
-                    p_blk,
-                    imm1,
-                    no,
-                    false,
-                    spec_m,
-                    no,
-                    cols,
-                );
+            // Step 3: c2r + unfold
+            let init_syn_scratch = || {
+                (
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::complex_zero(); scratch_len],
+                )
             };
-            if par_m {
-                f_odd[..mmax * fo_m_stride]
-                    .par_chunks_mut(fo_m_stride)
-                    .zip(spec_buf_m[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .enumerate()
-                    .for_each(do_odd_m);
-            } else {
-                f_odd[..mmax * fo_m_stride]
-                    .chunks_mut(fo_m_stride)
-                    .zip(spec_buf_m[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .enumerate()
-                    .for_each(do_odd_m);
-            }
 
-            // Fortran (shsec1, isym = 0): after hrfftb along longitude,
-            //   g(i,j,k)       = .5*(ge(i,j,k)+go(i,j,k))
-            //   g(nlp1-i,j,k)  = .5*(ge(i,j,k)-go(i,j,k))
-            // for i = 1,...,imm1. The factor .5 is absorbed here by the 0.5 scale of the complex spectrum.
-            // Step 3: c2r + unfold across fields in tile
-            let out_tile_slice = &mut out_grid[start * nlat * nlon..(start + tile) * nlat * nlon];
-            let do_c2r_unfold = |(tk, field_out): (usize, &mut [T])| {
-                let mut cpx_e = vec![T::complex_zero(); nfreq];
-                let mut cpx_o = vec![T::complex_zero(); nfreq];
-                let mut real_e = vec![T::ZERO; nlon];
-                let mut real_o = vec![T::ZERO; nlon];
-                let mut scratch = vec![T::complex_zero(); scratch_len];
+            let unfold_pair_rows = |ek: usize,
+                                    i: usize,
+                                    cpx_e: &mut [Complex<T>],
+                                    cpx_o: &mut [Complex<T>],
+                                    real_e: &mut [T],
+                                    real_o: &mut [T],
+                                    scratch: &mut [Complex<T>],
+                                    row_first: &mut [T],
+                                    row_second: &mut [T]| {
+                for m in 0..mmax {
+                    let fe_idx = m * fe_m_stride + i * cols + 2 * ek;
+                    let fo_idx = m * fo_m_stride + i * cols + 2 * ek;
+                    cpx_e[m] = Complex::new(f_even[fe_idx], f_even[fe_idx + 1]);
+                    cpx_o[m] = Complex::new(f_odd[fo_idx], f_odd[fo_idx + 1]);
+                }
+                if mmax < nfreq {
+                    cpx_e[mmax..nfreq].fill(T::complex_zero());
+                    cpx_o[mmax..nfreq].fill(T::complex_zero());
+                }
+                cpx_e[0].im = T::ZERO;
+                cpx_o[0].im = T::ZERO;
+                if nlon % 2 == 0 {
+                    cpx_e[nlon / 2].im = T::ZERO;
+                    cpx_o[nlon / 2].im = T::ZERO;
+                }
+                c2r.process_with_scratch(cpx_e, real_e, scratch)
+                    .expect("realfft c2r failed");
+                c2r.process_with_scratch(cpx_o, real_o, scratch)
+                    .expect("realfft c2r failed");
 
-                for i in 0..imm1 {
-                    cpx_e.fill(T::complex_zero());
-                    cpx_o.fill(T::complex_zero());
-                    for m in 0..mmax {
-                        let fe_idx = m * fe_m_stride + i * cols + 2 * tk;
-                        let fo_idx = m * fo_m_stride + i * cols + 2 * tk;
-                        cpx_e[m] = Complex::new(f_even[fe_idx], f_even[fe_idx + 1]);
-                        cpx_o[m] = Complex::new(f_odd[fo_idx], f_odd[fo_idx + 1]);
-                    }
-                    // Real-FFT consistency: the m = 0 bin (and the Nyquist bin for even nlon) must be real for the inverse transform.
-                    cpx_e[0].im = T::ZERO;
-                    cpx_o[0].im = T::ZERO;
-                    if nlon % 2 == 0 {
-                        cpx_e[nlon / 2].im = T::ZERO;
-                        cpx_o[nlon / 2].im = T::ZERO;
-                    }
-                    c2r.process_with_scratch(&mut cpx_e, &mut real_e, &mut scratch)
-                        .expect("realfft c2r failed");
-                    c2r.process_with_scratch(&mut cpx_o, &mut real_o, &mut scratch)
-                        .expect("realfft c2r failed");
-
-                    let r_n = if south_to_north { nlat - 1 - i } else { i };
-                    let r_s = if south_to_north { i } else { nlat - 1 - i };
-                    let base_n = r_n * nlon;
-                    let base_s = r_s * nlon;
+                if !south_to_north {
                     for j in 0..nlon {
                         let ge_v = real_e[j];
                         let go_v = real_o[j];
-                        field_out[base_n + j] = ge_v + go_v;
-                        field_out[base_s + j] = ge_v - go_v;
+                        row_first[j] = ge_v + go_v;
+                        row_second[j] = ge_v - go_v;
                     }
-                }
-
-                // Odd nlat: the equator row is purely symmetric, g(imid,j,k) = ge(imid,j,k) (no go contribution).
-                if is_odd_nlat {
-                    let i = imid - 1;
-                    cpx_e.fill(T::complex_zero());
-                    for m in 0..mmax {
-                        let fe_idx = m * fe_m_stride + i * cols + 2 * tk;
-                        cpx_e[m] = Complex::new(f_even[fe_idx], f_even[fe_idx + 1]);
+                } else {
+                    for j in 0..nlon {
+                        let ge_v = real_e[j];
+                        let go_v = real_o[j];
+                        row_second[j] = ge_v + go_v;
+                        row_first[j] = ge_v - go_v;
                     }
-                    cpx_e[0].im = T::ZERO;
-                    if nlon % 2 == 0 {
-                        cpx_e[nlon / 2].im = T::ZERO;
-                    }
-                    c2r.process_with_scratch(&mut cpx_e, &mut real_e, &mut scratch)
-                        .expect("realfft c2r failed");
-                    let base_eq = i * nlon;
-                    field_out[base_eq..base_eq + nlon].copy_from_slice(&real_e);
                 }
             };
-            if par_fields {
-                out_tile_slice
-                    .par_chunks_mut(nlat * nlon)
+
+            let unfold_eq_row = |ek: usize,
+                                 cpx_e: &mut [Complex<T>],
+                                 real_e: &mut [T],
+                                 scratch: &mut [Complex<T>],
+                                 eq_row: &mut [T]| {
+                let i = imid - 1;
+                for m in 0..mmax {
+                    let fe_idx = m * fe_m_stride + i * cols + 2 * ek;
+                    cpx_e[m] = Complex::new(f_even[fe_idx], f_even[fe_idx + 1]);
+                }
+                if mmax < nfreq {
+                    cpx_e[mmax..nfreq].fill(T::complex_zero());
+                }
+                cpx_e[0].im = T::ZERO;
+                if nlon % 2 == 0 {
+                    cpx_e[nlon / 2].im = T::ZERO;
+                }
+                c2r.process_with_scratch(cpx_e, real_e, scratch)
+                    .expect("realfft c2r failed");
+                eq_row.copy_from_slice(real_e);
+            };
+
+            let run_field_seq = |ek: usize,
+                                 st: &mut (
+                Vec<Complex<T>>,
+                Vec<Complex<T>>,
+                Vec<T>,
+                Vec<T>,
+                Vec<Complex<T>>,
+            ),
+                                 field_out: &mut [T]| {
+                let (cpx_e, cpx_o, real_e, real_o, scratch) = st;
+                let (first_half, rest) = field_out.split_at_mut(imm1 * nlon);
+                let eq_off = if is_odd_nlat { nlon } else { 0 };
+                let (eq_slice, second_half) = rest.split_at_mut(eq_off);
+                for (i, (r1, r2)) in first_half
+                    .chunks_mut(nlon)
+                    .zip(second_half.chunks_mut(nlon).rev())
                     .enumerate()
-                    .for_each(do_c2r_unfold);
+                {
+                    unfold_pair_rows(ek, i, cpx_e, cpx_o, real_e, real_o, scratch, r1, r2);
+                }
+                if is_odd_nlat {
+                    unfold_eq_row(ek, cpx_e, real_e, scratch, eq_slice);
+                }
+            };
+
+            let out_a_tile = &mut out_a[start * plane..(start + tile) * plane];
+            let out_b_tile = out_b
+                .as_deref_mut()
+                .map(|b| &mut b[start * plane..(start + tile) * plane]);
+
+            if work_elems >= PAR_WORK_THRESHOLD {
+                if eff_t >= nthreads || eff_t >= 8 {
+                    if let Some(ob_tile) = out_b_tile {
+                        out_a_tile
+                            .par_chunks_mut(plane)
+                            .enumerate()
+                            .chain(
+                                ob_tile
+                                    .par_chunks_mut(plane)
+                                    .enumerate()
+                                    .map(|(tk, s)| (tile + tk, s)),
+                            )
+                            .for_each_init(init_syn_scratch, |st, (ek, field_out)| {
+                                run_field_seq(ek, st, field_out);
+                            });
+                    } else {
+                        out_a_tile
+                            .par_chunks_mut(plane)
+                            .enumerate()
+                            .for_each_init(init_syn_scratch, |st, (ek, field_out)| {
+                                run_field_seq(ek, st, field_out);
+                            });
+                    }
+                } else {
+                    let run_one_par_rows = |ek: usize, field_out: &mut [T]| {
+                        let (first_half, rest) = field_out.split_at_mut(imm1 * nlon);
+                        let eq_off = if is_odd_nlat { nlon } else { 0 };
+                        let (eq_slice, second_half) = rest.split_at_mut(eq_off);
+                        first_half
+                            .par_chunks_mut(nlon)
+                            .zip(second_half.par_chunks_mut(nlon).rev())
+                            .enumerate()
+                            .for_each_init(init_syn_scratch, |st, (i, (r1, r2))| {
+                                let (cpx_e, cpx_o, real_e, real_o, scratch) = st;
+                                unfold_pair_rows(
+                                    ek, i, cpx_e, cpx_o, real_e, real_o, scratch, r1, r2,
+                                );
+                            });
+                        if is_odd_nlat {
+                            let (mut cpx_e, _, mut real_e, _, mut scratch) = init_syn_scratch();
+                            unfold_eq_row(ek, &mut cpx_e, &mut real_e, &mut scratch, eq_slice);
+                        }
+                    };
+                    for (tk, field_out) in out_a_tile.chunks_mut(plane).enumerate() {
+                        run_one_par_rows(tk, field_out);
+                    }
+                    if let Some(ob_tile) = out_b_tile {
+                        for (tk, field_out) in ob_tile.chunks_mut(plane).enumerate() {
+                            run_one_par_rows(tile + tk, field_out);
+                        }
+                    }
+                }
             } else {
-                out_tile_slice
-                    .chunks_mut(nlat * nlon)
-                    .enumerate()
-                    .for_each(do_c2r_unfold);
+                let mut st = init_syn_scratch();
+                for (tk, field_out) in out_a_tile.chunks_mut(plane).enumerate() {
+                    run_field_seq(tk, &mut st, field_out);
+                }
+                if let Some(ob_tile) = out_b_tile {
+                    for (tk, field_out) in ob_tile.chunks_mut(plane).enumerate() {
+                        run_field_seq(tile + tk, &mut st, field_out);
+                    }
+                }
             }
 
             start += tile;
@@ -1084,6 +1383,7 @@ impl FullGridEngine {
 
         let u_contig = ugrid.as_slice();
         let v_contig = vgrid.as_slice();
+        let nthreads = rayon::current_num_threads().max(1);
 
         // Store FFT outputs for ve, vo, we, wo in (tk, i, m)
         let mut ve_ki = vec![T::complex_zero(); max_tile * imid * mmax];
@@ -1099,206 +1399,306 @@ impl FullGridEngine {
             VectorMode::VrtDiv => 4,
             VectorMode::DivOnly | VectorMode::VrtOnly => 2,
         };
-        let mut rhs_zv_even = vec![T::ZERO; mmax * imm1 * col_mult * max_tile];
-        let mut rhs_zw_even = vec![T::ZERO; mmax * imid * col_mult * max_tile];
-        let mut rhs_zv_odd = vec![T::ZERO; mmax * imid * col_mult * max_tile];
-        let mut rhs_zw_odd = vec![T::ZERO; mmax * imm1 * col_mult * max_tile];
+        let max_cols = col_mult * max_tile;
+        let max_imm1_stride = padded_stride(imm1 * max_cols);
+        let max_imid_stride = padded_stride(imid * max_cols);
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
 
-        let max_rows = vt.v_even.rows_for_m(0, ntrunc).max(vt.v_odd.rows_for_m(0, ntrunc)).max(1);
-        let mut spec_buf_m = vec![T::ZERO; mmax * max_rows * col_mult * max_tile];
+        let mut rhs_zv_even = vec![T::ZERO; mmax * max_imm1_stride];
+        let mut rhs_zw_even = vec![T::ZERO; mmax * max_imid_stride];
+        let mut rhs_zv_odd = vec![T::ZERO; mmax * max_imid_stride];
+        let mut rhs_zw_odd = vec![T::ZERO; mmax * max_imm1_stride];
+
+        let max_rows = vt
+            .v_even
+            .rows_for_m(0, ntrunc)
+            .max(vt.v_odd.rows_for_m(0, ntrunc))
+            .max(1);
+        let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
 
         let mut start = 0usize;
         while start < nt {
             let tile = (nt - start).min(max_tile);
             let cols = col_mult * tile;
-            let par_fields = tile >= 2 && tile * nlat * nlon >= PAR_WORK_THRESHOLD;
+            let imm1_stride = padded_stride(imm1 * cols);
+            let imid_stride = padded_stride(imid * cols);
+            let work_elems = tile * nlat * nlon;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            // Fortran (vhaec1, ityp = 0), for i = 1,...,imm1 with tsn = 2/nlon, nlp1 = nlat+1:
-            //   ve(i,j,k) = tsn*(v(i,j,k)+v(nlp1-i,j,k)),  vo(i,j,k) = tsn*(v(i,j,k)-v(nlp1-i,j,k))
-            //   we(i,j,k) = tsn*(w(i,j,k)+w(nlp1-i,j,k)),  wo(i,j,k) = tsn*(w(i,j,k)-w(nlp1-i,j,k))
-            // followed by hrfftf of ve and we (here all four fields are transformed). v is the colatitudinal component (-northward) and w the east component.
-            // Step 1: fold (v = -v_geo, w = +u_geo) and run r2c
-            let do_vec_fold_r2c = |(tk, (((ve_k, vo_k), we_k), wo_k)): (
-                usize,
-                (((&mut [Complex<T>], &mut [Complex<T>]), &mut [Complex<T>]), &mut [Complex<T>]),
-            )| {
-                let k = start + tk;
-                let mut r_ve = vec![T::ZERO; nlon];
-                let mut r_vo = vec![T::ZERO; nlon];
-                let mut r_we = vec![T::ZERO; nlon];
-                let mut r_wo = vec![T::ZERO; nlon];
-                let mut cpx_buf = vec![T::complex_zero(); nfreq];
-                let mut scratch = vec![T::complex_zero(); scratch_len];
-
-                for i in 0..imm1 {
-                    let r_n = if south_to_north { nlat - 1 - i } else { i };
-                    let r_s = if south_to_north { i } else { nlat - 1 - i };
-                    if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                        let bu_n = (k * nlat + r_n) * nlon;
-                        let bu_s = (k * nlat + r_s) * nlon;
-                        let u_n = &usl[bu_n..bu_n + nlon];
-                        let u_s = &usl[bu_s..bu_s + nlon];
-                        let v_n = &vsl[bu_n..bu_n + nlon];
-                        let v_s = &vsl[bu_s..bu_s + nlon];
-                        for j in 0..nlon {
-                            let vn = -v_n[j];
-                            let vs = -v_s[j];
-                            let wn = u_n[j];
-                            let ws = u_s[j];
-                            r_ve[j] = (vn + vs) * inv_nlon;
-                            r_vo[j] = (vn - vs) * inv_nlon;
-                            r_we[j] = (wn + ws) * inv_nlon;
-                            r_wo[j] = (wn - ws) * inv_nlon;
-                        }
-                    } else {
-                        for j in 0..nlon {
-                            let vn = -vgrid[[k, r_n, j]];
-                            let vs = -vgrid[[k, r_s, j]];
-                            let wn = ugrid[[k, r_n, j]];
-                            let ws = ugrid[[k, r_s, j]];
-                            r_ve[j] = (vn + vs) * inv_nlon;
-                            r_vo[j] = (vn - vs) * inv_nlon;
-                            r_we[j] = (wn + ws) * inv_nlon;
-                            r_wo[j] = (wn - ws) * inv_nlon;
-                        }
-                    }
-                    r2c.process_with_scratch(&mut r_ve, &mut cpx_buf, &mut scratch)
-                        .expect("r2c ve failed");
-                    ve_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                    r2c.process_with_scratch(&mut r_vo, &mut cpx_buf, &mut scratch)
-                        .expect("r2c vo failed");
-                    vo_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                    r2c.process_with_scratch(&mut r_we, &mut cpx_buf, &mut scratch)
-                        .expect("r2c we failed");
-                    we_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                    r2c.process_with_scratch(&mut r_wo, &mut cpx_buf, &mut scratch)
-                        .expect("r2c wo failed");
-                    wo_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-                }
-
-                // Odd nlat: equator row, Fortran ve(imid,j,k) = tsn*v(imid,j,k) and we(imid,j,k) = tsn*w(imid,j,k) (loop 6); no antisymmetric part.
-                if is_odd_nlat {
-                    let i = imid - 1;
-                    if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                        let b = (k * nlat + i) * nlon;
-                        let u_eq = &usl[b..b + nlon];
-                        let v_eq = &vsl[b..b + nlon];
-                        for j in 0..nlon {
-                            r_ve[j] = -v_eq[j] * inv_nlon;
-                            r_we[j] = u_eq[j] * inv_nlon;
-                        }
-                    } else {
-                        for j in 0..nlon {
-                            r_ve[j] = -vgrid[[k, i, j]] * inv_nlon;
-                            r_we[j] = ugrid[[k, i, j]] * inv_nlon;
-                        }
-                    }
-                    r2c.process_with_scratch(&mut r_ve, &mut cpx_buf, &mut scratch)
-                        .expect("r2c ve eq failed");
-                    ve_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                    r2c.process_with_scratch(&mut r_we, &mut cpx_buf, &mut scratch)
-                        .expect("r2c we eq failed");
-                    we_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-                }
+            let init_vec_fft = || {
+                (
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); scratch_len],
+                )
             };
-            if par_fields {
-                ve_ki[..tile * imid * mmax]
-                    .par_chunks_mut(imid * mmax)
-                    .zip(vo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                    .zip(we_ki[..tile * imid * mmax].par_chunks_mut(imid * mmax))
-                    .zip(wo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                    .enumerate()
-                    .for_each(do_vec_fold_r2c);
+
+            let fold_vec_pair = |k: usize,
+                                 i: usize,
+                                 r_ve: &mut [T],
+                                 r_vo: &mut [T],
+                                 r_we: &mut [T],
+                                 r_wo: &mut [T],
+                                 cpx_buf: &mut [Complex<T>],
+                                 scratch: &mut [Complex<T>],
+                                 ve_row: &mut [Complex<T>],
+                                 vo_row: &mut [Complex<T>],
+                                 we_row: &mut [Complex<T>],
+                                 wo_row: &mut [Complex<T>]| {
+                let r_n = if south_to_north { nlat - 1 - i } else { i };
+                let r_s = if south_to_north { i } else { nlat - 1 - i };
+                if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
+                    let bu_n = (k * nlat + r_n) * nlon;
+                    let bu_s = (k * nlat + r_s) * nlon;
+                    let u_n = &usl[bu_n..bu_n + nlon];
+                    let u_s = &usl[bu_s..bu_s + nlon];
+                    let v_n = &vsl[bu_n..bu_n + nlon];
+                    let v_s = &vsl[bu_s..bu_s + nlon];
+                    for j in 0..nlon {
+                        let vn = -v_n[j];
+                        let vs = -v_s[j];
+                        let wn = u_n[j];
+                        let ws = u_s[j];
+                        r_ve[j] = (vn + vs) * inv_nlon;
+                        r_vo[j] = (vn - vs) * inv_nlon;
+                        r_we[j] = (wn + ws) * inv_nlon;
+                        r_wo[j] = (wn - ws) * inv_nlon;
+                    }
+                } else {
+                    for j in 0..nlon {
+                        let vn = -vgrid[[k, r_n, j]];
+                        let vs = -vgrid[[k, r_s, j]];
+                        let wn = ugrid[[k, r_n, j]];
+                        let ws = ugrid[[k, r_s, j]];
+                        r_ve[j] = (vn + vs) * inv_nlon;
+                        r_vo[j] = (vn - vs) * inv_nlon;
+                        r_we[j] = (wn + ws) * inv_nlon;
+                        r_wo[j] = (wn - ws) * inv_nlon;
+                    }
+                }
+                r2c.process_with_scratch(r_ve, cpx_buf, scratch)
+                    .expect("r2c ve failed");
+                ve_row.copy_from_slice(&cpx_buf[..mmax]);
+
+                r2c.process_with_scratch(r_vo, cpx_buf, scratch)
+                    .expect("r2c vo failed");
+                vo_row.copy_from_slice(&cpx_buf[..mmax]);
+
+                r2c.process_with_scratch(r_we, cpx_buf, scratch)
+                    .expect("r2c we failed");
+                we_row.copy_from_slice(&cpx_buf[..mmax]);
+
+                r2c.process_with_scratch(r_wo, cpx_buf, scratch)
+                    .expect("r2c wo failed");
+                wo_row.copy_from_slice(&cpx_buf[..mmax]);
+            };
+
+            let fold_vec_eq = |k: usize,
+                               r_ve: &mut [T],
+                               r_we: &mut [T],
+                               cpx_buf: &mut [Complex<T>],
+                               scratch: &mut [Complex<T>],
+                               ve_k: &mut [Complex<T>],
+                               we_k: &mut [Complex<T>]| {
+                let i = imid - 1;
+                if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
+                    let b = (k * nlat + i) * nlon;
+                    let u_eq = &usl[b..b + nlon];
+                    let v_eq = &vsl[b..b + nlon];
+                    for j in 0..nlon {
+                        r_ve[j] = -v_eq[j] * inv_nlon;
+                        r_we[j] = u_eq[j] * inv_nlon;
+                    }
+                } else {
+                    for j in 0..nlon {
+                        r_ve[j] = -vgrid[[k, i, j]] * inv_nlon;
+                        r_we[j] = ugrid[[k, i, j]] * inv_nlon;
+                    }
+                }
+                r2c.process_with_scratch(r_ve, cpx_buf, scratch)
+                    .expect("r2c ve eq failed");
+                ve_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
+
+                r2c.process_with_scratch(r_we, cpx_buf, scratch)
+                    .expect("r2c we eq failed");
+                we_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
+            };
+
+            // Step 1: fold (v = -v_geo, w = +u_geo) and run r2c
+            if work_elems >= PAR_WORK_THRESHOLD {
+                if tile >= nthreads || tile >= 8 {
+                    ve_ki[..tile * imid * mmax]
+                        .par_chunks_mut(imid * mmax)
+                        .zip(vo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
+                        .zip(we_ki[..tile * imid * mmax].par_chunks_mut(imid * mmax))
+                        .zip(wo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
+                        .enumerate()
+                        .for_each_init(init_vec_fft, |st, (tk, (((ve_k, vo_k), we_k), wo_k))| {
+                            let k = start + tk;
+                            let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
+                            for i in 0..imm1 {
+                                fold_vec_pair(
+                                    k,
+                                    i,
+                                    r_ve,
+                                    r_vo,
+                                    r_we,
+                                    r_wo,
+                                    cpx_buf,
+                                    scratch,
+                                    &mut ve_k[i * mmax..(i + 1) * mmax],
+                                    &mut vo_k[i * mmax..(i + 1) * mmax],
+                                    &mut we_k[i * mmax..(i + 1) * mmax],
+                                    &mut wo_k[i * mmax..(i + 1) * mmax],
+                                );
+                            }
+                            if is_odd_nlat {
+                                fold_vec_eq(k, r_ve, r_we, cpx_buf, scratch, ve_k, we_k);
+                            }
+                        });
+                } else {
+                    for tk in 0..tile {
+                        let k = start + tk;
+                        let ve_k = &mut ve_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                        let vo_k = &mut vo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                        let we_k = &mut we_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                        let wo_k = &mut wo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                        ve_k[..imm1 * mmax]
+                            .par_chunks_mut(mmax)
+                            .zip(vo_k[..imm1 * mmax].par_chunks_mut(mmax))
+                            .zip(we_k[..imm1 * mmax].par_chunks_mut(mmax))
+                            .zip(wo_k[..imm1 * mmax].par_chunks_mut(mmax))
+                            .enumerate()
+                            .for_each_init(init_vec_fft, |st, (i, (((ve_r, vo_r), we_r), wo_r))| {
+                                let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
+                                fold_vec_pair(
+                                    k, i, r_ve, r_vo, r_we, r_wo, cpx_buf, scratch, ve_r, vo_r, we_r, wo_r,
+                                );
+                            });
+                        if is_odd_nlat {
+                            let (mut r_ve, _, mut r_we, _, mut cpx_buf, mut scratch) = init_vec_fft();
+                            fold_vec_eq(k, &mut r_ve, &mut r_we, &mut cpx_buf, &mut scratch, ve_k, we_k);
+                        }
+                    }
+                }
             } else {
-                ve_ki[..tile * imid * mmax]
-                    .chunks_mut(imid * mmax)
-                    .zip(vo_ki[..tile * imm1 * mmax].chunks_mut(imm1 * mmax))
-                    .zip(we_ki[..tile * imid * mmax].chunks_mut(imid * mmax))
-                    .zip(wo_ki[..tile * imm1 * mmax].chunks_mut(imm1 * mmax))
-                    .enumerate()
-                    .for_each(do_vec_fold_r2c);
+                let (mut r_ve, mut r_vo, mut r_we, mut r_wo, mut cpx_buf, mut scratch) = init_vec_fft();
+                for tk in 0..tile {
+                    let k = start + tk;
+                    let ve_k = &mut ve_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                    let vo_k = &mut vo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                    let we_k = &mut we_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
+                    let wo_k = &mut wo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
+                    for i in 0..imm1 {
+                        fold_vec_pair(
+                            k,
+                            i,
+                            &mut r_ve,
+                            &mut r_vo,
+                            &mut r_we,
+                            &mut r_wo,
+                            &mut cpx_buf,
+                            &mut scratch,
+                            &mut ve_k[i * mmax..(i + 1) * mmax],
+                            &mut vo_k[i * mmax..(i + 1) * mmax],
+                            &mut we_k[i * mmax..(i + 1) * mmax],
+                            &mut wo_k[i * mmax..(i + 1) * mmax],
+                        );
+                    }
+                    if is_odd_nlat {
+                        fold_vec_eq(
+                            k,
+                            &mut r_ve,
+                            &mut r_we,
+                            &mut cpx_buf,
+                            &mut scratch,
+                            ve_k,
+                            we_k,
+                        );
+                    }
+                }
             }
 
-            let imm1_stride = imm1 * cols;
-            let imid_stride = imid * cols;
-
-            // Step 2 layout: for each m the right-hand side has col_mult columns per field (VrtDiv: B_re, B_im, C_re, C_im; DivOnly: B_re, B_im; VrtOnly: C_re, C_im).
-            // Fortran (vhaec1, case ityp = 0), with (x.re, x.im) = (x(i,2*mp1-2), x(i,2*mp1-1)) the cos/sin Fourier parts:
-            //   n - m even (loop 23, i <= imm1):  br += zv*vo(2mp1-2) + zw*we(2mp1-1);  bi += zv*vo(2mp1-1) - zw*we(2mp1-2)
-            //                                      cr += -zv*wo(2mp1-2) + zw*ve(2mp1-1);  ci += -zv*wo(2mp1-1) - zw*ve(2mp1-2)
-            //   n - m odd (loop 21, i <= imm1):   br += zv*ve(2mp1-2) + zw*wo(2mp1-1);  bi += zv*ve(2mp1-1) - zw*wo(2mp1-2)
-            //                                      cr += -zv*we(2mp1-2) + zw*vo(2mp1-1);  ci += -zv*we(2mp1-1) - zw*vo(2mp1-2)
-            // with zv, zw the vector Z tables (zvin, zwin). The packing below arranges these combinations as matrix columns.
-            // Step 2: Pack RHS matrices for each m
-            let do_pack_rhs_m = |(m, (((zve_m, zwe_m), zvo_m), zwo_m)): (
+            // Step 2: Pack RHS matrices per 8-wavenumber strip (cache-line-friendly reads from *_ki)
+            let pack_vec_strip = |(strip_idx, (((zve_s, zwe_s), zvo_s), zwo_s)): (
                 usize,
                 (((&mut [T], &mut [T]), &mut [T]), &mut [T]),
             )| {
+                let m0 = strip_idx * 8;
+                let m_cnt = zve_s.len() / imm1_stride;
                 for i in 0..imm1 {
-                    let r_zve = &mut zve_m[i * cols..(i + 1) * cols];
-                    let r_zwo = &mut zwo_m[i * cols..(i + 1) * cols];
                     for tk in 0..tile {
-                        let vo = vo_ki[(tk * imm1 + i) * mmax + m];
-                        let wo = wo_ki[(tk * imm1 + i) * mmax + m];
-                        match mode {
-                            VectorMode::VrtDiv => {
-                                r_zve[4 * tk] = vo.re;
-                                r_zve[4 * tk + 1] = vo.im;
-                                r_zve[4 * tk + 2] = -wo.re;
-                                r_zve[4 * tk + 3] = -wo.im;
-                                r_zwo[4 * tk] = wo.im;
-                                r_zwo[4 * tk + 1] = -wo.re;
-                                r_zwo[4 * tk + 2] = vo.im;
-                                r_zwo[4 * tk + 3] = -vo.re;
-                            }
-                            VectorMode::DivOnly => {
-                                r_zve[2 * tk] = vo.re;
-                                r_zve[2 * tk + 1] = vo.im;
-                                r_zwo[2 * tk] = wo.im;
-                                r_zwo[2 * tk + 1] = -wo.re;
-                            }
-                            VectorMode::VrtOnly => {
-                                r_zve[2 * tk] = -wo.re;
-                                r_zve[2 * tk + 1] = -wo.im;
-                                r_zwo[2 * tk] = vo.im;
-                                r_zwo[2 * tk + 1] = -vo.re;
+                        let base = (tk * imm1 + i) * mmax + m0;
+                        for dm in 0..m_cnt {
+                            let vo = vo_ki[base + dm];
+                            let wo = wo_ki[base + dm];
+                            let off_e = dm * imm1_stride + i * cols;
+                            let off_o = dm * imm1_stride + i * cols;
+                            match mode {
+                                VectorMode::VrtDiv => {
+                                    zve_s[off_e + 4 * tk] = vo.re;
+                                    zve_s[off_e + 4 * tk + 1] = vo.im;
+                                    zve_s[off_e + 4 * tk + 2] = -wo.re;
+                                    zve_s[off_e + 4 * tk + 3] = -wo.im;
+                                    zwo_s[off_o + 4 * tk] = wo.im;
+                                    zwo_s[off_o + 4 * tk + 1] = -wo.re;
+                                    zwo_s[off_o + 4 * tk + 2] = vo.im;
+                                    zwo_s[off_o + 4 * tk + 3] = -vo.re;
+                                }
+                                VectorMode::DivOnly => {
+                                    zve_s[off_e + 2 * tk] = vo.re;
+                                    zve_s[off_e + 2 * tk + 1] = vo.im;
+                                    zwo_s[off_o + 2 * tk] = wo.im;
+                                    zwo_s[off_o + 2 * tk + 1] = -wo.re;
+                                }
+                                VectorMode::VrtOnly => {
+                                    zve_s[off_e + 2 * tk] = -wo.re;
+                                    zve_s[off_e + 2 * tk + 1] = -wo.im;
+                                    zwo_s[off_o + 2 * tk] = vo.im;
+                                    zwo_s[off_o + 2 * tk + 1] = -vo.re;
+                                }
                             }
                         }
                     }
                 }
                 for i in 0..imid {
-                    let r_zwe = &mut zwe_m[i * cols..(i + 1) * cols];
-                    let r_zvo = &mut zvo_m[i * cols..(i + 1) * cols];
                     for tk in 0..tile {
-                        let ve = ve_ki[(tk * imid + i) * mmax + m];
-                        let we = we_ki[(tk * imid + i) * mmax + m];
-                        match mode {
-                            VectorMode::VrtDiv => {
-                                r_zwe[4 * tk] = we.im;
-                                r_zwe[4 * tk + 1] = -we.re;
-                                r_zwe[4 * tk + 2] = ve.im;
-                                r_zwe[4 * tk + 3] = -ve.re;
-                                r_zvo[4 * tk] = ve.re;
-                                r_zvo[4 * tk + 1] = ve.im;
-                                r_zvo[4 * tk + 2] = -we.re;
-                                r_zvo[4 * tk + 3] = -we.im;
-                            }
-                            VectorMode::DivOnly => {
-                                r_zwe[2 * tk] = we.im;
-                                r_zwe[2 * tk + 1] = -we.re;
-                                r_zvo[2 * tk] = ve.re;
-                                r_zvo[2 * tk + 1] = ve.im;
-                            }
-                            VectorMode::VrtOnly => {
-                                r_zwe[2 * tk] = ve.im;
-                                r_zwe[2 * tk + 1] = -ve.re;
-                                r_zvo[2 * tk] = -we.re;
-                                r_zvo[2 * tk + 1] = -we.im;
+                        let base = (tk * imid + i) * mmax + m0;
+                        for dm in 0..m_cnt {
+                            let ve = ve_ki[base + dm];
+                            let we = we_ki[base + dm];
+                            let off_e = dm * imid_stride + i * cols;
+                            let off_o = dm * imid_stride + i * cols;
+                            match mode {
+                                VectorMode::VrtDiv => {
+                                    zwe_s[off_e + 4 * tk] = we.im;
+                                    zwe_s[off_e + 4 * tk + 1] = -we.re;
+                                    zwe_s[off_e + 4 * tk + 2] = ve.im;
+                                    zwe_s[off_e + 4 * tk + 3] = -ve.re;
+                                    zvo_s[off_o + 4 * tk] = ve.re;
+                                    zvo_s[off_o + 4 * tk + 1] = ve.im;
+                                    zvo_s[off_o + 4 * tk + 2] = -we.re;
+                                    zvo_s[off_o + 4 * tk + 3] = -we.im;
+                                }
+                                VectorMode::DivOnly => {
+                                    zwe_s[off_e + 2 * tk] = we.im;
+                                    zwe_s[off_e + 2 * tk + 1] = -we.re;
+                                    zvo_s[off_o + 2 * tk] = ve.re;
+                                    zvo_s[off_o + 2 * tk + 1] = ve.im;
+                                }
+                                VectorMode::VrtOnly => {
+                                    zwe_s[off_e + 2 * tk] = ve.im;
+                                    zwe_s[off_e + 2 * tk + 1] = -ve.re;
+                                    zvo_s[off_o + 2 * tk] = -we.re;
+                                    zvo_s[off_o + 2 * tk + 1] = -we.im;
+                                }
                             }
                         }
                     }
@@ -1306,253 +1706,244 @@ impl FullGridEngine {
             };
             if par_m {
                 rhs_zv_even[..mmax * imm1_stride]
-                    .par_chunks_mut(imm1_stride)
-                    .zip(rhs_zw_even[..mmax * imid_stride].par_chunks_mut(imid_stride))
-                    .zip(rhs_zv_odd[..mmax * imid_stride].par_chunks_mut(imid_stride))
-                    .zip(rhs_zw_odd[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
+                    .par_chunks_mut(8 * imm1_stride)
+                    .zip(rhs_zw_even[..mmax * imid_stride].par_chunks_mut(8 * imid_stride))
+                    .zip(rhs_zv_odd[..mmax * imid_stride].par_chunks_mut(8 * imid_stride))
+                    .zip(rhs_zw_odd[..mmax * imm1_stride].par_chunks_mut(8 * imm1_stride))
                     .enumerate()
-                    .for_each(do_pack_rhs_m);
+                    .for_each(pack_vec_strip);
             } else {
                 rhs_zv_even[..mmax * imm1_stride]
-                    .chunks_mut(imm1_stride)
-                    .zip(rhs_zw_even[..mmax * imid_stride].chunks_mut(imid_stride))
-                    .zip(rhs_zv_odd[..mmax * imid_stride].chunks_mut(imid_stride))
-                    .zip(rhs_zw_odd[..mmax * imm1_stride].chunks_mut(imm1_stride))
+                    .chunks_mut(8 * imm1_stride)
+                    .zip(rhs_zw_even[..mmax * imid_stride].chunks_mut(8 * imid_stride))
+                    .zip(rhs_zv_odd[..mmax * imid_stride].chunks_mut(8 * imid_stride))
+                    .zip(rhs_zw_odd[..mmax * imm1_stride].chunks_mut(8 * imm1_stride))
                     .enumerate()
-                    .for_each(do_pack_rhs_m);
+                    .for_each(pack_vec_strip);
             }
 
-            // Step 3a, n - m even harmonics: zv_even (rows i < imm1) acts on vo/wo, and for m > 0 zw_even (rows i < imid, including the equator for odd nlat)
-            // acts on the rotated we/ve terms. For m = 0 only the zv term exists since wbar(0,n,theta) = 0 (wbar carries a factor m).
-            // Step 3a: n - m EVEN GEMMs
-            let spec_m_stride = max_rows * cols;
-            let do_vec_even = |(m, spec_m): (usize, &mut [T])| {
-                let ne = vt.zv_even.rows_for_m(m, ntrunc);
-                if ne == 0 {
-                    return;
+            // Step 3: Single merged Rayon pass for even + odd vector GEMMs + sqrt(n(n+1))/R scaling into spec_tri
+            {
+                let mut tri_blocks =
+                    split_triangular_mut(&mut spec_tri[..m_active_len * cols], mmax, ntrunc, cols);
+                let run_vec_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
+                    let m = *m;
+
+                    let ne = vt.zv_even.rows_for_m(m, ntrunc);
+                    if ne > 0 {
+                        let zv_blk = vt.zv_even.block_for_m(m, ntrunc);
+                        let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                        T::faer_gemm(
+                            tmp,
+                            ne,
+                            cols,
+                            Accum::Replace,
+                            zv_blk,
+                            ne,
+                            imm1,
+                            true,
+                            zve_m,
+                            imm1,
+                            cols,
+                        );
+                        if m > 0 && imid > 0 {
+                            let zw_blk = vt.zw_even.block_for_m(m, ntrunc);
+                            let zwe_m = &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
+                            T::faer_gemm(
+                                tmp,
+                                ne,
+                                cols,
+                                Accum::Add,
+                                zw_blk,
+                                ne,
+                                imid,
+                                true,
+                                zwe_m,
+                                imid,
+                                cols,
+                            );
+                        }
+                        for r in 0..ne {
+                            let n = m + 2 * r;
+                            let dst_row = &mut tri_m[(2 * r) * cols..(2 * r + 1) * cols];
+                            if n == 0 || (n == nlat - 1 && m % 2 == 0) {
+                                dst_row.fill(T::ZERO);
+                                continue;
+                            }
+                            let nf = n_factors[n];
+                            let src_row = &tmp[r * cols..(r + 1) * cols];
+                            match mode {
+                                VectorMode::VrtDiv => {
+                                    for tk in 0..tile {
+                                        dst_row[4 * tk] = -nf * src_row[4 * tk];
+                                        dst_row[4 * tk + 1] = -nf * src_row[4 * tk + 1];
+                                        dst_row[4 * tk + 2] = nf * src_row[4 * tk + 2];
+                                        dst_row[4 * tk + 3] = nf * src_row[4 * tk + 3];
+                                    }
+                                }
+                                VectorMode::DivOnly => {
+                                    for c in 0..cols {
+                                        dst_row[c] = -nf * src_row[c];
+                                    }
+                                }
+                                VectorMode::VrtOnly => {
+                                    for c in 0..cols {
+                                        dst_row[c] = nf * src_row[c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let no = vt.zv_odd.rows_for_m(m, ntrunc);
+                    if no > 0 {
+                        let zv_blk = vt.zv_odd.block_for_m(m, ntrunc);
+                        let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
+                        T::faer_gemm(
+                            tmp,
+                            no,
+                            cols,
+                            Accum::Replace,
+                            zv_blk,
+                            no,
+                            imid,
+                            true,
+                            zvo_m,
+                            imid,
+                            cols,
+                        );
+                        if m > 0 && imm1 > 0 {
+                            let zw_blk = vt.zw_odd.block_for_m(m, ntrunc);
+                            let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                            T::faer_gemm(
+                                tmp,
+                                no,
+                                cols,
+                                Accum::Add,
+                                zw_blk,
+                                no,
+                                imm1,
+                                true,
+                                zwo_m,
+                                imm1,
+                                cols,
+                            );
+                        }
+                        for r in 0..no {
+                            let n = m + 1 + 2 * r;
+                            let dst_row = &mut tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols];
+                            if n == nlat - 1 && m % 2 == 0 {
+                                dst_row.fill(T::ZERO);
+                                continue;
+                            }
+                            let nf = n_factors[n];
+                            let src_row = &tmp[r * cols..(r + 1) * cols];
+                            match mode {
+                                VectorMode::VrtDiv => {
+                                    for tk in 0..tile {
+                                        dst_row[4 * tk] = -nf * src_row[4 * tk];
+                                        dst_row[4 * tk + 1] = -nf * src_row[4 * tk + 1];
+                                        dst_row[4 * tk + 2] = nf * src_row[4 * tk + 2];
+                                        dst_row[4 * tk + 3] = nf * src_row[4 * tk + 3];
+                                    }
+                                }
+                                VectorMode::DivOnly => {
+                                    for c in 0..cols {
+                                        dst_row[c] = -nf * src_row[c];
+                                    }
+                                }
+                                VectorMode::VrtOnly => {
+                                    for c in 0..cols {
+                                        dst_row[c] = nf * src_row[c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if par_m {
+                    tri_blocks
+                        .par_iter_mut()
+                        .with_max_len(1)
+                        .for_each_init(|| vec![T::ZERO; max_rows * cols], run_vec_m);
+                } else {
+                    let mut tmp = vec![T::ZERO; max_rows * cols];
+                    for blk in &mut tri_blocks {
+                        run_vec_m(&mut tmp, blk);
+                    }
                 }
-                let zv_blk = vt.zv_even.block_for_m(m, ntrunc);
-                let zve_m = &rhs_zv_even[m * imm1_stride..(m + 1) * imm1_stride];
-                T::faer_gemm(
-                    spec_m,
-                    ne,
-                    cols,
-                    Accum::Replace,
-                    zv_blk,
-                    ne,
-                    imm1,
-                    true,
-                    zve_m,
-                    imm1,
-                    cols,
-                );
-                if m > 0 && imid > 0 {
-                    let zw_blk = vt.zw_even.block_for_m(m, ntrunc);
-                    let zwe_m = &rhs_zw_even[m * imid_stride..(m + 1) * imid_stride];
-                    T::faer_gemm(
-                        spec_m,
-                        ne,
-                        cols,
-                        Accum::Add,
-                        zw_blk,
-                        ne,
-                        imid,
-                        true,
-                        zwe_m,
-                        imid,
-                        cols,
-                    );
-                }
-            };
-            if par_m {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .par_chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_vec_even);
-            } else {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_vec_even);
             }
 
-            self.scatter_vrtdiv_parity(
-                &spec_buf_m,
-                spec_m_stride,
-                cols,
-                mmax,
-                ntrunc,
-                nmdim,
-                start,
-                tile,
-                true,
-                vt,
-                &n_factors,
-                mode,
-                out_vrt.as_deref_mut(),
-                out_div.as_deref_mut(),
-            );
-
-            // Step 3b, n - m odd harmonics: zv_odd (rows i < imid) acts on ve/we, and for m > 0 zw_odd (rows i < imm1) on the rotated wo/vo terms (zv/zw tables of vhaec, np1 = mp2,...,ndo2).
-            // Step 3b: n - m ODD GEMMs
-            let do_vec_odd = |(m, spec_m): (usize, &mut [T])| {
-                let no = vt.zv_odd.rows_for_m(m, ntrunc);
-                if no == 0 {
-                    return;
+            // Step 4: Sequential contiguous scatter per field (parallel across tile)
+            let par_scatter = tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD;
+            match mode {
+                VectorMode::VrtDiv => {
+                    if let (Some(vrt_all), Some(div_all)) =
+                        (out_vrt.as_deref_mut(), out_div.as_deref_mut())
+                    {
+                        let v_tile = &mut vrt_all[start * nmdim..(start + tile) * nmdim];
+                        let d_tile = &mut div_all[start * nmdim..(start + tile) * nmdim];
+                        let scatter_both = |(tk, (v_row, d_row)): (
+                            usize,
+                            (&mut [Complex<T>], &mut [Complex<T>]),
+                        )| {
+                            for nm in 0..m_active_len {
+                                let idx = nm * cols + 4 * tk;
+                                d_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
+                                v_row[nm] = Complex::new(spec_tri[idx + 2], spec_tri[idx + 3]);
+                            }
+                        };
+                        if par_scatter {
+                            v_tile
+                                .par_chunks_mut(nmdim)
+                                .zip(d_tile.par_chunks_mut(nmdim))
+                                .enumerate()
+                                .for_each(scatter_both);
+                        } else {
+                            v_tile
+                                .chunks_mut(nmdim)
+                                .zip(d_tile.chunks_mut(nmdim))
+                                .enumerate()
+                                .for_each(scatter_both);
+                        }
+                    }
                 }
-                let zv_blk = vt.zv_odd.block_for_m(m, ntrunc);
-                let zvo_m = &rhs_zv_odd[m * imid_stride..(m + 1) * imid_stride];
-                T::faer_gemm(
-                    spec_m,
-                    no,
-                    cols,
-                    Accum::Replace,
-                    zv_blk,
-                    no,
-                    imid,
-                    true,
-                    zvo_m,
-                    imid,
-                    cols,
-                );
-                if m > 0 && imm1 > 0 {
-                    let zw_blk = vt.zw_odd.block_for_m(m, ntrunc);
-                    let zwo_m = &rhs_zw_odd[m * imm1_stride..(m + 1) * imm1_stride];
-                    T::faer_gemm(
-                        spec_m,
-                        no,
-                        cols,
-                        Accum::Add,
-                        zw_blk,
-                        no,
-                        imm1,
-                        true,
-                        zwo_m,
-                        imm1,
-                        cols,
-                    );
+                VectorMode::DivOnly => {
+                    if let Some(div_all) = out_div.as_deref_mut() {
+                        let d_tile = &mut div_all[start * nmdim..(start + tile) * nmdim];
+                        let scatter_one = |(tk, d_row): (usize, &mut [Complex<T>])| {
+                            for nm in 0..m_active_len {
+                                let idx = nm * cols + 2 * tk;
+                                d_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
+                            }
+                        };
+                        if par_scatter {
+                            d_tile.par_chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                        } else {
+                            d_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                        }
+                    }
                 }
-            };
-            if par_m {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .par_chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_vec_odd);
-            } else {
-                spec_buf_m[..mmax * spec_m_stride]
-                    .chunks_mut(spec_m_stride)
-                    .enumerate()
-                    .for_each(do_vec_odd);
+                VectorMode::VrtOnly => {
+                    if let Some(vrt_all) = out_vrt.as_deref_mut() {
+                        let v_tile = &mut vrt_all[start * nmdim..(start + tile) * nmdim];
+                        let scatter_one = |(tk, v_row): (usize, &mut [Complex<T>])| {
+                            for nm in 0..m_active_len {
+                                let idx = nm * cols + 2 * tk;
+                                v_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
+                            }
+                        };
+                        if par_scatter {
+                            v_tile.par_chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                        } else {
+                            v_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                        }
+                    }
+                }
             }
-
-            self.scatter_vrtdiv_parity(
-                &spec_buf_m,
-                spec_m_stride,
-                cols,
-                mmax,
-                ntrunc,
-                nmdim,
-                start,
-                tile,
-                false,
-                vt,
-                &n_factors,
-                mode,
-                out_vrt.as_deref_mut(),
-                out_div.as_deref_mut(),
-            );
 
             start += tile;
-        }
-    }
-
-    /// Scatter the per-`m` GEMM results of one parity into the packed vorticity/divergence spectra.
-    ///
-    /// `is_even` selects the `n - m` even (`true`) or odd (`false`) harmonics, with degree
-    /// `n = m + r_offset + 2*r` for row `r` (`r_offset` 0 or 1). `spec_buf_m` holds the product
-    /// for each `m` with row stride `spec_m_stride` and `cols` columns per row (4 per field for
-    /// `VrtDiv`, else 2); `start` and `tile` select the fields written (`nmdim` entries per field).
-    /// The results are scaled by `n_factors[n] = sqrt(n(n+1))/rsphere`, with divergence negated.
-    ///
-    /// Fortran: twodtooned_vrtdiv.f / twodtooned_vrtdiv, i.e.
-    /// `divspec = -(sqrt(n(n-1))/rsphere)*scale*cmplx(br,bi)` and
-    /// `vrtspec = (sqrt(n(n-1))/rsphere)*scale*cmplx(cr,ci)` with 1-based `n` and `scale = 0.5`
-    ///
-    /// Difference from Fortran: the conversion is fused with the packing of the triangular array and
-    /// operates on the GEMM output directly; entries with `n == 0` or (`n == nlat-1` and even `m`)
-    /// are skipped (left zero), the `ndo1`/`ndo2` rule of the Fortran vector routines.
-    #[allow(clippy::too_many_arguments)]
-    fn scatter_vrtdiv_parity<T: ShtFloat>(
-        &self,
-        spec_buf_m: &[T],
-        spec_m_stride: usize,
-        cols: usize,
-        mmax: usize,
-        ntrunc: usize,
-        nmdim: usize,
-        start: usize,
-        tile: usize,
-        is_even: bool,
-        vt: &VectorTables<T>,
-        n_factors: &[T],
-        mode: VectorMode,
-        mut out_vrt: Option<&mut [Complex<T>]>,
-        mut out_div: Option<&mut [Complex<T>]>,
-    ) {
-        let mut r_offset = if is_even { 0 } else { 1 };
-        let _ = r_offset;
-        r_offset = if is_even { 0 } else { 1 };
-        // Loop over zonal wavenumbers m (mp1 = m+1 in Fortran).
-        for m in 0..mmax {
-            let nrows = if is_even {
-                vt.zv_even.rows_for_m(m, ntrunc)
-            } else {
-                vt.zv_odd.rows_for_m(m, ntrunc)
-            };
-            if nrows == 0 {
-                continue;
-            }
-            let m_base = spectral_offset(m, ntrunc);
-            let spec_m = &spec_buf_m[m * spec_m_stride..];
-            for r in 0..nrows {
-                let n = m + r_offset + 2 * r;
-                // Skip n = 0 (no vector harmonic) and n = nlat-1 with even m: br, bi, cr, ci(m+1,nlat) are assumed zero for even m.
-                if n == 0 || (n == self.nlat - 1 && m % 2 == 0) {
-                    continue;
-                }
-                // Packed triangular index of (m, n): spectral_offset(m, ntrunc) + (n - m), the nmstrt + n - m + 1 of twodtooned_vrtdiv.f (0-based).
-                let nm = m_base + (n - m);
-                let nf = n_factors[n];
-                let src_row = &spec_m[r * cols..(r + 1) * cols];
-                match mode {
-                    VectorMode::VrtDiv => {
-                        if let (Some(vrt), Some(div)) = (out_vrt.as_deref_mut(), out_div.as_deref_mut()) {
-                            for tk in 0..tile {
-                                let out_idx = (start + tk) * nmdim + nm;
-                                // divspec = -sqrt(n(n+1))/rsphere * (B_re, B_im);  vrtspec = +sqrt(n(n+1))/rsphere * (C_re, C_im)  (twodtooned_vrtdiv.f).
-                                div[out_idx] = Complex::new(-nf * src_row[4 * tk], -nf * src_row[4 * tk + 1]);
-                                vrt[out_idx] = Complex::new(nf * src_row[4 * tk + 2], nf * src_row[4 * tk + 3]);
-                            }
-                        }
-                    }
-                    VectorMode::DivOnly => {
-                        if let Some(div) = out_div.as_deref_mut() {
-                            for tk in 0..tile {
-                                let out_idx = (start + tk) * nmdim + nm;
-                                div[out_idx] = Complex::new(-nf * src_row[2 * tk], -nf * src_row[2 * tk + 1]);
-                            }
-                        }
-                    }
-                    VectorMode::VrtOnly => {
-                        if let Some(vrt) = out_vrt.as_deref_mut() {
-                            for tk in 0..tile {
-                                let out_idx = (start + tk) * nmdim + nm;
-                                vrt[out_idx] = Complex::new(nf * src_row[2 * tk], nf * src_row[2 * tk + 1]);
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -1627,19 +2018,25 @@ impl FullGridEngine {
         if nt == 0 {
             return;
         }
+        let has_vrt = vrtspec.is_some() && !is_grad;
+        let has_div = divspec.is_some();
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let plane = nlat * nlon;
+        if !has_div && !has_vrt {
+            out_u[..nt * plane].fill(T::ZERO);
+            out_v[..nt * plane].fill(T::ZERO);
+            return;
+        }
+
         let tables = self.tables::<T>();
         let vt: &VectorTables<T> = tables.ensure_vector();
         let imid = tables.imid;
         let imm1 = tables.imm1;
         let mmax = tables.mmax_vector.min(ntrunc + 1);
-        let nlat = self.nlat;
-        let nlon = self.nlon;
         let nfreq = nlon / 2 + 1;
         let is_odd_nlat = nlat % 2 == 1;
 
-        // Precompute spectral conversion factors:
-        // getuv: B = -rsphere / sqrt(n*(n+1)) * divspec, C = +rsphere / sqrt(n*(n+1)) * vrtspec
-        // getgrad: divspec = -n*(n+1)/rsphere^2 * phi => B = +sqrt(n*(n+1)) / rsphere * phi, C = 0
         let mut n_factors = vec![T::ZERO; ntrunc + 1];
         for n in 1..=ntrunc {
             let nf = n as f64;
@@ -1651,370 +2048,570 @@ impl FullGridEngine {
             n_factors[n] = T::from_real(val);
         }
 
+        let col_mult = 4usize;
         let per_field_bytes =
-            (4 * nlat * nlon + 8 * mmax * imid * 2 + 4 * nlat * nfreq) * T::BYTES;
+            (4 * plane + 2 * col_mult * mmax * imid + 4 * nlat * nfreq) * T::BYTES;
         let max_tile = compute_tile_size(per_field_bytes, nt);
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
         let scratch_len = c2r.get_scratch_len();
+        let nthreads = rayon::current_num_threads().max(1);
 
-        // Vorticity coefficients are ignored for the gradient; divergence (B) coefficients are only used when a spectrum was supplied.
-        let has_vrt = vrtspec.is_some() && !is_grad;
-        let has_div = divspec.is_some();
+        let max_cols = col_mult * max_tile;
+        let max_imid_stride = padded_stride(imid * max_cols);
+        let max_imm1_stride = padded_stride(imm1 * max_cols);
 
-        // Output of GEMM for each m:
-        // ve, we: (imid, 2*tile) each; vo, wo: (imm1, 2*tile) each
-        let mut ve_m_buf = vec![T::ZERO; mmax * imid * 2 * max_tile];
-        let mut we_m_buf = vec![T::ZERO; mmax * imid * 2 * max_tile];
-        let mut vo_m_buf = vec![T::ZERO; mmax * imm1 * 2 * max_tile];
-        let mut wo_m_buf = vec![T::ZERO; mmax * imm1 * 2 * max_tile];
+        // Unified 4*tile column layout:
+        //   vw_e cols 0..2t = ve, 2t..4t = we; vw_o cols 0..2t = vo, 2t..4t = wo
+        let mut vw_e_buf = vec![T::ZERO; mmax * max_imid_stride];
+        let mut vw_o_buf = vec![T::ZERO; mmax * max_imm1_stride];
 
-        let max_rows = vt.v_even.rows_for_m(0, ntrunc).max(vt.v_odd.rows_for_m(0, ntrunc)).max(1);
-        let mut spec_b_buf = vec![T::ZERO; mmax * max_rows * 2 * max_tile];
-        let mut spec_c_buf = vec![T::ZERO; mmax * max_rows * 2 * max_tile];
-        let mut spec_rot_buf = vec![T::ZERO; mmax * max_rows * 2 * max_tile];
+        let max_rows = vt
+            .v_even
+            .rows_for_m(0, ntrunc)
+            .max(vt.v_odd.rows_for_m(0, ntrunc))
+            .max(1);
 
         let mut start = 0usize;
         while start < nt {
             let tile = (nt - start).min(max_tile);
-            let cols = 2 * tile;
-            let imid_stride = imid * cols;
-            let imm1_stride = imm1 * cols;
-            let spec_m_stride = max_rows * cols;
-            let par_fields = tile >= 2 && tile * nlat * nlon >= PAR_WORK_THRESHOLD;
+            let cols = col_mult * tile;
+            let rhs_half_cols = 2 * tile;
+            let imid_stride = padded_stride(imid * cols);
+            let imm1_stride = padded_stride(imm1 * cols);
+            let work_elems = tile * plane;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            // --- Part A: n - m EVEN (V_even -> vo, -C -> wo; W_even -> ve, we) ---
-            let do_uv_even = |(m, ((((((ve_m, we_m), vo_m), wo_m), sb_m), sc_m), srot_m)): (
-                usize,
-                (
-                    (((((&mut [T], &mut [T]), &mut [T]), &mut [T]), &mut [T]), &mut [T]),
-                    &mut [T],
-                ),
-            )| {
+            let do_uv_m = |scratch_rhs: &mut (Vec<T>, Vec<T>),
+                           (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
+                let (v_rhs, w_rhs) = scratch_rhs;
                 let ne = vt.v_even.rows_for_m(m, ntrunc);
-                if ne == 0 {
-                    ve_m.fill(T::ZERO);
-                    we_m.fill(T::ZERO);
-                    vo_m.fill(T::ZERO);
-                    wo_m.fill(T::ZERO);
-                    return;
-                }
-                let m_base = spectral_offset(m, ntrunc);
-                for r in 0..ne {
-                    let n = m + 2 * r;
-                    let nm = m_base + 2 * r;
-                    let nf = n_factors[n];
-                    // Skip n = 0 and n = nlat-1 with even m (br, bi, cr, ci(m+1,nlat) are assumed zero for even m; ndo1/ndo2 rule of vhsec).
-                    let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
-                    for tk in 0..tile {
-                        // B = (br, bi) from the divergence spectrum; m = 0 has no sine part so the imaginary part is zero.
-                        let (bre, bim) = if skip || !has_div {
-                            (T::ZERO, T::ZERO)
-                        } else {
-                            let d = divspec.unwrap()[[start + tk, nm]];
-                            if is_grad {
-                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
-                            } else {
-                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                            }
-                        };
-                        // C = (cr, ci) from the vorticity spectrum.
-                        let (cre, cim) = if skip || !has_vrt {
-                            (T::ZERO, T::ZERO)
-                        } else {
-                            let v = vrtspec.unwrap()[[start + tk, nm]];
-                            (nf * v.re, if m == 0 { T::ZERO } else { nf * v.im })
-                        };
-                        sb_m[r * cols + 2 * tk] = bre;
-                        sb_m[r * cols + 2 * tk + 1] = bim;
-                        sc_m[r * cols + 2 * tk] = -cre;
-                        sc_m[r * cols + 2 * tk + 1] = -cim;
-                    }
-                }
-
-                // Fortran (vhsec): the V table (vbar) maps B to the colatitudinal part of the n - m even harmonics (equatorially odd rows i < imm1),
-                // vo = V_even * B and wo = -V_even * C (the sc_m buffer holds -C).
-                let v_blk = vt.v_even.block_for_m(m, ntrunc);
-                if imm1 > 0 {
-                    if has_div {
-                        T::faer_gemm(vo_m, imm1, cols, Accum::Replace, v_blk, imm1, ne, false, sb_m, ne, cols);
-                    } else {
-                        vo_m.fill(T::ZERO);
-                    }
-                    if has_vrt {
-                        T::faer_gemm(wo_m, imm1, cols, Accum::Replace, v_blk, imm1, ne, false, sc_m, ne, cols);
-                    } else {
-                        wo_m.fill(T::ZERO);
-                    }
-                }
-
-                // wbar(m,n,theta) carries a factor m, so the W-table terms only exist for m > 0. The 90-degree rotations of (re, im) below (multiplication by i) realize the
-                // i*wbar components of bbar = (vbar, i*wbar) and cbar = (i*wbar, -vbar).
-                if m > 0 && imid > 0 {
-                    let w_blk = vt.w_even.block_for_m(m, ntrunc);
-                    if has_vrt {
-                        for r in 0..ne {
-                            for tk in 0..tile {
-                                let neg_cre = sc_m[r * cols + 2 * tk];
-                                let neg_cim = sc_m[r * cols + 2 * tk + 1];
-                                srot_m[r * cols + 2 * tk] = neg_cim;
-                                srot_m[r * cols + 2 * tk + 1] = -neg_cre;
-                            }
-                        }
-                        T::faer_gemm(ve_m, imid, cols, Accum::Replace, w_blk, imid, ne, false, srot_m, ne, cols);
-                    } else {
-                        ve_m.fill(T::ZERO);
-                    }
-                    if has_div {
-                        for r in 0..ne {
-                            for tk in 0..tile {
-                                let bre = sb_m[r * cols + 2 * tk];
-                                let bim = sb_m[r * cols + 2 * tk + 1];
-                                srot_m[r * cols + 2 * tk] = -bim;
-                                srot_m[r * cols + 2 * tk + 1] = bre;
-                            }
-                        }
-                        T::faer_gemm(we_m, imid, cols, Accum::Replace, w_blk, imid, ne, false, srot_m, ne, cols);
-                    } else {
-                        we_m.fill(T::ZERO);
-                    }
-                } else {
-                    ve_m.fill(T::ZERO);
-                    we_m.fill(T::ZERO);
-                }
-            };
-            if par_m {
-                ve_m_buf[..mmax * imid_stride]
-                    .par_chunks_mut(imid_stride)
-                    .zip(we_m_buf[..mmax * imid_stride].par_chunks_mut(imid_stride))
-                    .zip(vo_m_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
-                    .zip(wo_m_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
-                    .zip(spec_b_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .zip(spec_c_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .zip(spec_rot_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .enumerate()
-                    .for_each(do_uv_even);
-            } else {
-                ve_m_buf[..mmax * imid_stride]
-                    .chunks_mut(imid_stride)
-                    .zip(we_m_buf[..mmax * imid_stride].chunks_mut(imid_stride))
-                    .zip(vo_m_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
-                    .zip(wo_m_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
-                    .zip(spec_b_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .zip(spec_c_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .zip(spec_rot_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .enumerate()
-                    .for_each(do_uv_even);
-            }
-
-            // --- Part B: n - m ODD (V_odd -> ve, we [Accum::Add]; W_odd -> vo, wo [Accum::Add]) ---
-            let do_uv_odd = |(m, ((((((ve_m, we_m), vo_m), wo_m), sb_m), sc_m), srot_m)): (
-                usize,
-                (
-                    (((((&mut [T], &mut [T]), &mut [T]), &mut [T]), &mut [T]), &mut [T]),
-                    &mut [T],
-                ),
-            )| {
                 let no = vt.v_odd.rows_for_m(m, ntrunc);
-                if no == 0 {
-                    return;
-                }
                 let m_base = spectral_offset(m, ntrunc);
-                for r in 0..no {
-                    // n = m + 1 + 2r (n - m odd): only n = nlat-1 with even m is excluded.
-                    let n = m + 1 + 2 * r;
-                    let nm = m_base + 1 + 2 * r;
-                    let nf = n_factors[n];
-                    let skip = n == nlat - 1 && m % 2 == 0;
-                    for tk in 0..tile {
-                        let (bre, bim) = if skip || !has_div {
-                            (T::ZERO, T::ZERO)
+                let vwe_active = &mut vwe_m[..imid * cols];
+                let vwo_active = &mut vwo_m[..imm1 * cols];
+
+                match (has_div, has_vrt) {
+                    (true, true) => {
+                        if ne == 0 {
+                            vwe_active.fill(T::ZERO);
+                            vwo_active.fill(T::ZERO);
                         } else {
-                            let d = divspec.unwrap()[[start + tk, nm]];
-                            if is_grad {
-                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                            for r in 0..ne {
+                                let n = m + 2 * r;
+                                let nm = m_base + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                let row_off = r * cols;
+                                for tk in 0..tile {
+                                    let (bre, bim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let d = divspec.unwrap()[[start + tk, nm]];
+                                        if is_grad {
+                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                        } else {
+                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                        }
+                                    };
+                                    let (ncre, ncim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let v = vrtspec.unwrap()[[start + tk, nm]];
+                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                    };
+                                    v_rhs[row_off + 2 * tk] = bre;
+                                    v_rhs[row_off + 2 * tk + 1] = bim;
+                                    v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
+                                    v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
+                                    w_rhs[row_off + 2 * tk] = ncim;
+                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                    w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
+                                    w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
+                                }
+                            }
+                            if imm1 > 0 {
+                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                T::faer_gemm(
+                                    vwo_active, imm1, cols, Accum::Replace, v_blk, imm1, ne, false,
+                                    v_rhs, ne, cols,
+                                );
+                            }
+                            if m > 0 && imid > 0 {
+                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                T::faer_gemm(
+                                    vwe_active, imid, cols, Accum::Replace, w_blk, imid, ne, false,
+                                    w_rhs, ne, cols,
+                                );
                             } else {
-                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                            }
-                        };
-                        let (cre, cim) = if skip || !has_vrt {
-                            (T::ZERO, T::ZERO)
-                        } else {
-                            let v = vrtspec.unwrap()[[start + tk, nm]];
-                            (nf * v.re, if m == 0 { T::ZERO } else { nf * v.im })
-                        };
-                        sb_m[r * cols + 2 * tk] = bre;
-                        sb_m[r * cols + 2 * tk + 1] = bim;
-                        sc_m[r * cols + 2 * tk] = -cre;
-                        sc_m[r * cols + 2 * tk + 1] = -cim;
-                    }
-                }
-
-                // Odd parity: V_odd (rows i < imid, including the equator for odd nlat) accumulates into ve and we; W_odd (rows i < imm1) into vo and wo.
-                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
-                if imid > 0 {
-                    if has_div {
-                        T::faer_gemm(ve_m, imid, cols, Accum::Add, v_blk, imid, no, false, sb_m, no, cols);
-                    }
-                    if has_vrt {
-                        T::faer_gemm(we_m, imid, cols, Accum::Add, v_blk, imid, no, false, sc_m, no, cols);
-                    }
-                }
-
-                if m > 0 && imm1 > 0 {
-                    let w_blk = vt.w_odd.block_for_m(m, ntrunc);
-                    if has_vrt {
-                        for r in 0..no {
-                            for tk in 0..tile {
-                                let neg_cre = sc_m[r * cols + 2 * tk];
-                                let neg_cim = sc_m[r * cols + 2 * tk + 1];
-                                srot_m[r * cols + 2 * tk] = neg_cim;
-                                srot_m[r * cols + 2 * tk + 1] = -neg_cre;
+                                vwe_active.fill(T::ZERO);
                             }
                         }
-                        T::faer_gemm(vo_m, imm1, cols, Accum::Add, w_blk, imm1, no, false, srot_m, no, cols);
-                    }
-                    if has_div {
-                        for r in 0..no {
-                            for tk in 0..tile {
-                                let bre = sb_m[r * cols + 2 * tk];
-                                let bim = sb_m[r * cols + 2 * tk + 1];
-                                srot_m[r * cols + 2 * tk] = -bim;
-                                srot_m[r * cols + 2 * tk + 1] = bre;
+
+                        if no > 0 {
+                            for r in 0..no {
+                                let n = m + 1 + 2 * r;
+                                let nm = m_base + 1 + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == nlat - 1 && m % 2 == 0;
+                                let row_off = r * cols;
+                                for tk in 0..tile {
+                                    let (bre, bim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let d = divspec.unwrap()[[start + tk, nm]];
+                                        if is_grad {
+                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                        } else {
+                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                        }
+                                    };
+                                    let (ncre, ncim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let v = vrtspec.unwrap()[[start + tk, nm]];
+                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                    };
+                                    v_rhs[row_off + 2 * tk] = bre;
+                                    v_rhs[row_off + 2 * tk + 1] = bim;
+                                    v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
+                                    v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
+                                    w_rhs[row_off + 2 * tk] = ncim;
+                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                    w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
+                                    w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
+                                }
+                            }
+                            if imid > 0 {
+                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm(
+                                    vwe_active, imid, cols, Accum::Add, v_blk, imid, no, false,
+                                    v_rhs, no, cols,
+                                );
+                            }
+                            if m > 0 && imm1 > 0 {
+                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm(
+                                    vwo_active, imm1, cols, Accum::Add, w_blk, imm1, no, false,
+                                    w_rhs, no, cols,
+                                );
                             }
                         }
-                        T::faer_gemm(wo_m, imm1, cols, Accum::Add, w_blk, imm1, no, false, srot_m, no, cols);
                     }
+                    (true, false) => {
+                        vwe_active.fill(T::ZERO);
+                        vwo_active.fill(T::ZERO);
+                        let div = divspec.unwrap();
+                        if ne > 0 {
+                            for r in 0..ne {
+                                let n = m + 2 * r;
+                                let nm = m_base + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                let row_off = r * rhs_half_cols;
+                                for tk in 0..tile {
+                                    let (bre, bim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let d = div[[start + tk, nm]];
+                                        if is_grad {
+                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                        } else {
+                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                        }
+                                    };
+                                    v_rhs[row_off + 2 * tk] = bre;
+                                    v_rhs[row_off + 2 * tk + 1] = bim;
+                                    w_rhs[row_off + 2 * tk] = -bim;
+                                    w_rhs[row_off + 2 * tk + 1] = bre;
+                                }
+                            }
+                            if imm1 > 0 {
+                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwo_active, imm1, cols, 0, Accum::Replace, v_blk, ne, v_rhs,
+                                    rhs_half_cols,
+                                );
+                            }
+                            if m > 0 && imid > 0 {
+                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwe_active, imid, cols, rhs_half_cols, Accum::Replace, w_blk,
+                                    ne, w_rhs, rhs_half_cols,
+                                );
+                            }
+                        }
+                        if no > 0 {
+                            for r in 0..no {
+                                let n = m + 1 + 2 * r;
+                                let nm = m_base + 1 + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == nlat - 1 && m % 2 == 0;
+                                let row_off = r * rhs_half_cols;
+                                for tk in 0..tile {
+                                    let (bre, bim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let d = div[[start + tk, nm]];
+                                        if is_grad {
+                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                        } else {
+                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                        }
+                                    };
+                                    v_rhs[row_off + 2 * tk] = bre;
+                                    v_rhs[row_off + 2 * tk + 1] = bim;
+                                    w_rhs[row_off + 2 * tk] = -bim;
+                                    w_rhs[row_off + 2 * tk + 1] = bre;
+                                }
+                            }
+                            if imid > 0 {
+                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwe_active, imid, cols, 0, Accum::Replace, v_blk, no, v_rhs,
+                                    rhs_half_cols,
+                                );
+                            }
+                            if m > 0 && imm1 > 0 {
+                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, w_blk,
+                                    no, w_rhs, rhs_half_cols,
+                                );
+                            }
+                        }
+                    }
+                    (false, true) => {
+                        vwe_active.fill(T::ZERO);
+                        vwo_active.fill(T::ZERO);
+                        let vrt = vrtspec.unwrap();
+                        if ne > 0 {
+                            for r in 0..ne {
+                                let n = m + 2 * r;
+                                let nm = m_base + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                let row_off = r * rhs_half_cols;
+                                for tk in 0..tile {
+                                    let (ncre, ncim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let v = vrt[[start + tk, nm]];
+                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                    };
+                                    v_rhs[row_off + 2 * tk] = ncre;
+                                    v_rhs[row_off + 2 * tk + 1] = ncim;
+                                    w_rhs[row_off + 2 * tk] = ncim;
+                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                }
+                            }
+                            if imm1 > 0 {
+                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, v_blk,
+                                    ne, v_rhs, rhs_half_cols,
+                                );
+                            }
+                            if m > 0 && imid > 0 {
+                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwe_active, imid, cols, 0, Accum::Replace, w_blk, ne, w_rhs,
+                                    rhs_half_cols,
+                                );
+                            }
+                        }
+                        if no > 0 {
+                            for r in 0..no {
+                                let n = m + 1 + 2 * r;
+                                let nm = m_base + 1 + 2 * r;
+                                let nf = n_factors[n];
+                                let skip = n == nlat - 1 && m % 2 == 0;
+                                let row_off = r * rhs_half_cols;
+                                for tk in 0..tile {
+                                    let (ncre, ncim) = if skip {
+                                        (T::ZERO, T::ZERO)
+                                    } else {
+                                        let v = vrt[[start + tk, nm]];
+                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                    };
+                                    v_rhs[row_off + 2 * tk] = ncre;
+                                    v_rhs[row_off + 2 * tk + 1] = ncim;
+                                    w_rhs[row_off + 2 * tk] = ncim;
+                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                }
+                            }
+                            if imid > 0 {
+                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwe_active, imid, cols, rhs_half_cols, Accum::Replace, v_blk,
+                                    no, v_rhs, rhs_half_cols,
+                                );
+                            }
+                            if m > 0 && imm1 > 0 {
+                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                T::faer_gemm_dst_subcols(
+                                    vwo_active, imm1, cols, 0, Accum::Replace, w_blk, no, w_rhs,
+                                    rhs_half_cols,
+                                );
+                            }
+                        }
+                    }
+                    (false, false) => unreachable!(),
                 }
             };
+
             if par_m {
-                ve_m_buf[..mmax * imid_stride]
+                vw_e_buf[..mmax * imid_stride]
                     .par_chunks_mut(imid_stride)
-                    .zip(we_m_buf[..mmax * imid_stride].par_chunks_mut(imid_stride))
-                    .zip(vo_m_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
-                    .zip(wo_m_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
-                    .zip(spec_b_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .zip(spec_c_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
-                    .zip(spec_rot_buf[..mmax * spec_m_stride].par_chunks_mut(spec_m_stride))
+                    .zip(vw_o_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
                     .enumerate()
-                    .for_each(do_uv_odd);
+                    .for_each_init(
+                        || (vec![T::ZERO; max_rows * cols], vec![T::ZERO; max_rows * cols]),
+                        do_uv_m,
+                    );
             } else {
-                ve_m_buf[..mmax * imid_stride]
+                let mut scratch_rhs = (vec![T::ZERO; max_rows * cols], vec![T::ZERO; max_rows * cols]);
+                for (m, pair) in vw_e_buf[..mmax * imid_stride]
                     .chunks_mut(imid_stride)
-                    .zip(we_m_buf[..mmax * imid_stride].chunks_mut(imid_stride))
-                    .zip(vo_m_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
-                    .zip(wo_m_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
-                    .zip(spec_b_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .zip(spec_c_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
-                    .zip(spec_rot_buf[..mmax * spec_m_stride].chunks_mut(spec_m_stride))
+                    .zip(vw_o_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
                     .enumerate()
-                    .for_each(do_uv_odd);
+                {
+                    do_uv_m(&mut scratch_rhs, (m, pair));
+                }
             }
 
-            // Step 3: inverse real FFT and unfold. Fortran recombines the symmetric/antisymmetric parts as ge + go (northern row) and ge - go (southern row).
-            // Geographic components: u = w (east) and v = -v_sp, since SPHEREPACK's colatitudinal component points south.
             // Step 3: c2r + unfold (u_geo = w, v_geo = -v_theta)
-            let u_tile = &mut out_u[start * nlat * nlon..(start + tile) * nlat * nlon];
-            let v_tile = &mut out_v[start * nlat * nlon..(start + tile) * nlat * nlon];
-            let do_uv_c2r = |(tk, (u_out, v_out)): (usize, (&mut [T], &mut [T]))| {
-                let mut cpx_ve = vec![T::complex_zero(); nfreq];
-                let mut cpx_vo = vec![T::complex_zero(); nfreq];
-                let mut cpx_we = vec![T::complex_zero(); nfreq];
-                let mut cpx_wo = vec![T::complex_zero(); nfreq];
-                let mut r_ve = vec![T::ZERO; nlon];
-                let mut r_vo = vec![T::ZERO; nlon];
-                let mut r_we = vec![T::ZERO; nlon];
-                let mut r_wo = vec![T::ZERO; nlon];
-                let mut scratch = vec![T::complex_zero(); scratch_len];
+            let init_uv_c2r = || {
+                (
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::complex_zero(); nfreq],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::ZERO; nlon],
+                    vec![T::complex_zero(); scratch_len],
+                )
+            };
 
-                for i in 0..imm1 {
-                    cpx_ve.fill(T::complex_zero());
-                    cpx_vo.fill(T::complex_zero());
-                    cpx_we.fill(T::complex_zero());
-                    cpx_wo.fill(T::complex_zero());
-                    for m in 0..mmax {
-                        let i_imid = m * imid_stride + i * cols + 2 * tk;
-                        let i_imm1 = m * imm1_stride + i * cols + 2 * tk;
-                        cpx_ve[m] = Complex::new(ve_m_buf[i_imid], ve_m_buf[i_imid + 1]);
-                        cpx_we[m] = Complex::new(we_m_buf[i_imid], we_m_buf[i_imid + 1]);
-                        cpx_vo[m] = Complex::new(vo_m_buf[i_imm1], vo_m_buf[i_imm1 + 1]);
-                        cpx_wo[m] = Complex::new(wo_m_buf[i_imm1], wo_m_buf[i_imm1 + 1]);
-                    }
-                    cpx_ve[0].im = T::ZERO;
-                    cpx_vo[0].im = T::ZERO;
-                    cpx_we[0].im = T::ZERO;
-                    cpx_wo[0].im = T::ZERO;
-                    if nlon % 2 == 0 {
-                        cpx_ve[nlon / 2].im = T::ZERO;
-                        cpx_vo[nlon / 2].im = T::ZERO;
-                        cpx_we[nlon / 2].im = T::ZERO;
-                        cpx_wo[nlon / 2].im = T::ZERO;
-                    }
-                    c2r.process_with_scratch(&mut cpx_ve, &mut r_ve, &mut scratch)
-                        .expect("c2r ve failed");
-                    c2r.process_with_scratch(&mut cpx_vo, &mut r_vo, &mut scratch)
-                        .expect("c2r vo failed");
-                    c2r.process_with_scratch(&mut cpx_we, &mut r_we, &mut scratch)
-                        .expect("c2r we failed");
-                    c2r.process_with_scratch(&mut cpx_wo, &mut r_wo, &mut scratch)
-                        .expect("c2r wo failed");
-
-                    let r_n = if south_to_north { nlat - 1 - i } else { i };
-                    let r_s = if south_to_north { i } else { nlat - 1 - i };
-                    let bn = r_n * nlon;
-                    let bs = r_s * nlon;
+            let unfold_uv_pair = |tk: usize,
+                                  i: usize,
+                                  cpx_ve: &mut [Complex<T>],
+                                  cpx_vo: &mut [Complex<T>],
+                                  cpx_we: &mut [Complex<T>],
+                                  cpx_wo: &mut [Complex<T>],
+                                  r_ve: &mut [T],
+                                  r_vo: &mut [T],
+                                  r_we: &mut [T],
+                                  r_wo: &mut [T],
+                                  scratch: &mut [Complex<T>],
+                                  u_first: &mut [T],
+                                  u_second: &mut [T],
+                                  v_first: &mut [T],
+                                  v_second: &mut [T]| {
+                for m in 0..mmax {
+                    let i_e = m * imid_stride + i * cols + 2 * tk;
+                    let i_o = m * imm1_stride + i * cols + 2 * tk;
+                    cpx_ve[m] = Complex::new(vw_e_buf[i_e], vw_e_buf[i_e + 1]);
+                    cpx_we[m] = Complex::new(vw_e_buf[i_e + 2 * tile], vw_e_buf[i_e + 2 * tile + 1]);
+                    cpx_vo[m] = Complex::new(vw_o_buf[i_o], vw_o_buf[i_o + 1]);
+                    cpx_wo[m] = Complex::new(vw_o_buf[i_o + 2 * tile], vw_o_buf[i_o + 2 * tile + 1]);
+                }
+                if mmax < nfreq {
+                    cpx_ve[mmax..nfreq].fill(T::complex_zero());
+                    cpx_vo[mmax..nfreq].fill(T::complex_zero());
+                    cpx_we[mmax..nfreq].fill(T::complex_zero());
+                    cpx_wo[mmax..nfreq].fill(T::complex_zero());
+                }
+                cpx_ve[0].im = T::ZERO;
+                cpx_vo[0].im = T::ZERO;
+                cpx_we[0].im = T::ZERO;
+                cpx_wo[0].im = T::ZERO;
+                if nlon % 2 == 0 {
+                    cpx_ve[nlon / 2].im = T::ZERO;
+                    cpx_vo[nlon / 2].im = T::ZERO;
+                    cpx_we[nlon / 2].im = T::ZERO;
+                    cpx_wo[nlon / 2].im = T::ZERO;
+                }
+                c2r.process_with_scratch(cpx_ve, r_ve, scratch).expect("c2r ve failed");
+                c2r.process_with_scratch(cpx_vo, r_vo, scratch).expect("c2r vo failed");
+                c2r.process_with_scratch(cpx_we, r_we, scratch).expect("c2r we failed");
+                c2r.process_with_scratch(cpx_wo, r_wo, scratch).expect("c2r wo failed");
+                if !south_to_north {
                     for j in 0..nlon {
                         let ve_v = r_ve[j];
                         let vo_v = r_vo[j];
                         let we_v = r_we[j];
                         let wo_v = r_wo[j];
-                        u_out[bn + j] = we_v + wo_v;
-                        u_out[bs + j] = we_v - wo_v;
-                        v_out[bn + j] = -(ve_v + vo_v);
-                        v_out[bs + j] = -(ve_v - vo_v);
+                        u_first[j] = we_v + wo_v;
+                        u_second[j] = we_v - wo_v;
+                        v_first[j] = -(ve_v + vo_v);
+                        v_second[j] = -(ve_v - vo_v);
                     }
-                }
-
-                if is_odd_nlat {
-                    let i = imid - 1;
-                    cpx_ve.fill(T::complex_zero());
-                    cpx_we.fill(T::complex_zero());
-                    for m in 0..mmax {
-                        let i_imid = m * imid_stride + i * cols + 2 * tk;
-                        cpx_ve[m] = Complex::new(ve_m_buf[i_imid], ve_m_buf[i_imid + 1]);
-                        cpx_we[m] = Complex::new(we_m_buf[i_imid], we_m_buf[i_imid + 1]);
-                    }
-                    cpx_ve[0].im = T::ZERO;
-                    cpx_we[0].im = T::ZERO;
-                    if nlon % 2 == 0 {
-                        cpx_ve[nlon / 2].im = T::ZERO;
-                        cpx_we[nlon / 2].im = T::ZERO;
-                    }
-                    c2r.process_with_scratch(&mut cpx_ve, &mut r_ve, &mut scratch)
-                        .expect("c2r ve eq failed");
-                    c2r.process_with_scratch(&mut cpx_we, &mut r_we, &mut scratch)
-                        .expect("c2r we eq failed");
-                    let beq = i * nlon;
+                } else {
                     for j in 0..nlon {
-                        u_out[beq + j] = r_we[j];
-                        v_out[beq + j] = -r_ve[j];
+                        let ve_v = r_ve[j];
+                        let vo_v = r_vo[j];
+                        let we_v = r_we[j];
+                        let wo_v = r_wo[j];
+                        u_second[j] = we_v + wo_v;
+                        u_first[j] = we_v - wo_v;
+                        v_second[j] = -(ve_v + vo_v);
+                        v_first[j] = -(ve_v - vo_v);
                     }
                 }
             };
-            if par_fields {
-                u_tile
-                    .par_chunks_mut(nlat * nlon)
-                    .zip(v_tile.par_chunks_mut(nlat * nlon))
-                    .enumerate()
-                    .for_each(do_uv_c2r);
+
+            let unfold_uv_eq = |tk: usize,
+                                cpx_ve: &mut [Complex<T>],
+                                cpx_we: &mut [Complex<T>],
+                                r_ve: &mut [T],
+                                r_we: &mut [T],
+                                scratch: &mut [Complex<T>],
+                                u_eq: &mut [T],
+                                v_eq: &mut [T]| {
+                let i = imid - 1;
+                for m in 0..mmax {
+                    let i_e = m * imid_stride + i * cols + 2 * tk;
+                    cpx_ve[m] = Complex::new(vw_e_buf[i_e], vw_e_buf[i_e + 1]);
+                    cpx_we[m] = Complex::new(vw_e_buf[i_e + 2 * tile], vw_e_buf[i_e + 2 * tile + 1]);
+                }
+                if mmax < nfreq {
+                    cpx_ve[mmax..nfreq].fill(T::complex_zero());
+                    cpx_we[mmax..nfreq].fill(T::complex_zero());
+                }
+                cpx_ve[0].im = T::ZERO;
+                cpx_we[0].im = T::ZERO;
+                if nlon % 2 == 0 {
+                    cpx_ve[nlon / 2].im = T::ZERO;
+                    cpx_we[nlon / 2].im = T::ZERO;
+                }
+                c2r.process_with_scratch(cpx_ve, r_ve, scratch).expect("c2r ve eq failed");
+                c2r.process_with_scratch(cpx_we, r_we, scratch).expect("c2r we eq failed");
+                u_eq.copy_from_slice(r_we);
+                for j in 0..nlon {
+                    v_eq[j] = -r_ve[j];
+                }
+            };
+
+            let u_tile = &mut out_u[start * plane..(start + tile) * plane];
+            let v_tile = &mut out_v[start * plane..(start + tile) * plane];
+
+            if work_elems >= PAR_WORK_THRESHOLD {
+                if tile >= nthreads || tile >= 8 {
+                    u_tile
+                        .par_chunks_mut(plane)
+                        .zip(v_tile.par_chunks_mut(plane))
+                        .enumerate()
+                        .for_each_init(init_uv_c2r, |st, (tk, (u_out, v_out))| {
+                            let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) = st;
+                            let eq_off = if is_odd_nlat { nlon } else { 0 };
+                            let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
+                            let (u_eq, u2) = u_rest.split_at_mut(eq_off);
+                            let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
+                            let (v_eq, v2) = v_rest.split_at_mut(eq_off);
+                            for (i, ((ur1, ur2), (vr1, vr2))) in u1
+                                .chunks_mut(nlon)
+                                .zip(u2.chunks_mut(nlon).rev())
+                                .zip(v1.chunks_mut(nlon).zip(v2.chunks_mut(nlon).rev()))
+                                .enumerate()
+                            {
+                                unfold_uv_pair(
+                                    tk, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
+                                    scratch, ur1, ur2, vr1, vr2,
+                                );
+                            }
+                            if is_odd_nlat {
+                                unfold_uv_eq(tk, cpx_ve, cpx_we, r_ve, r_we, scratch, u_eq, v_eq);
+                            }
+                        });
+                } else {
+                    for (tk, (u_out, v_out)) in
+                        u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
+                    {
+                        let eq_off = if is_odd_nlat { nlon } else { 0 };
+                        let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
+                        let (u_eq, u2) = u_rest.split_at_mut(eq_off);
+                        let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
+                        let (v_eq, v2) = v_rest.split_at_mut(eq_off);
+                        u1.par_chunks_mut(nlon)
+                            .zip(u2.par_chunks_mut(nlon).rev())
+                            .zip(v1.par_chunks_mut(nlon).zip(v2.par_chunks_mut(nlon).rev()))
+                            .enumerate()
+                            .for_each_init(init_uv_c2r, |st, (i, ((ur1, ur2), (vr1, vr2)))| {
+                                let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) =
+                                    st;
+                                unfold_uv_pair(
+                                    tk, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
+                                    scratch, ur1, ur2, vr1, vr2,
+                                );
+                            });
+                        if is_odd_nlat {
+                            let (mut cpx_ve, _, mut cpx_we, _, mut r_ve, _, mut r_we, _, mut scratch) =
+                                init_uv_c2r();
+                            unfold_uv_eq(
+                                tk,
+                                &mut cpx_ve,
+                                &mut cpx_we,
+                                &mut r_ve,
+                                &mut r_we,
+                                &mut scratch,
+                                u_eq,
+                                v_eq,
+                            );
+                        }
+                    }
+                }
             } else {
-                u_tile
-                    .chunks_mut(nlat * nlon)
-                    .zip(v_tile.chunks_mut(nlat * nlon))
-                    .enumerate()
-                    .for_each(do_uv_c2r);
+                let (mut cpx_ve, mut cpx_vo, mut cpx_we, mut cpx_wo, mut r_ve, mut r_vo, mut r_we, mut r_wo, mut scratch) =
+                    init_uv_c2r();
+                for (tk, (u_out, v_out)) in
+                    u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
+                {
+                    let eq_off = if is_odd_nlat { nlon } else { 0 };
+                    let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
+                    let (u_eq, u2) = u_rest.split_at_mut(eq_off);
+                    let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
+                    let (v_eq, v2) = v_rest.split_at_mut(eq_off);
+                    for (i, ((ur1, ur2), (vr1, vr2))) in u1
+                        .chunks_mut(nlon)
+                        .zip(u2.chunks_mut(nlon).rev())
+                        .zip(v1.chunks_mut(nlon).zip(v2.chunks_mut(nlon).rev()))
+                        .enumerate()
+                    {
+                        unfold_uv_pair(
+                            tk,
+                            i,
+                            &mut cpx_ve,
+                            &mut cpx_vo,
+                            &mut cpx_we,
+                            &mut cpx_wo,
+                            &mut r_ve,
+                            &mut r_vo,
+                            &mut r_we,
+                            &mut r_wo,
+                            &mut scratch,
+                            ur1,
+                            ur2,
+                            vr1,
+                            vr2,
+                        );
+                    }
+                    if is_odd_nlat {
+                        unfold_uv_eq(
+                            tk,
+                            &mut cpx_ve,
+                            &mut cpx_we,
+                            &mut r_ve,
+                            &mut r_we,
+                            &mut scratch,
+                            u_eq,
+                            v_eq,
+                        );
+                    }
+                }
             }
 
             start += tile;

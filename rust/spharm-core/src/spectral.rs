@@ -203,6 +203,58 @@ pub fn apply_invlap_batch<T: ShtFloat>(
     apply_factors_batch(src, dst, nt, nmdim, &factors);
 }
 
+/// In-place counterpart of [`apply_invlap_batch`]: overwrites `data` (`nt * nmdim`) with its inverse Laplacian.
+///
+/// No direct Fortran counterpart; avoids allocating separate spectral output buffers in fused callers such as `getpsichi`.
+pub fn apply_invlap_inplace<T: ShtFloat>(
+    data: &mut [Complex<T>],
+    nt: usize,
+    nmdim: usize,
+    ntrunc: usize,
+    rsphere: f64,
+) {
+    debug_assert_eq!(data.len(), nt * nmdim);
+    if nt == 0 {
+        return;
+    }
+    let mut stack_deg = [T::ZERO; 256];
+    let mut heap_deg;
+    let deg: &mut [T] = if ntrunc < 256 {
+        &mut stack_deg[..ntrunc + 1]
+    } else {
+        heap_deg = vec![T::ZERO; ntrunc + 1];
+        &mut heap_deg
+    };
+    fill_invlap_degree_factors(ntrunc, rsphere, deg);
+    if nt == 1 {
+        let mut idx = 0usize;
+        for m in 0..=ntrunc {
+            for &f in &deg[m..=ntrunc] {
+                let v = data[idx];
+                data[idx] = Complex::new(v.re * f, v.im * f);
+                idx += 1;
+            }
+        }
+        return;
+    }
+    let factors = expand_degree_factors(ntrunc, deg);
+    if nt * nmdim < 1_048_576 {
+        for row in data.chunks_exact_mut(nmdim) {
+            for (slot, &f) in row.iter_mut().zip(factors.iter()) {
+                let v = *slot;
+                *slot = Complex::new(v.re * f, v.im * f);
+            }
+        }
+    } else {
+        data.par_chunks_exact_mut(nmdim).for_each(|row| {
+            for (slot, &f) in row.iter_mut().zip(factors.iter()) {
+                let v = *slot;
+                *slot = Complex::new(v.re * f, v.im * f);
+            }
+        });
+    }
+}
+
 /// Multiply `nt` packed spectral fields by a degree-dependent smoothing factor: `dst(m, n) = src(m, n) * smooth[n]`.
 ///
 /// Parameters: `src`, `dst` as in `apply_lap_batch`; `smooth` is a 1-D array indexed by 0-based total wavenumber `n` (at least `ntrunc + 1` entries are read; the Python wrapper rejects shorter arrays), of precision `S` independent of the coefficient precision `T`; each factor is converted through `f64` to `T`.

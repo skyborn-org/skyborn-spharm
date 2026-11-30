@@ -290,8 +290,10 @@ pub(crate) fn stream_pbar_nh<F>(
     let imid = colats_nh.len();
     let m_cap = max_m_plus_1.min(max_n + 1);
     let stride = m_cap * imid;
-    // Ring buffer of three n-levels (n, n-1, n-2), each holding m_cap rows of imid values.
-    let mut ring = vec![0.0_f64; 3 * stride];
+    // Three separate n-level buffers rotated via mem::swap so all slice borrows are disjoint (LLVM noalias).
+    let mut lvl_nm2 = vec![0.0_f64; stride];
+    let mut lvl_nm1 = vec![0.0_f64; stride];
+    let mut lvl_cur = vec![0.0_f64; stride];
     let mut sin_th = Vec::with_capacity(imid);
     let mut cos_th = Vec::with_capacity(imid);
     for &th in colats_nh {
@@ -300,62 +302,55 @@ pub(crate) fn stream_pbar_nh<F>(
         cos_th.push(c);
     }
 
-    // n = 0
     // n = 0: Pbar_0^0 = sqrt(1/2) on every node (SPHEREPACK normalisation).
     let ssqr2 = 0.5_f64.sqrt();
     if m_cap >= 1 {
-        ring[..imid].fill(ssqr2);
-        emit(0, 0, &ring[..imid], &[]);
+        lvl_nm2[..imid].fill(ssqr2);
+        emit(0, 0, &lvl_nm2[..imid], &[]);
     }
     if max_n == 0 {
         return;
     }
 
-    // n = 1
+    // n = 1: Pbar_1^0 = sqrt(3/2) cos(th) and Pbar_1^1 = sqrt(3/4) sin(th).
     {
-        // n = 1: Pbar_1^0 = sqrt(3/2) cos(th) and Pbar_1^1 = sqrt(3/4) sin(th).
-        let cur_off = stride;
         let m_lim = 1usize.min(m_cap - 1);
         let s32 = 1.5_f64.sqrt();
-        let dst0 = &mut ring[cur_off..cur_off + imid];
+        let dst0 = &mut lvl_nm1[..imid];
         for i in 0..imid {
             dst0[i] = s32 * cos_th[i];
         }
         if m_lim >= 1 {
             let s34 = 0.75_f64.sqrt();
-            let dst1 = &mut ring[cur_off + imid..cur_off + 2 * imid];
+            let dst1 = &mut lvl_nm1[imid..2 * imid];
             for i in 0..imid {
                 dst1[i] = s34 * sin_th[i];
             }
         }
-        let cur_slice = &ring[cur_off..cur_off + (m_lim + 1) * imid];
-        emit(1, m_lim, cur_slice, &ring[..imid]);
+        let cur_slice = &lvl_nm1[..(m_lim + 1) * imid];
+        emit(1, m_lim, cur_slice, &lvl_nm2[..imid]);
     }
 
-    // n >= 2: level n is built from levels n-1 (nm1_off) and n-2 (nm2_off); ring offsets rotate modulo 3.
+    // n >= 2: level n is written into lvl_cur from lvl_nm1 (n-1) and lvl_nm2 (n-2), then rotated.
     for n in 2..=max_n {
-        let nm2_off = ((n + 1) % 3) * stride;
-        let nm1_off = ((n + 2) % 3) * stride;
-        let cur_off = (n % 3) * stride;
         let m_lim = n.min(m_cap - 1);
-
         let nf = n as f64;
         let c_num = 2.0 * nf + 1.0;
 
         // m = 0 via 3-term Bonnet recurrence
         {
-            // Pbar_n^0 = a0 cos(th) Pbar_{n-1}^0 - b0 Pbar_{n-2}^0, a0 = sqrt((2n+1)(2n-1))/n, b0 = ((n-1)/n) sqrt((2n+1)/(2n-3)).
             let a0 = (c_num * (2.0 * nf - 1.0)).sqrt() / nf;
             let b0 = ((nf - 1.0) / nf) * (c_num / (2.0 * nf - 3.0)).sqrt();
+            let dst = &mut lvl_cur[..imid];
+            let nm1 = &lvl_nm1[..imid];
+            let nm2 = &lvl_nm2[..imid];
             for i in 0..imid {
-                ring[cur_off + i] =
-                    a0 * cos_th[i] * ring[nm1_off + i] - b0 * ring[nm2_off + i];
+                dst[i] = a0 * cos_th[i] * nm1[i] - b0 * nm2[i];
             }
         }
 
         // m = 1 via 3-term Bonnet recurrence
         if m_lim >= 1 {
-            // Pbar_n^1 = a1 cos(th) Pbar_{n-1}^1 - b1 Pbar_{n-2}^1, a1 = sqrt((2n+1)(2n-1)/((n-1)(n+1))), b1 = sqrt((2n+1) n (n-2)/((2n-3)(n-1)(n+1))) (0 for n < 3).
             let denom1 = (nf - 1.0) * (nf + 1.0);
             let a1 = (c_num * (2.0 * nf - 1.0) / denom1).sqrt();
             let b1 = if n >= 3 {
@@ -363,15 +358,16 @@ pub(crate) fn stream_pbar_nh<F>(
             } else {
                 0.0
             };
+            let dst = &mut lvl_cur[imid..2 * imid];
+            let nm1 = &lvl_nm1[imid..2 * imid];
+            let nm2 = &lvl_nm2[imid..2 * imid];
             for i in 0..imid {
-                ring[cur_off + imid + i] = a1 * cos_th[i] * ring[nm1_off + imid + i]
-                    - b1 * ring[nm2_off + imid + i];
+                dst[i] = a1 * cos_th[i] * nm1[i] - b1 * nm2[i];
             }
         }
 
         // m >= 2 via Schwarztrauber recurrence
         if m_lim >= 2 {
-            // Pbar_n^m = abel Pbar_{n-2}^{m-2} + bbel Pbar_{n-2}^m - cbel Pbar_n^{m-2}, with c_num = 2n+1, c_den = 2n-3 and d1 = (m+n-1)(m+n).
             let c_den = 2.0 * nf - 3.0;
             for m in 2..=m_lim {
                 let mf = m as f64;
@@ -379,29 +375,32 @@ pub(crate) fn stream_pbar_nh<F>(
                 let abel = (c_num * (mf + nf - 2.0) * (mf + nf - 3.0) / (c_den * d1)).sqrt();
                 let cbel = (((nf - mf + 1.0) * (nf - mf + 2.0)) / d1).sqrt();
 
-                // The bbel term needs Pbar_{n-2}^m, which exists only for m <= n-2 (m < n-1).
+                let (lo, hi) = lvl_cur.split_at_mut(m * imid);
+                let dst = &mut hi[..imid];
+                let cur_mm2 = &lo[(m - 2) * imid..(m - 1) * imid];
+                let nm2_mm2 = &lvl_nm2[(m - 2) * imid..(m - 1) * imid];
                 if m < n - 1 {
                     let bbel = (c_num * (nf - mf - 1.0) * (nf - mf) / (c_den * d1)).sqrt();
+                    let nm2_m = &lvl_nm2[m * imid..(m + 1) * imid];
                     for i in 0..imid {
-                        ring[cur_off + m * imid + i] = abel * ring[nm2_off + (m - 2) * imid + i]
-                            + bbel * ring[nm2_off + m * imid + i]
-                            - cbel * ring[cur_off + (m - 2) * imid + i];
+                        dst[i] = abel * nm2_mm2[i] + bbel * nm2_m[i] - cbel * cur_mm2[i];
                     }
                 } else {
                     for i in 0..imid {
-                        ring[cur_off + m * imid + i] = abel * ring[nm2_off + (m - 2) * imid + i]
-                            - cbel * ring[cur_off + (m - 2) * imid + i];
+                        dst[i] = abel * nm2_mm2[i] - cbel * cur_mm2[i];
                     }
                 }
             }
         }
 
-        // `nlat` is not needed by the recurrence; this binding only silences the unused-parameter warning.
         let _ = nlat;
-        let cur_slice = &ring[cur_off..cur_off + (m_lim + 1) * imid];
+        let cur_slice = &lvl_cur[..(m_lim + 1) * imid];
         let prev_m = (n - 1).min(m_cap - 1);
-        let prev_slice = &ring[nm1_off..nm1_off + (prev_m + 1) * imid];
+        let prev_slice = &lvl_nm1[..(prev_m + 1) * imid];
         emit(n, m_lim, cur_slice, prev_slice);
+
+        std::mem::swap(&mut lvl_nm2, &mut lvl_nm1);
+        std::mem::swap(&mut lvl_nm1, &mut lvl_cur);
     }
 }
 
