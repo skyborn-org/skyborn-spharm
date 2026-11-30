@@ -64,6 +64,8 @@ Because $Y_n^m(\theta,\lambda)$ are smooth global eigenfunctions of the spherica
 
 ## Pure-Rust (`_spharm_rs`) vs. Legacy Fortran (`_spherepack`) Comparison
 
+<p align="center"><img src="assets/skyborn_spharm_benchmark.svg" alt="Pure-Rust vs. Legacy Fortran Speed and Peak Memory Benchmarks" width="920"/></p>
+
 All benchmarks below were measured after warmup (median wall time and physical peak `ru_maxrss` delta) on Apple Silicon (`arm64`, Python 3.14, `--release` build) using realistic `S2N` C-order inputs.
 
 ### 1. Architecture, Numerical Precision & Packaging
