@@ -794,7 +794,7 @@ def test_canonical_aliases_and_reduced_psi_chi_parity():
     assert SpherepackError is SpheremackError
     assert hasattr(SpharmTransform(16, 8), "invlap")
     assert hasattr(SpharmTransform(16, 8), "invlapspec")
-    assert not hasattr(SpharmTransform(16, 8), "lapspec")
+    assert hasattr(SpharmTransform(16, 8), "lapspec")
 
     indxm0, indxn0 = getspecindx(0)
     assert indxm0.shape == (1,) and indxn0.shape == (1,)
@@ -811,7 +811,7 @@ def test_canonical_aliases_and_reduced_psi_chi_parity():
     assert rgt.layout == "c"
     assert hasattr(rgt, "invlap")
     assert hasattr(rgt, "invlapspec")
-    assert not hasattr(rgt, "lapspec")
+    assert hasattr(rgt, "lapspec")
 
     rgs = ReducedGaussianSpharmt(pl, layout="c")
     psi, chi = rgt.getpsichi(u_c, v_c, ntrunc=5)

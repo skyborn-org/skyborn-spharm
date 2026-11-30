@@ -18,6 +18,7 @@ Example:
     >>> data_back = sht.spectogrd(spec)  # Spectral to grid transform
 """
 
+from .gridfill import GridFillInfo, GridFillPlan, gridfill, gridfill_vector
 from .reduced_gaussian import ReducedGaussianSpharmt, ReducedGaussianTransform
 from .spherical_harmonics import (
     SpherepackError,
@@ -29,6 +30,7 @@ from .spherical_harmonics import (
     getgeodesicpts,
     getspecindx,
     invlap,
+    lap,
     legendre,
     regrid,
     specintrp,
@@ -42,6 +44,7 @@ __all__ = [
     "SpheremackError",
     "ValidationError",
     "regrid",
+    "lap",
     "invlap",
     "gaussian_lats_wts",
     "getspecindx",
@@ -50,6 +53,10 @@ __all__ = [
     "specintrp",
     "ReducedGaussianSpharmt",
     "ReducedGaussianTransform",
+    "gridfill",
+    "gridfill_vector",
+    "GridFillPlan",
+    "GridFillInfo",
 ]
 
 

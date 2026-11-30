@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import math
 import sys
-from typing import Any, Callable, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Literal, Mapping, Optional, Tuple, Union
 
 __all__ = [
     "Spharmt",
@@ -53,6 +53,7 @@ __all__ = [
     "SpheremackError",
     "ValidationError",
     "regrid",
+    "lap",
     "invlap",
     "gaussian_lats_wts",
     "getspecindx",
@@ -72,6 +73,7 @@ LegendreFunc = Literal["stored", "computed"]
 PrecisionMode = Literal["auto", "single", "float32", "double", "float64"]
 LayoutMode = Literal["legacy", "c", "auto"]
 LatOrderMode = Literal["north_to_south", "south_to_north", "N2S", "S2N", "auto"]
+MissingPolicy = Literal["ignore", "error", "fill"]
 FloatArray = NDArray[np.floating]
 ComplexArray = NDArray[np.complexfloating]
 IntArray = NDArray[np.integer]
@@ -87,6 +89,7 @@ _private_vars = (
     "layout",
     "lat_order",
     "south_to_north",
+    "missing_policy",
 )
 
 # Constants for better code clarity
@@ -172,6 +175,76 @@ def _validate_lat_order(lat_order: str) -> str:
             f'"N2S", "S2N", or "auto", got "{lat_order}"'
         )
     return normalized
+
+
+_MISSING_POLICIES = ("ignore", "error", "fill")
+
+
+def _validate_missing_policy(missing_policy: str) -> str:
+    """Validate and normalize missing-value handling policy."""
+    normalized = (
+        missing_policy.lower()
+        if type(missing_policy) is str
+        else str(missing_policy).lower()
+    )
+    if normalized not in _MISSING_POLICIES:
+        raise ValidationError(
+            f'missing_policy must be "ignore", "error", or "fill", got "{missing_policy}"'
+        )
+    return normalized
+
+
+def _validate_gridfill_kwargs(
+    gridfill_kwargs: Optional[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Validate optional gridfill keyword mapping."""
+    if gridfill_kwargs is None:
+        return None
+    if not isinstance(gridfill_kwargs, Mapping):
+        raise ValidationError(
+            f"gridfill_kwargs must be a mapping or None, got {type(gridfill_kwargs).__name__}"
+        )
+    return dict(gridfill_kwargs)
+
+
+def _has_missing_or_nonfinite(data: Any) -> bool:
+    """Return True if array has masked entries or non-finite values."""
+    if np.ma.isMaskedArray(data) and np.ma.is_masked(data):
+        return True
+    arr = (
+        data.data
+        if np.ma.isMaskedArray(data)
+        else (data if type(data) is np.ndarray else np.asarray(data))
+    )
+    return not bool(np.isfinite(arr).all())
+
+
+def _merge_gridfill_kwargs(
+    instance_kwargs: Optional[dict[str, Any]],
+    call_kwargs: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge instance and per-call gridfill keyword arguments safely."""
+    merged: dict[str, Any] = {}
+    if instance_kwargs:
+        merged.update(instance_kwargs)
+    if call_kwargs is not None:
+        validated = _validate_gridfill_kwargs(call_kwargs)
+        if validated:
+            merged.update(validated)
+    if merged.get("return_info", False):
+        raise ValidationError(
+            "gridfill_kwargs cannot set return_info=True inside transform methods"
+        )
+    merged["inplace"] = False
+    merged["return_info"] = False
+    return merged
+
+
+def _gridfill_module():
+    """Lazily import the `.gridfill` submodule (avoiding package attribute shadowing)."""
+    import importlib
+
+    return importlib.import_module(".gridfill", __package__)
 
 
 def _resolve_lat_order(
@@ -472,6 +545,8 @@ class Spharmt:
         layout: LayoutMode = "auto",
         lat_order: LatOrderMode = "auto",
         lat: Optional[FloatArray] = None,
+        missing_policy: MissingPolicy = "ignore",
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """
         Create a Spharmt class instance.
@@ -491,6 +566,10 @@ class Spharmt:
                 'south_to_north'/'S2N', or 'auto'.
             lat: Optional 1D latitude array of length nlat used to auto-detect
                 south-to-north ordering without reversing the caller's array.
+            missing_policy: Default missing/non-finite handling on analysis
+                methods: 'ignore' (zero-scan fast path), 'error', or 'fill'.
+            gridfill_kwargs: Optional default keyword arguments passed to
+                `gridfill` / `gridfill_vector` when `missing_policy='fill'`.
 
         Raises:
             ValidationError: If input parameters are invalid
@@ -508,6 +587,8 @@ class Spharmt:
         self.lat_order, self.south_to_north = _resolve_lat_order(
             self.nlat, lat_order, lat
         )
+        self.missing_policy = _validate_missing_policy(missing_policy)
+        self.gridfill_kwargs = _validate_gridfill_kwargs(gridfill_kwargs)
 
         self._core = _call_backend(
             _spharm_rs.RustSpharmCore,
@@ -813,22 +894,42 @@ class Spharmt:
             self._restore_grid_output(grids[nt:], resolved_layout, batch_shape),
         )
 
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
+    def _apply_lap_operator(
+        self,
+        dataspec: ComplexArray,
+        backend_fn: Callable[..., Any],
+        backend_op_name: str,
+        operation_name: str,
     ) -> ComplexArray:
-        """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
+        """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             dataspec, operation_name
         )
         if nt == 0:
             return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
-        invlap_2d = _call_backend(
-            _spharm_rs.invlap,
+        out_2d = _call_backend(
+            backend_fn,
             spec_2d,
             self.rsphere,
-            operation_name="invlap",
+            operation_name=backend_op_name,
         )
-        return self._restore_spectral_output(invlap_2d, resolved_layout, batch_shape)
+        return self._restore_spectral_output(out_2d, resolved_layout, batch_shape)
+
+    def _invlapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
+    ) -> ComplexArray:
+        """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
+        return self._apply_lap_operator(
+            dataspec, _spharm_rs.invlap, "invlap", operation_name
+        )
+
+    def _lapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
+    ) -> ComplexArray:
+        """Apply the forward Laplacian to a scalar spectrum and preserve shape."""
+        return self._apply_lap_operator(
+            dataspec, _spharm_rs.lap, "lap", operation_name
+        )
 
     def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
         """Apply the inverse spherical Laplacian to spectral coefficients."""
@@ -837,6 +938,233 @@ class Spharmt:
     def invlap(self, dataspec: ComplexArray) -> ComplexArray:
         """Apply the inverse spherical Laplacian to spectral coefficients."""
         return self._invlapspec(dataspec, "invlap")
+
+    def lapspec(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the forward spherical Laplacian to spectral coefficients."""
+        return self._lapspec(dataspec, "lapspec")
+
+    def lap(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the forward spherical Laplacian to spectral coefficients."""
+        return self._lapspec(dataspec, "lap")
+
+    def _preprocess_scalar_missing(
+        self,
+        datagrid: FloatArray,
+        operation_name: str,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> FloatArray:
+        """Apply instance/per-call missing_policy to scalar grid data."""
+        policy = (
+            getattr(self, "missing_policy", "ignore")
+            if missing_policy is None
+            else _validate_missing_policy(missing_policy)
+        )
+        if policy == "ignore":
+            return datagrid
+        if policy == "error":
+            if _has_missing_or_nonfinite(datagrid):
+                raise ValidationError(
+                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'"
+                )
+            return datagrid
+        merged = _merge_gridfill_kwargs(
+            getattr(self, "gridfill_kwargs", None), gridfill_kwargs
+        )
+        if merged.get("mask") is None and not _has_missing_or_nonfinite(datagrid):
+            return datagrid
+        return self.fill_missing(datagrid, **merged)
+
+    def _preprocess_uv_missing(
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        operation_name: str,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[FloatArray, FloatArray]:
+        """Apply instance/per-call missing_policy to paired vector winds."""
+        policy = (
+            getattr(self, "missing_policy", "ignore")
+            if missing_policy is None
+            else _validate_missing_policy(missing_policy)
+        )
+        if policy == "ignore":
+            return ugrid, vgrid
+        if policy == "error":
+            if _has_missing_or_nonfinite(ugrid) or _has_missing_or_nonfinite(vgrid):
+                raise ValidationError(
+                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'"
+                )
+            return ugrid, vgrid
+        merged = _merge_gridfill_kwargs(
+            getattr(self, "gridfill_kwargs", None), gridfill_kwargs
+        )
+        has_explicit_mask = (
+            merged.get("mask") is not None
+            or merged.get("mask_u") is not None
+            or merged.get("mask_v") is not None
+        )
+        if (
+            not has_explicit_mask
+            and not _has_missing_or_nonfinite(ugrid)
+            and not _has_missing_or_nonfinite(vgrid)
+        ):
+            return ugrid, vgrid
+        return self.fill_missing_uv(ugrid, vgrid, **merged)
+
+    def fill_missing(
+        self,
+        data: FloatArray,
+        *,
+        mask: Optional[Any] = None,
+        method: str = "harmonic",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: Union[str, float] = "auto",
+        max_iter: Union[str, int] = "auto",
+        relax: Optional[float] = None,
+        length_scale: Optional[float] = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: Optional[int] = None,
+        spectral_reg: float = 1e-6,
+        inplace: bool = False,
+        return_info: bool = False,
+        plan: Optional[Any] = None,
+    ) -> Any:
+        """Fill missing values in a scalar field on this transform's grid."""
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf._gridfill_impl(
+            data,
+            mask=mask,
+            gridtype=self.gridtype,
+            rsphere=self.rsphere,
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+            _core=self._core,
+            _expected_spatial=(self.nlat, self.nlon),
+        )
+
+    def fill_missing_uv(
+        self,
+        u: FloatArray,
+        v: FloatArray,
+        *,
+        mask: Optional[Any] = None,
+        mask_u: Optional[Any] = None,
+        mask_v: Optional[Any] = None,
+        method: str = "harmonic",
+        vector_mode: str = "auto",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: Union[str, float] = "auto",
+        max_iter: Union[str, int] = "auto",
+        relax: Optional[float] = None,
+        length_scale: Optional[float] = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: Optional[int] = None,
+        spectral_reg: float = 1e-6,
+        inplace: bool = False,
+        return_info: bool = False,
+        plan: Optional[Any] = None,
+    ) -> Any:
+        """Fill missing values in paired vector winds ``(u, v)`` on this transform's grid."""
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf._gridfill_vector_impl(
+            u,
+            v,
+            mask=mask,
+            mask_u=mask_u,
+            mask_v=mask_v,
+            gridtype=self.gridtype,
+            rsphere=self.rsphere,
+            method=method,
+            vector_mode=vector_mode,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+            _core=self._core,
+            _expected_spatial=(self.nlat, self.nlon),
+        )
+
+    def gridfill_plan(
+        self,
+        mask: Any,
+        *,
+        method: str = "harmonic",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: Union[str, float] = "auto",
+        max_iter: Union[str, int] = "auto",
+        relax: Optional[float] = None,
+        length_scale: Optional[float] = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: Optional[int] = None,
+        spectral_reg: float = 1e-6,
+        vector_mode: str = "auto",
+    ) -> Any:
+        """Build a reusable `GridFillPlan` bound to this transform's grid and SHT core."""
+        mask_arr = np.asarray(mask, dtype=bool)
+        if mask_arr.shape != (self.nlat, self.nlon):
+            raise ValidationError(
+                f"gridfill_plan mask must have shape ({self.nlat}, {self.nlon}), got {mask_arr.shape}"
+            )
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf.GridFillPlan(
+            mask_arr,
+            gridtype=self.gridtype,
+            rsphere=self.rsphere,
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            vector_mode=vector_mode,
+            _core=self._core,
+        )
 
     def _getuv_spec_component(
         self, dataspec: ComplexArray, component: str, operation_name: str
@@ -883,7 +1211,12 @@ class Spharmt:
         )
 
     def grdtospec(
-        self, datagrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        datagrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """
         Grid to spectral transform (spherical harmonic analysis).
@@ -891,10 +1224,15 @@ class Spharmt:
         Args:
             datagrid: Grid data with shape (..., nlat, nlon) or (nlat, nlon, *extra_dims)
             ntrunc: Optional spectral truncation limit (default: nlat - 1)
+            missing_policy: Optional override ('ignore', 'error', 'fill')
+            gridfill_kwargs: Optional keyword overrides when missing_policy='fill'
 
         Returns:
             Complex spherical harmonic coefficients preserving native precision and layout
         """
+        datagrid = self._preprocess_scalar_missing(
+            datagrid, "grdtospec", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(
             datagrid, "grdtospec"
         )
@@ -949,9 +1287,18 @@ class Spharmt:
         return self._restore_grid_output(grid_3d, resolved_layout, batch_shape)
 
     def getvrtdivspec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[ComplexArray, ComplexArray]:
         """Compute spectral coefficients of vorticity and divergence from vector wind."""
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, "getvrtdivspec", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getvrtdivspec"
         )
@@ -981,9 +1328,18 @@ class Spharmt:
         )
 
     def getvrtspec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """Compute only vorticity spectral coefficients from vector wind."""
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, "getvrtspec", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getvrtspec"
         )
@@ -1008,9 +1364,18 @@ class Spharmt:
         return self._restore_spectral_output(vrt_2d, resolved_layout, batch_shape)
 
     def getdivspec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """Compute only divergence spectral coefficients from vector wind."""
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, "getdivspec", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getdivspec"
         )
@@ -1072,12 +1437,17 @@ class Spharmt:
         ntrunc: Optional[int],
         component: str,
         operation_name: str,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> FloatArray:
         """Compute one streamfunction or velocity-potential grid component."""
         if component not in ("psi", "chi"):
             raise ValidationError(
                 f'{operation_name} invalid component "{component}"; expected "psi" or "chi"'
             )
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, operation_name
         )
@@ -1116,39 +1486,100 @@ class Spharmt:
         ntrunc: Optional[int],
         component: str,
         operation_name: str,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """Compute one streamfunction or velocity-potential spectrum."""
         if component not in ("psi", "chi"):
             raise ValidationError(
                 f'{operation_name} invalid component "{component}"; expected "psi" or "chi"'
             )
-        source_spec = (
-            self.getvrtspec(ugrid, vgrid, ntrunc)
-            if component == "psi"
-            else self.getdivspec(ugrid, vgrid, ntrunc)
+        effective_policy = (
+            getattr(self, "missing_policy", "ignore")
+            if missing_policy is None
+            else _validate_missing_policy(missing_policy)
         )
+        if effective_policy != "ignore":
+            ugrid, vgrid = self._preprocess_uv_missing(
+                ugrid, vgrid, operation_name, effective_policy, gridfill_kwargs
+            )
+        vrtspec_monkeypatched = "getvrtspec" in self.__dict__
+        divspec_monkeypatched = "getdivspec" in self.__dict__
+        if component == "psi":
+            source_spec = (
+                self.getvrtspec(ugrid, vgrid, ntrunc)
+                if vrtspec_monkeypatched or effective_policy == "ignore"
+                else self.getvrtspec(ugrid, vgrid, ntrunc, missing_policy="ignore")
+            )
+        else:
+            source_spec = (
+                self.getdivspec(ugrid, vgrid, ntrunc)
+                if divspec_monkeypatched or effective_policy == "ignore"
+                else self.getdivspec(ugrid, vgrid, ntrunc, missing_policy="ignore")
+            )
         return self._invlapspec(source_spec, operation_name)
 
     def getpsispec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """Compute streamfunction spectral coefficients without gridding."""
+        if missing_policy is None and gridfill_kwargs is None:
+            return self.getpsichi_spec_component(
+                ugrid, vgrid, ntrunc, component="psi", operation_name="getpsispec"
+            )
         return self.getpsichi_spec_component(
-            ugrid, vgrid, ntrunc, component="psi", operation_name="getpsispec"
+            ugrid,
+            vgrid,
+            ntrunc,
+            component="psi",
+            operation_name="getpsispec",
+            missing_policy=missing_policy,
+            gridfill_kwargs=gridfill_kwargs,
         )
 
     def getchispec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> ComplexArray:
         """Compute velocity-potential spectral coefficients without gridding."""
+        if missing_policy is None and gridfill_kwargs is None:
+            return self.getpsichi_spec_component(
+                ugrid, vgrid, ntrunc, component="chi", operation_name="getchispec"
+            )
         return self.getpsichi_spec_component(
-            ugrid, vgrid, ntrunc, component="chi", operation_name="getchispec"
+            ugrid,
+            vgrid,
+            ntrunc,
+            component="chi",
+            operation_name="getchispec",
+            missing_policy=missing_policy,
+            gridfill_kwargs=gridfill_kwargs,
         )
 
     def getpsichispec(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[ComplexArray, ComplexArray]:
         """Compute streamfunction and velocity-potential spectra."""
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, "getpsichispec", missing_policy, gridfill_kwargs
+        )
         if "getvrtdivspec" in self.__dict__:
             vrtspec, divspec = self.getvrtdivspec(ugrid, vgrid, ntrunc)
             if np.shape(vrtspec) != np.shape(divspec):
@@ -1195,25 +1626,66 @@ class Spharmt:
         )
 
     def getpsi(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> FloatArray:
         """Compute streamfunction from vector wind without materializing chi."""
+        if missing_policy is None and gridfill_kwargs is None:
+            return self.getpsichi_component(
+                ugrid, vgrid, ntrunc, component="psi", operation_name="getpsi"
+            )
         return self.getpsichi_component(
-            ugrid, vgrid, ntrunc, component="psi", operation_name="getpsi"
+            ugrid,
+            vgrid,
+            ntrunc,
+            component="psi",
+            operation_name="getpsi",
+            missing_policy=missing_policy,
+            gridfill_kwargs=gridfill_kwargs,
         )
 
     def getchi(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> FloatArray:
         """Compute velocity potential from vector wind without materializing psi."""
+        if missing_policy is None and gridfill_kwargs is None:
+            return self.getpsichi_component(
+                ugrid, vgrid, ntrunc, component="chi", operation_name="getchi"
+            )
         return self.getpsichi_component(
-            ugrid, vgrid, ntrunc, component="chi", operation_name="getchi"
+            ugrid,
+            vgrid,
+            ntrunc,
+            component="chi",
+            operation_name="getchi",
+            missing_policy=missing_policy,
+            gridfill_kwargs=gridfill_kwargs,
         )
 
     def getpsichi(
-        self, ugrid: FloatArray, vgrid: FloatArray, ntrunc: Optional[int] = None
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        ntrunc: Optional[int] = None,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[FloatArray, FloatArray]:
         """Compute streamfunction and velocity potential from vector wind."""
+        ugrid, vgrid = self._preprocess_uv_missing(
+            ugrid, vgrid, "getpsichi", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getpsichi"
         )
@@ -1264,8 +1736,18 @@ class Spharmt:
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
         )
 
-    def specsmooth(self, datagrid: FloatArray, smooth: FloatArray) -> FloatArray:
+    def specsmooth(
+        self,
+        datagrid: FloatArray,
+        smooth: FloatArray,
+        *,
+        missing_policy: Optional[MissingPolicy] = None,
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+    ) -> FloatArray:
         """Apply isotropic spectral smoothing to grid data."""
+        datagrid = self._preprocess_scalar_missing(
+            datagrid, "specsmooth", missing_policy, gridfill_kwargs
+        )
         resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(
             datagrid, "specsmooth"
         )
@@ -1314,6 +1796,8 @@ class SpharmTransform(Spharmt):
         layout: LayoutMode = "c",
         lat_order: LatOrderMode = "auto",
         lat: Optional[FloatArray] = None,
+        missing_policy: MissingPolicy = "ignore",
+        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         super().__init__(
             nlon=nlon,
@@ -1325,6 +1809,8 @@ class SpharmTransform(Spharmt):
             layout=layout,
             lat_order=lat_order,
             lat=lat,
+            missing_policy=missing_policy,
+            gridfill_kwargs=gridfill_kwargs,
         )
 
 
@@ -1337,6 +1823,9 @@ def regrid(
     datagrid: FloatArray,
     ntrunc: Optional[int] = None,
     smooth: Optional[FloatArray] = None,
+    *,
+    missing_policy: Optional[MissingPolicy] = None,
+    gridfill_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> FloatArray:
     """Regrid data using spectral interpolation with optional smoothing and truncation."""
     datagrid_arr = np.asarray(datagrid)
@@ -1359,7 +1848,10 @@ def regrid(
     if ntrunc is None:
         ntrunc = min(grdout.nlat - 1, grdin.nlat - 1)
 
-    dataspec = grdin.grdtospec(datagrid_arr, ntrunc)
+    datagrid = grdin._preprocess_scalar_missing(
+        datagrid, "regrid", missing_policy, gridfill_kwargs
+    )
+    dataspec = grdin.grdtospec(datagrid, ntrunc, missing_policy="ignore")
 
     if smooth_arr is not None:
         resolved_layout, nt, _, spec_2d, batch_shape = grdin._prepare_spectral_input(
@@ -1380,6 +1872,55 @@ def regrid(
     return grdout.spectogrd(dataspec)
 
 
+def _apply_standalone_lap_like(
+    dataspec: ComplexArray,
+    rsphere: float,
+    layout: LayoutMode,
+    backend_fn: Callable[..., Any],
+    operation_name: str,
+) -> ComplexArray:
+    """Shared standalone validation and dispatch for `lap` and `invlap`."""
+    try:
+        rsphere_val = float(rsphere)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"rsphere must be a positive number, got {rsphere!r}") from exc
+    if not math.isfinite(rsphere_val) or rsphere_val <= 0.0:
+        raise ValidationError(f"rsphere must be positive, got {rsphere}")
+
+    norm_layout = _validate_layout(layout)
+    resolved_layout, nt, _, c_2d, batch_shape = _prepare_spectral_2d(
+        dataspec, norm_layout, sys.maxsize, "auto", operation_name
+    )
+
+    if nt == 0:
+        out_2d = c_2d.copy()
+    else:
+        out_2d = _call_backend(
+            backend_fn,
+            c_2d,
+            rsphere_val,
+            operation_name=operation_name,
+        )
+
+    return _restore_spectral_nd(out_2d, resolved_layout, batch_shape)
+
+
+def lap(
+    dataspec: ComplexArray,
+    rsphere: float = DEFAULT_EARTH_RADIUS,
+    layout: LayoutMode = "auto",
+) -> ComplexArray:
+    """Apply the spherical Laplacian to triangular spectral coefficients.
+
+    Scales degree-``n`` modes by ``-n * (n + 1) / rsphere**2``.
+    Supports 1D ``(nmdim,)``, C-order ``(..., nmdim)``, and legacy ``(nmdim, ...)``
+    arrays while preserving ``complex64``/``complex128`` precision and input layout.
+    """
+    return _apply_standalone_lap_like(
+        dataspec, rsphere, layout, _spharm_rs.lap, "lap"
+    )
+
+
 def invlap(
     dataspec: ComplexArray,
     rsphere: float = DEFAULT_EARTH_RADIUS,
@@ -1391,29 +1932,9 @@ def invlap(
     Supports 1D ``(nmdim,)``, C-order ``(..., nmdim)``, and legacy ``(nmdim, ...)``
     arrays while preserving ``complex64``/``complex128`` precision and input layout.
     """
-    try:
-        rsphere_val = float(rsphere)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError(f"rsphere must be a positive number, got {rsphere!r}") from exc
-    if not math.isfinite(rsphere_val) or rsphere_val <= 0.0:
-        raise ValidationError(f"rsphere must be positive, got {rsphere}")
-
-    norm_layout = _validate_layout(layout)
-    resolved_layout, nt, _, c_2d, batch_shape = _prepare_spectral_2d(
-        dataspec, norm_layout, sys.maxsize, "auto", "invlap"
+    return _apply_standalone_lap_like(
+        dataspec, rsphere, layout, _spharm_rs.invlap, "invlap"
     )
-
-    if nt == 0:
-        out_2d = c_2d.copy()
-    else:
-        out_2d = _call_backend(
-            _spharm_rs.invlap,
-            c_2d,
-            rsphere_val,
-            operation_name="invlap",
-        )
-
-    return _restore_spectral_nd(out_2d, resolved_layout, batch_shape)
 
 
 def gaussian_lats_wts(nlat: int) -> Tuple[FloatArray, FloatArray]:

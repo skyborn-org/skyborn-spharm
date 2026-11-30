@@ -1163,6 +1163,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "skyborn-gridfill"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1179,6 +1186,7 @@ dependencies = [
  "rayon",
  "realfft",
  "rustfft",
+ "skyborn-gridfill",
  "spharm-math",
 ]
 

@@ -18,6 +18,7 @@
 //! Derived from NCAR SPHEREPACK 3.2 (J. Adams and P. Swarztrauber), see LICENSE.spherepack.
 pub mod engine;
 pub mod fft;
+pub mod gridfill_py;
 pub mod precision;
 pub mod reduced;
 pub mod spectral;
@@ -2465,5 +2466,6 @@ fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(multsmoothfact, m)?)?;
     m.add_class::<RustSpharmCore>()?;
     m.add_class::<RustReducedSpharmCore>()?;
+    gridfill_py::register(m)?;
     Ok(())
 }
