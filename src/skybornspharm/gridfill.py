@@ -95,14 +95,42 @@ class _GridGeometry:
     is_gaussian_exact: bool
 
 
-def _gridfill_rs():
-    """Return the Rust `_spharm_rs.gridfill` submodule."""
-    mod = getattr(_spharm_rs, "gridfill", None)
-    if mod is None:
+def _gridfill_backend():
+    """Return the `skybornbackend.gridfill._gridfill` module from `skyborn-backend>=0.2.0`."""
+    try:
+        from skybornbackend.gridfill import _gridfill as mod
+    except ImportError as exc:
         raise SpherepackError(
-            "_spharm_rs.gridfill backend submodule is not available; rebuild the Rust extension"
+            "skyborn-backend>=0.2.0 is required for PDE and Poisson gridfill; "
+            "install or upgrade skyborn-backend"
+        ) from exc
+    if not (hasattr(mod, "spherical_poisson_fill") and hasattr(mod, "SphericalPlan")):
+        raise SpherepackError(
+            "skyborn-backend>=0.2.0 is required for gridfill delegation; "
+            "upgrade skyborn-backend to >=0.2.0"
         )
     return mod
+
+
+def _map_backend_init_mode(init_mode: str) -> str:
+    """Map public `init` modes onto `skybornbackend` `init_mode` values."""
+    if init_mode == "value":
+        return "constant"
+    if init_mode == "global_mean":
+        return "zonal_mean"
+    return init_mode
+
+
+def _slice_global_valid_mean(grid_slice: np.ndarray, mask_slice: np.ndarray) -> float:
+    """Compute the finite valid mean for a single slice in float64."""
+    valid = ~mask_slice
+    if not np.any(valid):
+        return 0.0
+    vals = grid_slice[valid]
+    finite_vals = vals[np.isfinite(vals)]
+    if finite_vals.size == 0:
+        return 0.0
+    return float(np.mean(finite_vals, dtype=np.float64))
 
 
 def _validate_method(method: str) -> str:
@@ -772,7 +800,7 @@ def _normalize_backend_infos(raw_info: Any, nt: int, method: str) -> GridFillInf
     if isinstance(raw_info, (list, tuple)):
         return _aggregate_infos(list(raw_info), method)
     raise SpherepackError(
-        f"Unexpected metadata object from _spharm_rs.gridfill: {type(raw_info).__name__}"
+        f"Unexpected metadata object from skybornbackend.gridfill: {type(raw_info).__name__}"
     )
 
 
@@ -1251,20 +1279,22 @@ def _run_pde_or_poisson_scalar(
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
-    """Dispatch scalar PDE or planar Poisson SOR fill to `_spharm_rs.gridfill`."""
-    if work_c.shape[0] == 0:
+    """Dispatch scalar PDE or planar Poisson SOR fill to `skybornbackend.gridfill._gridfill`."""
+    nt = work_c.shape[0]
+    if nt == 0:
         return _aggregate_infos([], method)
 
-    gf_rs = _gridfill_rs()
+    gf_be = _gridfill_backend()
     masks_arg = (
         np.ascontiguousarray(shared_mask, dtype=np.int32)
         if shared_mask is not None
         else np.ascontiguousarray(mask_c, dtype=np.int32)
     )
+    be_init_mode = _map_backend_init_mode(init_mode)
 
     if method == "poisson":
         if not np.isfinite(work_c).all():
-            for k in range(work_c.shape[0]):
+            for k in range(nt):
                 m_k = mask_c[k]
                 bad = m_k & ~np.isfinite(work_c[k])
                 if np.any(bad):
@@ -1278,59 +1308,195 @@ def _run_pde_or_poisson_scalar(
                             else initial_value
                         )
                     work_c[k][bad] = fill_v
-        raw_info = _call_backend(
-            gf_rs.fill_poisson,
-            work_c,
-            masks=masks_arg,
-            relaxc=0.6 if relax_val is None else relax_val,
-            tolerance=tol_val,
-            itermax=500 if max_iter_val is None else max_iter_val,
-            cyclic=True,
-            init_mode=init_mode,
-            initial_value=initial_value,
-            operation_name="gridfill poisson",
+
+        scales = np.empty(nt, dtype=np.float64)
+        n_missings = np.empty(nt, dtype=np.int64)
+        gap_radii = np.empty(nt, dtype=np.int64)
+        shared_gap = (
+            _compute_gap_radius_fallback(shared_mask, is_reduced=False)
+            if shared_mask is not None
+            else None
         )
-        return _normalize_backend_infos(raw_info, work_c.shape[0], method)
+        for k in range(nt):
+            mk = shared_mask if shared_mask is not None else mask_c[k]
+            nm = int(np.count_nonzero(mk))
+            n_missings[k] = nm
+            valid_vals = work_c[k][~mk]
+            valid_vals = valid_vals[np.isfinite(valid_vals)]
+            if valid_vals.size == 0:
+                scales[k] = 1.0
+            else:
+                v64 = np.asarray(valid_vals, dtype=np.float64)
+                scales[k] = max(float(np.std(v64)), 1e-12 * float(np.max(np.abs(v64))), 1e-30)
+            gap_radii[k] = (
+                shared_gap
+                if shared_gap is not None
+                else _compute_gap_radius_fallback(mk, is_reduced=False)
+            )
+
+        relaxc_used = 0.6 if relax_val is None else relax_val
+        itermax_used = 500 if max_iter_val is None else max_iter_val
+        if init_mode == "global_mean":
+            numiter_list: list[int] = []
+            resmax_list: list[float] = []
+            for k in range(nt):
+                mk = shared_mask if shared_mask is not None else mask_c[k]
+                mean_k = _slice_global_valid_mean(work_c[k], mk)
+                mk_i32 = (
+                    masks_arg
+                    if shared_mask is not None
+                    else np.ascontiguousarray(mask_c[k : k + 1], dtype=np.int32)
+                )
+                ni_k, rm_k = _call_backend(
+                    gf_be.poisson_fill_corder,
+                    work_c[k : k + 1],
+                    masks=mk_i32,
+                    relaxc=relaxc_used,
+                    tolerance=tol_val,
+                    itermax=itermax_used,
+                    cyclic=True,
+                    init_mode="constant",
+                    initial_value=mean_k,
+                    operation_name="gridfill poisson",
+                )
+                numiter_list.append(int(ni_k[0]))
+                resmax_list.append(float(rm_k[0]))
+            numiter_arr = np.asarray(numiter_list, dtype=np.int64)
+            resmax_arr = np.asarray(resmax_list, dtype=np.float64)
+        else:
+            numiter_arr, resmax_arr = _call_backend(
+                gf_be.poisson_fill_corder,
+                work_c,
+                masks=masks_arg,
+                relaxc=relaxc_used,
+                tolerance=tol_val,
+                itermax=itermax_used,
+                cyclic=True,
+                init_mode=be_init_mode,
+                initial_value=initial_value,
+                operation_name="gridfill poisson",
+            )
+
+        infos = []
+        for k in range(nt):
+            nm = int(n_missings[k])
+            abs_res = float(resmax_arr[k])
+            rel_res = 0.0 if nm == 0 else abs_res / float(scales[k])
+            infos.append(
+                {
+                    "converged": nm == 0 or abs_res <= tol_val,
+                    "n_iter": int(numiter_arr[k]),
+                    "rel_residual": rel_res,
+                    "abs_residual": abs_res,
+                    "est_error": abs_res,
+                    "gap_radius": int(gap_radii[k]),
+                    "omega_used": relaxc_used,
+                    "n_missing": nm,
+                }
+            )
+        return _aggregate_infos(infos, method)
 
     if geom.is_reduced:
+        pl_i64 = np.ascontiguousarray(geom.pl_data, dtype=np.int64)
+        if init_mode == "global_mean":
+            all_infos: list[dict[str, Any]] = []
+            for k in range(nt):
+                mk = shared_mask if shared_mask is not None else mask_c[k]
+                mean_k = _slice_global_valid_mean(work_c[k], mk)
+                mk_i32 = (
+                    masks_arg
+                    if shared_mask is not None
+                    else np.ascontiguousarray(mask_c[k : k + 1], dtype=np.int32)
+                )
+                raw_k = _call_backend(
+                    gf_be.reduced_gaussian_poisson_fill,
+                    work_c[k : k + 1],
+                    pl_i64,
+                    geom.colat_rad,
+                    masks=mk_i32,
+                    omega=relax_val,
+                    init_mode="constant",
+                    initial_value=mean_k,
+                    method=method,
+                    tol=tol_val,
+                    max_iter=max_iter_val,
+                    length_scale_rad=length_scale_rad,
+                    blend_alpha=blend_alpha,
+                    blend_length_rad=blend_length,
+                    return_info=True,
+                    operation_name="gridfill reduced",
+                )
+                all_infos.extend(raw_k if isinstance(raw_k, list) else [raw_k])
+            return _aggregate_infos(all_infos, method)
+
         raw_info = _call_backend(
-            gf_rs.fill_reduced,
+            gf_be.reduced_gaussian_poisson_fill,
             work_c,
-            geom.pl_data,
+            pl_i64,
             geom.colat_rad,
             masks=masks_arg,
-            method=method,
-            init_mode=init_mode,
-            initial_value=initial_value,
-            rtol=tol_val,
-            atol=None,
-            max_iter=max_iter_val,
             omega=relax_val,
+            init_mode=be_init_mode,
+            initial_value=initial_value,
+            method=method,
+            tol=tol_val,
+            max_iter=max_iter_val,
             length_scale_rad=length_scale_rad,
             blend_alpha=blend_alpha,
             blend_length_rad=blend_length,
+            return_info=True,
             operation_name="gridfill reduced",
         )
-        return _normalize_backend_infos(raw_info, work_c.shape[0], method)
+        return _normalize_backend_infos(raw_info, nt, method)
+
+    if init_mode == "global_mean":
+        all_infos = []
+        for k in range(nt):
+            mk = shared_mask if shared_mask is not None else mask_c[k]
+            mean_k = _slice_global_valid_mean(work_c[k], mk)
+            mk_i32 = (
+                masks_arg
+                if shared_mask is not None
+                else np.ascontiguousarray(mask_c[k : k + 1], dtype=np.int32)
+            )
+            raw_k = _call_backend(
+                gf_be.spherical_poisson_fill,
+                work_c[k : k + 1],
+                geom.colat_rad,
+                masks=mk_i32,
+                omega=relax_val,
+                init_mode="constant",
+                initial_value=mean_k,
+                method=method,
+                tol=tol_val,
+                max_iter=max_iter_val,
+                length_scale_rad=length_scale_rad,
+                blend_alpha=blend_alpha,
+                blend_length_rad=blend_length,
+                return_info=True,
+                operation_name="gridfill regular",
+            )
+            all_infos.extend(raw_k if isinstance(raw_k, list) else [raw_k])
+        return _aggregate_infos(all_infos, method)
 
     raw_info = _call_backend(
-        gf_rs.fill_regular,
+        gf_be.spherical_poisson_fill,
         work_c,
         geom.colat_rad,
         masks=masks_arg,
-        method=method,
-        init_mode=init_mode,
-        initial_value=initial_value,
-        rtol=tol_val,
-        atol=None,
-        max_iter=max_iter_val,
         omega=relax_val,
+        init_mode=be_init_mode,
+        initial_value=initial_value,
+        method=method,
+        tol=tol_val,
+        max_iter=max_iter_val,
         length_scale_rad=length_scale_rad,
         blend_alpha=blend_alpha,
         blend_length_rad=blend_length,
+        return_info=True,
         operation_name="gridfill regular",
     )
-    return _normalize_backend_infos(raw_info, work_c.shape[0], method)
+    return _normalize_backend_infos(raw_info, nt, method)
 
 
 def _run_pde_or_poisson_vector(
@@ -1351,16 +1517,17 @@ def _run_pde_or_poisson_vector(
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
-    """Dispatch vector PDE or planar Poisson SOR fill to `_spharm_rs.gridfill`."""
+    """Dispatch vector PDE or planar Poisson SOR fill to `skybornbackend.gridfill._gridfill`."""
     if u_c.shape[0] == 0:
         return _aggregate_infos([], method)
 
-    gf_rs = _gridfill_rs()
+    gf_be = _gridfill_backend()
     masks_arg = (
         np.ascontiguousarray(shared_mask, dtype=np.int32)
         if shared_mask is not None
         else np.ascontiguousarray(mask_c, dtype=np.int32)
     )
+    be_init_mode = _map_backend_init_mode(init_mode)
 
     if eff_vector_mode == "component":
         info_u = _run_pde_or_poisson_scalar(
@@ -1444,44 +1611,46 @@ def _run_pde_or_poisson_vector(
         )
 
     if geom.is_reduced:
+        pl_i64 = np.ascontiguousarray(geom.pl_data, dtype=np.int64)
         raw_info = _call_backend(
-            gf_rs.fill_reduced_uv,
+            gf_be.reduced_gaussian_poisson_fill_uv,
             u_c,
             v_c,
-            geom.pl_data,
+            pl_i64,
             geom.colat_rad,
+            lon_rad=None,
             masks=masks_arg,
-            method=method,
-            init_mode=init_mode,
-            initial_value=initial_value,
-            rtol=tol_val,
-            atol=None,
-            max_iter=max_iter_val,
             omega=relax_val,
+            tol=tol_val,
+            max_iter=max_iter_val,
+            init_mode=be_init_mode,
+            initial_value=initial_value,
+            method=method,
             length_scale_rad=length_scale_rad,
             blend_alpha=blend_alpha,
             blend_length_rad=blend_length,
+            return_info=True,
             operation_name="gridfill_vector reduced",
         )
         return _normalize_backend_infos(raw_info, u_c.shape[0], method)
 
     raw_info = _call_backend(
-        gf_rs.fill_regular_uv,
+        gf_be.spherical_poisson_fill_uv,
         u_c,
         v_c,
         geom.colat_rad,
         geom.lon_rad,
         masks=masks_arg,
-        method=method,
-        init_mode=init_mode,
-        initial_value=initial_value,
-        rtol=tol_val,
-        atol=None,
-        max_iter=max_iter_val,
         omega=relax_val,
+        tol=tol_val,
+        max_iter=max_iter_val,
+        init_mode=be_init_mode,
+        initial_value=initial_value,
+        method=method,
         length_scale_rad=length_scale_rad,
         blend_alpha=blend_alpha,
         blend_length_rad=blend_length,
+        return_info=True,
         operation_name="gridfill_vector regular",
     )
     return _normalize_backend_infos(raw_info, u_c.shape[0], method)
@@ -1588,42 +1757,22 @@ class GridFillPlan:
             if self._core is None:
                 self._core = _create_sht_core(self._geom, self.rsphere)
         if self.method in _PDE_METHODS:
-            gf_rs = _gridfill_rs()
+            gf_be = _gridfill_backend()
             mask_i32 = np.ascontiguousarray(self.mask, dtype=np.int32)
             if self._geom.is_reduced:
+                pl_i64 = np.ascontiguousarray(self._geom.pl_data, dtype=np.int64)
                 self._rust_plan = _call_backend(
-                    gf_rs.ReducedPlan,
-                    mask_i32,
-                    self._geom.pl_data,
+                    gf_be.ReducedPlan,
+                    pl_i64,
                     self._geom.colat_rad,
-                    method=self.method,
-                    init_mode=self.init_mode,
-                    initial_value=self.initial_value,
-                    rtol=self.tol_val,
-                    atol=None,
-                    max_iter=self.max_iter_val,
-                    omega=self.relax_val,
-                    length_scale_rad=self.length_scale_rad,
-                    blend_alpha=self.blend_alpha,
-                    blend_length_rad=self.blend_length,
+                    mask_i32,
                     operation_name="ReducedPlan initialization",
                 )
             else:
                 self._rust_plan = _call_backend(
-                    gf_rs.SphericalPlan,
-                    mask_i32,
+                    gf_be.SphericalPlan,
                     self._geom.colat_rad,
-                    lon_rad=self._geom.lon_rad,
-                    method=self.method,
-                    init_mode=self.init_mode,
-                    initial_value=self.initial_value,
-                    rtol=self.tol_val,
-                    atol=None,
-                    max_iter=self.max_iter_val,
-                    omega=self.relax_val,
-                    length_scale_rad=self.length_scale_rad,
-                    blend_alpha=self.blend_alpha,
-                    blend_length_rad=self.blend_length,
+                    mask_i32,
                     operation_name="SphericalPlan initialization",
                 )
 
@@ -1714,12 +1863,44 @@ class GridFillPlan:
                 blend_length=self.blend_length,
             )
         else:
-            raw_info = _call_backend(
-                self._rust_plan.fill,
-                work_c,
-                operation_name="GridFillPlan.fill",
-            )
-            info = _normalize_backend_infos(raw_info, nt, self.method)
+            if self.init_mode == "global_mean":
+                all_infos: list[dict[str, Any]] = []
+                for k in range(nt):
+                    mean_k = _slice_global_valid_mean(work_c[k], self.mask)
+                    raw_k = _call_backend(
+                        self._rust_plan.fill,
+                        work_c[k : k + 1],
+                        method=self.method,
+                        init_mode="constant",
+                        initial_value=mean_k,
+                        tol=self.tol_val,
+                        max_iter=self.max_iter_val,
+                        omega=self.relax_val,
+                        length_scale_rad=self.length_scale_rad,
+                        blend_alpha=self.blend_alpha,
+                        blend_length_rad=self.blend_length,
+                        return_info=True,
+                        operation_name="GridFillPlan.fill",
+                    )
+                    all_infos.extend(raw_k if isinstance(raw_k, list) else [raw_k])
+                info = _aggregate_infos(all_infos, self.method)
+            else:
+                raw_info = _call_backend(
+                    self._rust_plan.fill,
+                    work_c,
+                    method=self.method,
+                    init_mode=_map_backend_init_mode(self.init_mode),
+                    initial_value=self.initial_value,
+                    tol=self.tol_val,
+                    max_iter=self.max_iter_val,
+                    omega=self.relax_val,
+                    length_scale_rad=self.length_scale_rad,
+                    blend_alpha=self.blend_alpha,
+                    blend_length_rad=self.blend_length,
+                    return_info=True,
+                    operation_name="GridFillPlan.fill",
+                )
+                info = _normalize_backend_infos(raw_info, nt, self.method)
 
         if inplace:
             _write_back_inplace(
@@ -1830,12 +2011,43 @@ class GridFillPlan:
                 return_info,
             )
         elif eff_vm == "cartesian" and self.method in _PDE_METHODS:
-            raw_info = _call_backend(
-                self._rust_plan.fill_uv,
-                u_c,
-                v_c,
-                operation_name="GridFillPlan.fill_uv",
-            )
+            be_init_mode = _map_backend_init_mode(self.init_mode)
+            if self._geom.is_reduced:
+                raw_info = _call_backend(
+                    self._rust_plan.fill_uv,
+                    u_c,
+                    v_c,
+                    lon_rad=None,
+                    method=self.method,
+                    init_mode=be_init_mode,
+                    initial_value=self.initial_value,
+                    tol=self.tol_val,
+                    max_iter=self.max_iter_val,
+                    omega=self.relax_val,
+                    length_scale_rad=self.length_scale_rad,
+                    blend_alpha=self.blend_alpha,
+                    blend_length_rad=self.blend_length,
+                    return_info=True,
+                    operation_name="GridFillPlan.fill_uv",
+                )
+            else:
+                raw_info = _call_backend(
+                    self._rust_plan.fill_uv,
+                    u_c,
+                    v_c,
+                    self._geom.lon_rad,
+                    method=self.method,
+                    init_mode=be_init_mode,
+                    initial_value=self.initial_value,
+                    tol=self.tol_val,
+                    max_iter=self.max_iter_val,
+                    omega=self.relax_val,
+                    length_scale_rad=self.length_scale_rad,
+                    blend_alpha=self.blend_alpha,
+                    blend_length_rad=self.blend_length,
+                    return_info=True,
+                    operation_name="GridFillPlan.fill_uv",
+                )
             info = _normalize_backend_infos(raw_info, nt, self.method)
         else:
             mask_c = np.broadcast_to(self.mask[None, ...], u_c.shape)

@@ -10,7 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 spharm-math = { path = "../spharm-math" }
-skyborn-gridfill = { path = "../skyborn-gridfill" }
 pyo3 = { version = "0.30", features = ["extension-module", "num-complex"] }
 numpy = "0.30"
 faer = "0.24"
