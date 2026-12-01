@@ -1,8 +1,8 @@
 [package]
 name = "spharm-core"
-version = "0.2.0"
-edition = "2021"
-license = "BSD-3-Clause"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "_spharm_rs"

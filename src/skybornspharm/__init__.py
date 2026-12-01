@@ -18,6 +18,8 @@ Example:
     >>> data_back = sht.spectogrd(spec)  # Spectral to grid transform
 """
 
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
+
 from .gridfill import GridFillInfo, GridFillPlan, gridfill, gridfill_vector
 from .reduced_gaussian import ReducedGaussianSpharmt, ReducedGaussianTransform
 from .spherical_harmonics import (
@@ -60,6 +62,12 @@ __all__ = [
 ]
 
 
-__version__ = "0.2.0"
+try:
+    from ._spharm_rs import __version__
+except ImportError:  # pragma: no cover
+    try:
+        __version__ = _pkg_version("skyborn-spharm")
+    except PackageNotFoundError:
+        __version__ = "0.0.0+unknown"
 __author__ = "Qianye Su"
 __license__ = "BSD-3-Clause"
