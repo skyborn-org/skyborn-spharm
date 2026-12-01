@@ -17,12 +17,12 @@
   </defs>
   <rect x="16" y="8" width="848" height="66" rx="9" fill="#f8fafc" fill-opacity="0.96" stroke="#cbd5e1" stroke-width="1"/>
   <text x="30" y="28" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Pure-Rust (_spharm_rs) vs. Legacy Fortran (_spherepack): Speed, Accuracy &amp; Memory</text>
-  <text x="30" y="45" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#475569">Apple Silicon (arm64, Python 3.14, --release) · S2N C-order float32 batches (Fortran E2E includes S2N ::-1 flip &amp; F-order copy)</text>
+  <text x="30" y="45" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#475569">Apple Silicon (arm64, --release) · S2N C-order float32 batches (Fortran E2E includes S2N ::-1 flip &amp; F-order copy)</text>
   <g transform="translate(30, 52)">
     <rect x="0" y="3" width="16" height="11" rx="2.5" fill="url(#rust-bar-grad)" stroke="#0369a1" stroke-width="0.6"/>
-    <text x="22" y="12.5" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#0f172a">Rust _spharm_rs (v0.2.0)</text>
-    <rect x="180" y="3" width="16" height="11" rx="2.5" fill="url(#fortran-bar-grad)" stroke="#64748b" stroke-width="0.6"/>
-    <text x="202" y="12.5" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#475569">Fortran _spherepack (3.2, E2E)</text>
+    <text x="22" y="12.5" font-family="Arial, Helvetica, sans-serif" font-size="11" font-weight="700" fill="#0f172a">Rust _spharm_rs</text>
+    <rect x="148" y="3" width="16" height="11" rx="2.5" fill="url(#fortran-bar-grad)" stroke="#64748b" stroke-width="0.6"/>
+    <text x="170" y="12.5" font-family="Arial, Helvetica, sans-serif" font-size="11" fill="#475569">Fortran _spherepack (E2E)</text>
     <rect x="404" y="0" width="124" height="18" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.9"/>
     <text x="466" y="12.5" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="10.2" font-weight="700" fill="#b45309">Speedup / RAM Saved</text>
     <rect x="546" y="0" width="112" height="18" rx="9" fill="#e0f2fe" stroke="#0284c7" stroke-width="0.9"/>

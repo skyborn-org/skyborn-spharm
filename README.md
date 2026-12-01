@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/skyborn-spharm/"><img src="https://img.shields.io/pypi/v/skyborn-spharm" alt="PyPI version"/></a>
+  <a href="https://pypi.org/project/skyborn-spharm/"><img src="https://img.shields.io/pypi/pyversions/skyborn-spharm" alt="Python versions"/></a>
+  <a href="https://github.com/skyborn-org/skyborn-spharm/blob/main/LICENSE"><img src="https://img.shields.io/github/license/skyborn-org/skyborn-spharm" alt="License"/></a>
+</p>
+
+<p align="center">
   Part of the <a href="https://github.com/skyborn-org"><strong>Skyborn</strong> (<code>skyborn-org</code>)</a> ecosystem.
 </p>
 
@@ -16,12 +22,12 @@
 
 ## Why `skyborn-spharm`?
 
-- **Pure-Rust `_spharm_rs` Core (v0.2.0)**: Backed by `faer` SIMD matrix kernels, `realfft` / `rustfft`, and adaptive `rayon` multithreading with zero `gfortran` / `libgfortran` / OpenBLAS runtime dependencies.
+- **Pure-Rust `_spharm_rs` Core**: Backed by `faer` SIMD matrix kernels, `realfft` / `rustfft`, and adaptive `rayon` multithreading with zero `gfortran` / `libgfortran` / OpenBLAS runtime dependencies.
 - **Zero-Copy C-Order & South-to-North (`S2N`) Support**: Accepts modern `(..., nlat, nlon)` C-contiguous arrays and ERA5/CMIP6 `S2N` (`-90° -> +90°`) grids directly without Python flips or Fortran transpositions, while automatically recognizing legacy `(nlat, nlon, ...)` calls.
 - **Native `float32` & `float64` Precision**: Full `f64` internal Legendre quadrature and recurrence tables supporting both fast single-precision (`~1e-6` round-trip) and machine-precision double (`~1e-14` round-trip).
-- **High-Degree & Ultra-High-Resolution Stability**: Eliminates legacy `SPHEREPACK 3.2` `int32` workspace overflow (`F480` `960×1920`) and `real32` Legendre $2^{n-1-\text{nex}}$ underflow ($n \ge 149$).
+- **High-Degree & Ultra-High-Resolution Stability**: Eliminates legacy `SPHEREPACK` `int32` workspace overflow (`F480` `960×1920`) and `real32` Legendre $2^{n-1-\text{nex}}$ underflow ($n \ge 149$).
 - **Packed Reduced Gaussian Grids**: Native `ReducedGaussianTransform` / `ReducedGaussianSpharmt` for ECMWF IFS / ERA5 reduced Gaussian grids (`O80`–`O1280`, `N320`, etc.).
-- **Drop-In `pyspharm` Compatibility**: Full Python 3.9–3.15 and NumPy 1.24–2.x support with `SpharmTransform` (C-order default) and `Spharmt` (`auto` layout).
+- **Drop-In `pyspharm` Compatibility**: Full **Python 3.9+** and NumPy support with `SpharmTransform` (C-order default) and `Spharmt` (`auto` layout).
 
 ---
 
@@ -49,7 +55,7 @@ Because $Y_n^m(\theta,\lambda)$ are smooth global eigenfunctions of the spherica
 
 ## Pure-Rust (`_spharm_rs`) vs. Legacy Fortran (`_spherepack`) Comparison
 
-All benchmarks below were measured after warmup (median wall time and physical peak `ru_maxrss` delta) on Apple Silicon (`arm64`, Python 3.14, `--release` build) using realistic `S2N` C-order inputs (`Fortran E2E` includes the required `S2N -> N2S` flip and Fortran-order transpose/copy).
+All benchmarks below were measured after warmup (median wall time and physical peak `ru_maxrss` delta) on Apple Silicon (`arm64`, `--release` build) using realistic `S2N` C-order inputs (`Fortran E2E` includes the required `S2N -> N2S` flip and Fortran-order transpose/copy).
 
 ### 1. Architecture, Numerical Precision & Packaging
 
