@@ -1,8 +1,8 @@
 [package]
 name = "spharm-math"
-version = "0.2.0"
-edition = "2021"
-license = "BSD-3-Clause"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pure-Rust SPHEREPACK-compatible mathematical kernels (Gaussian quadrature, associated Legendre functions, Clenshaw-Curtis weights, geodesic grid, parity tables)"
 
 [dependencies]

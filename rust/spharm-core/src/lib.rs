@@ -2456,6 +2456,7 @@ impl RustReducedSpharmCore {
 /// No direct Fortran counterpart (the Fortran build exposes the routines through f2py, see `_spherepack.pyf`).
 #[pymodule]
 fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(gaussian_lats_wts, m)?)?;
     m.add_function(wrap_pyfunction!(getlegfunc, m)?)?;
     m.add_function(wrap_pyfunction!(ihgeod, m)?)?;

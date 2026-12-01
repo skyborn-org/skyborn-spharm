@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "skyborn-spharm"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Rust-accelerated spherical harmonic transforms for Python (SPHEREPACK + reduced Gaussian grids)"
 readme = "README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
