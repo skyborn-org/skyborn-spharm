@@ -279,6 +279,82 @@ def test_gridfill_scale_invariance_and_edge_cases(scale):
     assert np.allclose(f_out, filled, atol=1e-10)
 
 
+def test_gridfill_delegates_to_skyborn_backend_and_init_modes():
+    import skybornbackend
+    from skybornspharm import _spharm_rs
+
+    assert not hasattr(_spharm_rs, "gridfill")
+    assert hasattr(skybornbackend.gridfill._gridfill, "spherical_poisson_fill")
+    assert hasattr(skybornbackend.gridfill._gridfill, "SphericalPlan")
+
+    nlat, nlon = 25, 48
+    truth, _ = _smooth_field(nlat, nlon, scale=8.0, offset=270.0)
+    mask, _ = _realistic_wind_masks(nlat, nlon)
+    masked = np.stack([truth, truth * 1.05], axis=0)
+    masked[:, mask] = np.nan
+
+    for init_mode in ("global_mean", "zero", "constant", "value", "zonal_linear"):
+        out_h, info_h = gridfill(
+            masked,
+            method="harmonic",
+            init=init_mode,
+            initial_value=275.0,
+            return_info=True,
+        )
+        assert np.all(np.isfinite(out_h))
+        assert np.allclose(out_h[:, ~mask], masked[:, ~mask])
+        assert info_h.n_missing == 2 * int(mask.sum())
+
+        out_p, info_p = gridfill(
+            masked,
+            method="poisson",
+            init=init_mode,
+            initial_value=275.0,
+            return_info=True,
+        )
+        assert np.all(np.isfinite(out_p))
+        assert np.allclose(out_p[:, ~mask], masked[:, ~mask])
+        assert info_p.method == "poisson"
+
+    plan_reg = GridFillPlan(mask, gridtype="regular", method="harmonic", init="global_mean")
+    out_pr, info_pr = plan_reg.fill(masked, return_info=True)
+    assert np.all(np.isfinite(out_pr))
+    assert np.allclose(out_pr[:, ~mask], masked[:, ~mask])
+    assert info_pr.n_missing == 2 * int(mask.sum())
+
+    u_reg = masked.copy()
+    v_reg = masked * -0.5
+    u_pr, v_pr = plan_reg.fill_uv(u_reg, v_reg)
+    assert np.all(np.isfinite(u_pr)) and np.all(np.isfinite(v_pr))
+    assert np.allclose(u_pr[:, ~mask], u_reg[:, ~mask])
+
+    pl = _make_reduced_pl(24)
+    rg_lats, _ = gaussian_lats_wts(24)
+    rg_true = np.concatenate([np.full(int(m), lat_v) for lat_v, m in zip(rg_lats, pl)])
+    rg_mask = np.zeros(int(pl.sum()), dtype=bool)
+    rg_mask[:12] = True
+    rg_mask[-12:] = True
+    rg_masked = np.stack([rg_true, rg_true * 0.9], axis=0)
+    rg_masked[:, rg_mask] = np.nan
+
+    for init_mode in ("global_mean", "zero", "constant", "value", "zonal_linear"):
+        out_rg = gridfill(
+            rg_masked,
+            pl=pl,
+            method="harmonic",
+            init=init_mode,
+            initial_value=10.0,
+        )
+        assert np.all(np.isfinite(out_rg))
+        assert np.allclose(out_rg[:, ~rg_mask], rg_masked[:, ~rg_mask])
+
+    plan_rg = GridFillPlan(rg_mask, pl=pl, method="harmonic", init="global_mean")
+    out_prg = plan_rg.fill(rg_masked)
+    assert np.all(np.isfinite(out_prg))
+    u_prg, v_prg = plan_rg.fill_uv(rg_masked, rg_masked * 0.5)
+    assert np.all(np.isfinite(u_prg)) and np.all(np.isfinite(v_prg))
+
+
 def test_lap_and_missing_policy_hooks_on_transforms():
     nlat, nlon = 25, 48
     sht = SpharmTransform(nlon, nlat, gridtype="regular")
