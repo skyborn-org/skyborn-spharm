@@ -72,7 +72,7 @@ class ReducedGaussianSpharmt:
         layout: str = "auto",
         lat_order: str = "auto",
         lat: Optional[FloatArray] = None,
-        missing_policy: MissingPolicy = "ignore",
+        missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.pl = self._validate_pl(pl)
@@ -587,7 +587,7 @@ class ReducedGaussianSpharmt:
         data: FloatArray,
         *,
         mask: Optional[Any] = None,
-        method: str = "harmonic",
+        method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
         tol: Union[str, float] = "auto",
@@ -601,6 +601,7 @@ class ReducedGaussianSpharmt:
         inplace: bool = False,
         return_info: bool = False,
         plan: Optional[Any] = None,
+        _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in a packed reduced Gaussian scalar field."""
         gf = _gridfill_module()
@@ -629,6 +630,7 @@ class ReducedGaussianSpharmt:
             return_info=return_info,
             plan=plan,
             _core=self._core,
+            _for_transform=_for_transform,
         )
 
     def fill_missing_uv(
@@ -639,7 +641,7 @@ class ReducedGaussianSpharmt:
         mask: Optional[Any] = None,
         mask_u: Optional[Any] = None,
         mask_v: Optional[Any] = None,
-        method: str = "harmonic",
+        method: str = "auto",
         vector_mode: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
@@ -654,6 +656,7 @@ class ReducedGaussianSpharmt:
         inplace: bool = False,
         return_info: bool = False,
         plan: Optional[Any] = None,
+        _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in packed reduced Gaussian vector winds ``(u, v)``."""
         gf = _gridfill_module()
@@ -686,13 +689,14 @@ class ReducedGaussianSpharmt:
             return_info=return_info,
             plan=plan,
             _core=self._core,
+            _for_transform=_for_transform,
         )
 
     def gridfill_plan(
         self,
         mask: Any,
         *,
-        method: str = "harmonic",
+        method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
         tol: Union[str, float] = "auto",
@@ -1360,7 +1364,7 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
         layout: str = "c",
         lat_order: str = "auto",
         lat: Optional[FloatArray] = None,
-        missing_policy: MissingPolicy = "ignore",
+        missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         super().__init__(

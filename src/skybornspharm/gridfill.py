@@ -50,13 +50,14 @@ __all__ = [
 ]
 
 FillMethod = Literal[
-    "harmonic", "biharmonic", "blend", "screened", "spectral", "poisson"
+    "auto", "harmonic", "biharmonic", "blend", "screened", "spectral", "poisson"
 ]
 InitMode = Literal["zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant"]
 VectorMode = Literal["auto", "cartesian", "spectral", "component"]
 
 _PDE_METHODS = ("harmonic", "biharmonic", "blend", "screened")
-_ALL_METHODS = _PDE_METHODS + ("spectral", "poisson")
+_CONCRETE_METHODS = _PDE_METHODS + ("spectral", "poisson")
+_ALL_METHODS = ("auto",) + _CONCRETE_METHODS
 _INIT_MODES = ("zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant")
 _VECTOR_MODES = ("auto", "cartesian", "spectral", "component")
 _DEFAULT_SCREENED_LENGTH_SCALE = 2000e3  # 2000 km in meters
@@ -762,6 +763,81 @@ def _compute_gap_radius_fallback(mask_slice: np.ndarray, is_reduced: bool) -> in
         )
         cur_d += 1
     return int(dist.max())
+
+
+def _estimate_reduced_gap_radius(mask_1d: np.ndarray, pl: np.ndarray) -> int:
+    """Estimate effective gap radius on a packed reduced-Gaussian mask."""
+    if not np.any(mask_1d):
+        return 0
+    if np.all(mask_1d):
+        return int(len(pl))
+
+    max_zonal_run = 0
+    max_lat_run = 0
+    cur_lat_run = 0
+    offset = 0
+    for row_len_raw in pl:
+        row_len = int(row_len_raw)
+        row = mask_1d[offset : offset + row_len]
+        offset += row_len
+        if np.any(row):
+            cur_lat_run += 1
+            if cur_lat_run > max_lat_run:
+                max_lat_run = cur_lat_run
+            if np.all(row):
+                if row_len > max_zonal_run:
+                    max_zonal_run = row_len
+            else:
+                padded = np.concatenate(([False], row, [False]))
+                diffs = np.diff(padded.astype(np.int8))
+                starts = np.flatnonzero(diffs == 1)
+                ends = np.flatnonzero(diffs == -1)
+                lengths = ends - starts
+                row_max = int(lengths.max())
+                if row[0] and row[-1] and len(lengths) >= 2:
+                    row_max = max(row_max, int(lengths[0] + lengths[-1]))
+                if row_max > max_zonal_run:
+                    max_zonal_run = row_max
+        else:
+            cur_lat_run = 0
+
+    if max_zonal_run <= 2 and max_lat_run <= 2:
+        return 1
+    if max_zonal_run <= 4 and max_lat_run <= 4:
+        return 2
+    return max(3, min(max_zonal_run, max_lat_run) // 2 + 1)
+
+
+def _resolve_auto_method(
+    mask_c: Optional[np.ndarray],
+    shared_mask: Optional[np.ndarray],
+    geom: _GridGeometry,
+    *,
+    for_transform: bool = False,
+    known_gap_radius: Optional[int] = None,
+) -> str:
+    """Choose concrete PDE method ('harmonic' or 'blend') when `method='auto'`."""
+    if known_gap_radius is not None:
+        radius = int(known_gap_radius)
+    else:
+        rep_mask: Optional[np.ndarray] = None
+        if shared_mask is not None:
+            if np.any(shared_mask):
+                rep_mask = shared_mask
+        elif mask_c is not None:
+            for k in range(mask_c.shape[0]):
+                if np.any(mask_c[k]):
+                    rep_mask = mask_c[k]
+                    break
+        if rep_mask is None:
+            return "harmonic"
+        radius = (
+            _estimate_reduced_gap_radius(rep_mask, geom.pl_data)
+            if geom.is_reduced and geom.pl_data is not None
+            else _compute_gap_radius_fallback(rep_mask, is_reduced=False)
+        )
+    cutoff = 1 if for_transform else 2
+    return "harmonic" if radius <= cutoff else "blend"
 
 
 def _aggregate_infos(infos: list[dict[str, Any]], method: str) -> GridFillInfo:
@@ -1672,7 +1748,7 @@ class GridFillPlan:
         lat: Optional[FloatArray] = None,
         pl: Optional[IntArray] = None,
         rsphere: float = DEFAULT_EARTH_RADIUS,
-        method: FillMethod = "harmonic",
+        method: FillMethod = "auto",
         init: InitMode = "zonal_mean",
         initial_value: float = 0.0,
         tol: Union[str, float] = "auto",
@@ -1690,17 +1766,18 @@ class GridFillPlan:
         _core: Any = None,
     ) -> None:
         mask_arr = np.ascontiguousarray(np.asarray(mask, dtype=bool))
-        self.method = _validate_method(method)
+        req_method = _validate_method(method)
+        self.requested_method = req_method
         self.vector_mode = _validate_vector_mode(vector_mode)
         self.init = init
         self.init_mode, self.initial_value = _validate_init_mode(init, initial_value)
         self.rsphere = _validate_rsphere(rsphere)
-        self.tol_val = _validate_tol(tol, self.method)
-        self.max_iter_val = _validate_max_iter(max_iter, self.method)
-        self.relax_val = _validate_relax(relax, self.method)
+        self.tol_val = _validate_tol(tol, req_method)
+        self.max_iter_val = _validate_max_iter(max_iter, req_method)
+        self.relax_val = _validate_relax(relax, req_method)
         self.length_scale_rad, self.blend_alpha, self.blend_length, self.spectral_reg = (
             _validate_pde_params(
-                self.method,
+                req_method,
                 self.rsphere,
                 length_scale,
                 blend_alpha,
@@ -1739,9 +1816,6 @@ class GridFillPlan:
             pl=pl,
             lat_order=lat_order,
         )
-        self.ntrunc = _validate_method_geometry(
-            self.method, self.vector_mode, self._geom, ntrunc
-        )
         self.mask = mask_arr
         self.spatial_shape = mask_arr.shape
         self.gridtype = self._geom.gridtype
@@ -1750,13 +1824,30 @@ class GridFillPlan:
 
         self._core = _core
         self._rust_plan = None
+        self.method = req_method
         self._build_backend_plan()
+        if req_method == "auto":
+            known_rad = (
+                int(self._rust_plan.gap_radius)
+                if self._rust_plan is not None
+                else None
+            )
+            self.method = _resolve_auto_method(
+                None,
+                mask_arr,
+                self._geom,
+                for_transform=False,
+                known_gap_radius=known_rad,
+            )
+        self.ntrunc = _validate_method_geometry(
+            self.method, self.vector_mode, self._geom, ntrunc
+        )
 
     def _build_backend_plan(self) -> None:
         if self.method == "spectral" or self.vector_mode == "spectral":
             if self._core is None:
                 self._core = _create_sht_core(self._geom, self.rsphere)
-        if self.method in _PDE_METHODS:
+        if self.method in _PDE_METHODS or self.method == "auto":
             gf_be = _gridfill_backend()
             mask_i32 = np.ascontiguousarray(self.mask, dtype=np.int32)
             if self._geom.is_reduced:
@@ -2096,7 +2187,7 @@ def _gridfill_impl(
     lat: Optional[FloatArray] = None,
     pl: Optional[IntArray] = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
-    method: FillMethod = "harmonic",
+    method: FillMethod = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
     tol: Union[str, float] = "auto",
@@ -2115,6 +2206,7 @@ def _gridfill_impl(
     plan: Optional[GridFillPlan] = None,
     _core: Any = None,
     _expected_spatial: Optional[Tuple[int, int]] = None,
+    _for_transform: bool = False,
 ) -> Union[FloatArray, Tuple[FloatArray, GridFillInfo]]:
     """Internal scalar gap-filling driver shared by standalone and instance methods."""
     if plan is not None:
@@ -2192,9 +2284,17 @@ def _gridfill_impl(
         "mask",
     )
 
+    eff_method = (
+        _resolve_auto_method(
+            mask_c, shared_mask, geom, for_transform=_for_transform
+        )
+        if norm_method == "auto"
+        else norm_method
+    )
+
     if work_c.shape[0] == 0:
-        info = _aggregate_infos([], norm_method)
-    elif norm_method == "spectral":
+        info = _aggregate_infos([], eff_method)
+    elif eff_method == "spectral":
         core_use = _core if _core is not None else _create_sht_core(geom, rsphere_val)
         info = _spectral_fill_scalar_batch(
             work_c,
@@ -2216,7 +2316,7 @@ def _gridfill_impl(
             mask_c,
             shared_mask,
             geom,
-            method=norm_method,
+            method=eff_method,
             init_mode=init_mode,
             initial_value=init_val,
             tol_val=tol_val,
@@ -2248,7 +2348,7 @@ def _gridfill_vector_impl(
     lat: Optional[FloatArray] = None,
     pl: Optional[IntArray] = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
-    method: FillMethod = "harmonic",
+    method: FillMethod = "auto",
     vector_mode: VectorMode = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
@@ -2268,6 +2368,7 @@ def _gridfill_vector_impl(
     plan: Optional[GridFillPlan] = None,
     _core: Any = None,
     _expected_spatial: Optional[Tuple[int, int]] = None,
+    _for_transform: bool = False,
 ) -> Union[
     Tuple[FloatArray, FloatArray],
     Tuple[FloatArray, FloatArray, GridFillInfo],
@@ -2416,8 +2517,16 @@ def _gridfill_vector_impl(
             else None
         )
 
+    eff_method = (
+        _resolve_auto_method(
+            union_mask_c, shared_mask, geom, for_transform=_for_transform
+        )
+        if norm_method == "auto"
+        else norm_method
+    )
+
     if nt == 0:
-        info = _aggregate_infos([], norm_method)
+        info = _aggregate_infos([], eff_method)
     elif eff_vm == "spectral":
         core_use = _core if _core is not None else _create_sht_core(geom, rsphere_val)
         info = _spectral_fill_vector_batch(
@@ -2430,7 +2539,7 @@ def _gridfill_vector_impl(
             core_use,
             ntrunc_val if ntrunc_val is not None else geom.nlat - 1,
             sr,
-            tol_val if norm_method == "spectral" else 1e-6,
+            tol_val if eff_method == "spectral" else 1e-6,
             250 if max_iter_val is None else max_iter_val,
             init_val,
             return_info,
@@ -2442,7 +2551,7 @@ def _gridfill_vector_impl(
             union_mask_c,
             shared_mask,
             geom,
-            method=norm_method,
+            method=eff_method,
             eff_vector_mode=eff_vm,
             init_mode=init_mode,
             initial_value=init_val,
@@ -2477,7 +2586,7 @@ def gridfill(
     lat: Optional[FloatArray] = None,
     pl: Optional[IntArray] = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
-    method: FillMethod = "harmonic",
+    method: FillMethod = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
     tol: Union[str, float] = "auto",
@@ -2534,7 +2643,7 @@ def gridfill_vector(
     lat: Optional[FloatArray] = None,
     pl: Optional[IntArray] = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
-    method: FillMethod = "harmonic",
+    method: FillMethod = "auto",
     vector_mode: VectorMode = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,

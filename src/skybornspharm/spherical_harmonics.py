@@ -208,7 +208,7 @@ def _validate_gridfill_kwargs(
 
 
 def _has_missing_or_nonfinite(data: Any) -> bool:
-    """Return True if array has masked entries or non-finite values."""
+    """Return True if array has masked entries or non-finite numeric values."""
     if np.ma.isMaskedArray(data) and np.ma.is_masked(data):
         return True
     arr = (
@@ -216,6 +216,8 @@ def _has_missing_or_nonfinite(data: Any) -> bool:
         if np.ma.isMaskedArray(data)
         else (data if type(data) is np.ndarray else np.asarray(data))
     )
+    if not np.issubdtype(arr.dtype, np.number):
+        return False
     return not bool(np.isfinite(arr).all())
 
 
@@ -545,7 +547,7 @@ class Spharmt:
         layout: LayoutMode = "auto",
         lat_order: LatOrderMode = "auto",
         lat: Optional[FloatArray] = None,
-        missing_policy: MissingPolicy = "ignore",
+        missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """
@@ -567,7 +569,9 @@ class Spharmt:
             lat: Optional 1D latitude array of length nlat used to auto-detect
                 south-to-north ordering without reversing the caller's array.
             missing_policy: Default missing/non-finite handling on analysis
-                methods: 'ignore' (zero-scan fast path), 'error', or 'fill'.
+                methods: 'error' (default, fail fast on missing/non-finite data),
+                'fill' (auto-fill via `gridfill` before transform), or
+                'ignore' (zero-scan fast path).
             gridfill_kwargs: Optional default keyword arguments passed to
                 `gridfill` / `gridfill_vector` when `missing_policy='fill'`.
 
@@ -965,7 +969,8 @@ class Spharmt:
         if policy == "error":
             if _has_missing_or_nonfinite(datagrid):
                 raise ValidationError(
-                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'"
+                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
+                    "pass missing_policy='fill' to auto-fill gaps"
                 )
             return datagrid
         merged = _merge_gridfill_kwargs(
@@ -973,6 +978,8 @@ class Spharmt:
         )
         if merged.get("mask") is None and not _has_missing_or_nonfinite(datagrid):
             return datagrid
+        if "method" not in merged:
+            merged["_for_transform"] = True
         return self.fill_missing(datagrid, **merged)
 
     def _preprocess_uv_missing(
@@ -994,7 +1001,8 @@ class Spharmt:
         if policy == "error":
             if _has_missing_or_nonfinite(ugrid) or _has_missing_or_nonfinite(vgrid):
                 raise ValidationError(
-                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'"
+                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
+                    "pass missing_policy='fill' to auto-fill gaps"
                 )
             return ugrid, vgrid
         merged = _merge_gridfill_kwargs(
@@ -1011,6 +1019,8 @@ class Spharmt:
             and not _has_missing_or_nonfinite(vgrid)
         ):
             return ugrid, vgrid
+        if "method" not in merged:
+            merged["_for_transform"] = True
         return self.fill_missing_uv(ugrid, vgrid, **merged)
 
     def fill_missing(
@@ -1018,7 +1028,7 @@ class Spharmt:
         data: FloatArray,
         *,
         mask: Optional[Any] = None,
-        method: str = "harmonic",
+        method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
         tol: Union[str, float] = "auto",
@@ -1032,6 +1042,7 @@ class Spharmt:
         inplace: bool = False,
         return_info: bool = False,
         plan: Optional[Any] = None,
+        _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in a scalar field on this transform's grid."""
         gf = _gridfill_module()
@@ -1060,6 +1071,7 @@ class Spharmt:
             plan=plan,
             _core=self._core,
             _expected_spatial=(self.nlat, self.nlon),
+            _for_transform=_for_transform,
         )
 
     def fill_missing_uv(
@@ -1070,7 +1082,7 @@ class Spharmt:
         mask: Optional[Any] = None,
         mask_u: Optional[Any] = None,
         mask_v: Optional[Any] = None,
-        method: str = "harmonic",
+        method: str = "auto",
         vector_mode: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
@@ -1085,6 +1097,7 @@ class Spharmt:
         inplace: bool = False,
         return_info: bool = False,
         plan: Optional[Any] = None,
+        _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in paired vector winds ``(u, v)`` on this transform's grid."""
         gf = _gridfill_module()
@@ -1117,13 +1130,14 @@ class Spharmt:
             plan=plan,
             _core=self._core,
             _expected_spatial=(self.nlat, self.nlon),
+            _for_transform=_for_transform,
         )
 
     def gridfill_plan(
         self,
         mask: Any,
         *,
-        method: str = "harmonic",
+        method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
         tol: Union[str, float] = "auto",
@@ -1796,7 +1810,7 @@ class SpharmTransform(Spharmt):
         layout: LayoutMode = "c",
         lat_order: LatOrderMode = "auto",
         lat: Optional[FloatArray] = None,
-        missing_policy: MissingPolicy = "ignore",
+        missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         super().__init__(
