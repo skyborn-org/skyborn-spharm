@@ -1,14 +1,15 @@
-//! Exact Dawson `gridfill` 5-point SOR solver accelerated with span-compressed
-//! branchless sweeps, hoisted schedules, zero-copy `f64` C-order paths,
-//! and a 4-wide `[f64; 4]` shared-mask SIMD batch kernel.
+//! Planar 5-point Poisson SOR solver (compatible with `ajdawson/gridfill` and NCL
+//! `poisson_grid_fill`), accelerated with span-compressed branchless sweeps,
+//! hoisted schedules, zero-copy `f64` C-order paths, and a 4-wide `[f64; 4]`
+//! shared-mask SIMD batch kernel.
 
 use rayon::prelude::*;
 
 use crate::{initialize_ring_values, GridFillFloat, InitMode, PAR_WORK_THRESHOLD};
 
-/// Parameters controlling Dawson's 5-point Poisson SOR relaxation.
+/// Parameters controlling planar 5-point Poisson SOR relaxation.
 #[derive(Clone, Copy, Debug)]
-pub struct DawsonOptions {
+pub struct PoissonOptions {
     /// SOR relaxation factor (`relaxc`, typically `0.45..=0.6`).
     pub relaxc: f64,
     /// Absolute residual convergence tolerance on `|res|`.
@@ -21,7 +22,7 @@ pub struct DawsonOptions {
     pub init_mode: InitMode,
 }
 
-impl Default for DawsonOptions {
+impl Default for PoissonOptions {
     fn default() -> Self {
         Self {
             relaxc: 0.6,
@@ -104,12 +105,12 @@ fn build_row_schedules(
     missing
 }
 
-fn initialize_dawson_grid(
+fn initialize_poisson_grid(
     grid: &mut [f64],
     mask: &[i32],
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     constant_fallback: f64,
 ) {
     let mut seg_s = Vec::new();
@@ -142,7 +143,7 @@ fn solve_with_schedule(
     mask: &[i32],
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     constant_fallback: f64,
     rows: &[RowSchedule],
     spans: &[(usize, usize)],
@@ -152,7 +153,7 @@ fn solve_with_schedule(
         return (0, 0.0);
     }
 
-    initialize_dawson_grid(grid, mask, nlat, nlon, opts, constant_fallback);
+    initialize_poisson_grid(grid, mask, nlat, nlon, opts, constant_fallback);
 
     let last = nlon - 1;
     let jm0 = if opts.cyclic { last } else { 1 };
@@ -230,7 +231,7 @@ fn solve_4wide_work_with_schedule(
     work4: &mut [[f64; 4]],
     _nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     rows: &[RowSchedule],
     spans: &[(usize, usize)],
     missing: usize,
@@ -342,16 +343,16 @@ fn solve_4wide_work_with_schedule(
     (numiter, resmax)
 }
 
-/// Run Dawson 5-point SOR in-place on one contiguous `(nlat, nlon)` `f64` grid and matching mask.
+/// Run planar 5-point Poisson SOR in-place on one contiguous `(nlat, nlon)` `f64` grid and matching mask.
 ///
-/// Visits missing cells in the exact `(i, j)` lexicographical sweep order of Dawson's `_gridfill.pyx`
-/// and applies identical boundary & initialization semantics.
+/// Visits missing cells in the exact `(i, j)` lexicographical sweep order of `ajdawson/gridfill`'s
+/// `_gridfill.pyx` and applies identical boundary & initialization semantics.
 pub fn poisson_fill_slice_inplace(
     grid: &mut [f64],
     mask: &[i32],
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
 ) -> Result<(u32, f64), String> {
     let fallback = match opts.init_mode {
         InitMode::Constant(v) => v,
@@ -360,14 +361,14 @@ pub fn poisson_fill_slice_inplace(
     poisson_fill_slice_inplace_with_const(grid, mask, nlat, nlon, opts, fallback)
 }
 
-/// Exact Dawson 5-point SOR variant preserving explicit `constant_fallback` for all-missing rows
+/// Exact planar 5-point Poisson SOR variant preserving explicit `constant_fallback` for all-missing rows
 /// under `InitMode::ZonalLinear`.
 pub fn poisson_fill_slice_inplace_with_const(
     grid: &mut [f64],
     mask: &[i32],
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     constant_fallback: f64,
 ) -> Result<(u32, f64), String> {
     if nlat < 3 || nlon < 3 {
@@ -404,7 +405,7 @@ pub fn poisson_fill_grids_strided(
     masks: &[i32],
     m_strides: [isize; 3],
     shape: [usize; 3],
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     constant_fallback: f64,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let [nlat, nlon, ngrid] = shape;
@@ -512,7 +513,7 @@ pub fn poisson_fill_grids_strided(
             let run_quad = |chunk_g: &mut [f64], ni4: &mut [u32], rm4: &mut [f64]| {
                 for lane in 0..4 {
                     let g_lane = &mut chunk_g[lane * plane..(lane + 1) * plane];
-                    initialize_dawson_grid(
+                    initialize_poisson_grid(
                         g_lane,
                         &first_mask,
                         nlat,
@@ -712,7 +713,7 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
     nt: usize,
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
 ) -> (Vec<u32>, Vec<f64>) {
     let plane = nlat * nlon;
     let mut numiter = vec![0_u32; nt];
@@ -747,7 +748,7 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
                 for (d, &s) in dst.iter_mut().zip(src.iter()) {
                     *d = s.to_f64();
                 }
-                initialize_dawson_grid(dst, mask, nlat, nlon, opts, fallback);
+                initialize_poisson_grid(dst, mask, nlat, nlon, opts, fallback);
             }
             let mut work4 = vec![[0.0_f64; 4]; plane];
             let (s0, rest) = tmp.split_at(plane);
@@ -891,7 +892,7 @@ fn solve_shared_mask_corder<T: GridFillFloat>(
     (numiter, resmax)
 }
 
-/// Zero-copy C-order `(nt, nlat, nlon)` Dawson SOR batch fill with a single 2D shared mask `(nlat, nlon)`.
+/// Zero-copy C-order `(nt, nlat, nlon)` planar Poisson SOR batch fill with a single 2D shared mask `(nlat, nlon)`.
 ///
 /// Hoists `RowSchedule` once across all `nt` slices and dispatches 4-wide `[f64; 4]` SIMD sweeps.
 pub fn poisson_fill_corder_shared_mask<T: GridFillFloat>(
@@ -900,7 +901,7 @@ pub fn poisson_fill_corder_shared_mask<T: GridFillFloat>(
     nt: usize,
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     if nlat < 3 || nlon < 3 {
         return Err(format!(
@@ -927,7 +928,7 @@ pub fn poisson_fill_corder_shared_mask<T: GridFillFloat>(
     ))
 }
 
-/// Zero-copy C-order `(nt, nlat, nlon)` Dawson SOR batch fill supporting `f32` and `f64`.
+/// Zero-copy C-order `(nt, nlat, nlon)` planar Poisson SOR batch fill supporting `f32` and `f64`.
 ///
 /// If `masks` is `None`, non-finite values (`!v.is_finite()`) are treated as missing.
 /// When `masks` is `Some` and all `nt` slices share the same mask (or a single `(nlat, nlon)`
@@ -939,7 +940,7 @@ pub fn poisson_fill_corder<T: GridFillFloat>(
     nt: usize,
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     if nlat < 3 || nlon < 3 {
         return Err(format!(
