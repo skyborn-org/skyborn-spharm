@@ -5,7 +5,7 @@
 //! - `fill_regular_uv`: 3D Cartesian `(Vx, Vy, Vz)` tangent-projected vector wind fill on regular/Gaussian grids;
 //! - `fill_reduced`: spherical-metric PDE fill on packed reduced Gaussian `(..., sum(pl))` grids;
 //! - `fill_reduced_uv`: 3D Cartesian tangent-projected vector wind fill on packed reduced Gaussian grids;
-//! - `fill_dawson`: exact Dawson 5-point SOR Poisson fill on `(..., nlat, nlon)` grids;
+//! - `fill_poisson`: planar 5-point Poisson SOR fill (compatible with `ajdawson/gridfill`) on `(..., nlat, nlon)` grids;
 //! - `SphericalPlan` and `ReducedPlan`: reusable fixed-mask solver plans with `.fill(...)` and `.fill_uv(...)`.
 
 use std::borrow::Cow;
@@ -17,8 +17,8 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
-use skyborn_gridfill::dawson::{
-    poisson_fill_corder, poisson_fill_slice_inplace_with_const, DawsonOptions,
+use skyborn_gridfill::poisson::{
+    poisson_fill_corder, poisson_fill_slice_inplace_with_const, PoissonOptions,
 };
 use skyborn_gridfill::reduced::{
     reduced_gaussian_fill_batch, reduced_gaussian_fill_uv_batch, ReducedGridFillPlan,
@@ -1003,13 +1003,13 @@ fn fill_reduced_uv<'py>(
     ))
 }
 
-fn run_dawson_typed<T: GridFillFloat>(
+fn run_poisson_typed<T: GridFillFloat>(
     grids: &mut [T],
     masks: Option<&[i32]>,
     nt: usize,
     nlat: usize,
     nlon: usize,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     use_global_mean: bool,
 ) -> Result<Vec<GridFillInfo>, String> {
     if nlat < 3 || nlon < 3 {
@@ -1137,11 +1137,11 @@ fn run_dawson_typed<T: GridFillFloat>(
     Ok(infos)
 }
 
-fn dispatch_dawson<'py, T: GridFillFloat + Element>(
+fn dispatch_poisson<'py, T: GridFillFloat + Element>(
     py: Python<'py>,
     grids: &Bound<'py, PyAny>,
     masks: Option<&'py Bound<'py, PyAny>>,
-    opts: &DawsonOptions,
+    opts: &PoissonOptions,
     use_global_mean: bool,
 ) -> PyResult<Option<Py<PyAny>>> {
     let Ok(mut arr) = grids.extract::<PyReadwriteArrayDyn<'py, T>>() else {
@@ -1149,23 +1149,23 @@ fn dispatch_dawson<'py, T: GridFillFloat + Element>(
     };
     if !arr.is_c_contiguous() {
         return Err(PyValueError::new_err(
-            "fill_dawson expects a C-contiguous float32 or float64 writable NumPy array",
+            "fill_poisson expects a C-contiguous float32 or float64 writable NumPy array",
         ));
     }
     let shape = arr.shape().to_vec();
-    let (nt, nlat, nlon, is_batched) = split_leading_spatial(&shape, "fill_dawson")?;
+    let (nt, nlat, nlon, is_batched) = split_leading_spatial(&shape, "fill_poisson")?;
     let mask_holder = extract_opt_mask_dyn(masks, &shape, 2, "masks")?;
     let g_slice = arr.as_slice_mut()?;
     let m_ref = mask_holder.as_ref().map(|h| h.as_slice()).transpose()?;
     let work = (nt * nlat * nlon).saturating_mul(opts.itermax.min(100) as usize);
     let infos = maybe_detach(py, work >= PAR_WORK_THRESHOLD, || {
-        run_dawson_typed(g_slice, m_ref, nt, nlat, nlon, opts, use_global_mean)
+        run_poisson_typed(g_slice, m_ref, nt, nlat, nlon, opts, use_global_mean)
     })
     .map_err(PyValueError::new_err)?;
     Ok(Some(infos_to_py(py, infos, is_batched)?))
 }
 
-/// Exact Dawson 5-point SOR Poisson fill on `(..., nlat, nlon)` C-contiguous `float32`/`float64` grids.
+/// Planar 5-point Poisson SOR fill (compatible with `ajdawson/gridfill`) on `(..., nlat, nlon)` C-contiguous `float32`/`float64` grids.
 #[pyfunction]
 #[pyo3(signature = (
     grids,
@@ -1178,7 +1178,7 @@ fn dispatch_dawson<'py, T: GridFillFloat + Element>(
     initial_value=0.0
 ))]
 #[allow(clippy::too_many_arguments)]
-fn fill_dawson<'py>(
+fn fill_poisson<'py>(
     py: Python<'py>,
     grids: &Bound<'py, PyAny>,
     masks: Option<&Bound<'py, PyAny>>,
@@ -1200,7 +1200,7 @@ fn fill_dawson<'py>(
         )));
     }
     let parsed_init = parse_init_mode(init_mode, initial_value)?;
-    let opts = DawsonOptions {
+    let opts = PoissonOptions {
         relaxc,
         tolerance,
         itermax,
@@ -1208,14 +1208,14 @@ fn fill_dawson<'py>(
         init_mode: parsed_init.mode,
     };
 
-    if let Some(res) = dispatch_dawson::<f64>(py, grids, masks, &opts, parsed_init.global_mean)? {
+    if let Some(res) = dispatch_poisson::<f64>(py, grids, masks, &opts, parsed_init.global_mean)? {
         return Ok(res);
     }
-    if let Some(res) = dispatch_dawson::<f32>(py, grids, masks, &opts, parsed_init.global_mean)? {
+    if let Some(res) = dispatch_poisson::<f32>(py, grids, masks, &opts, parsed_init.global_mean)? {
         return Ok(res);
     }
     Err(PyTypeError::new_err(
-        "fill_dawson expects a C-contiguous float32 or float64 writable NumPy array",
+        "fill_poisson expects a C-contiguous float32 or float64 writable NumPy array",
     ))
 }
 
@@ -1928,7 +1928,7 @@ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fill_regular_uv, &m)?)?;
     m.add_function(wrap_pyfunction!(fill_reduced, &m)?)?;
     m.add_function(wrap_pyfunction!(fill_reduced_uv, &m)?)?;
-    m.add_function(wrap_pyfunction!(fill_dawson, &m)?)?;
+    m.add_function(wrap_pyfunction!(fill_poisson, &m)?)?;
     m.add_class::<SphericalPlan>()?;
     m.add_class::<ReducedPlan>()?;
     parent.add_submodule(&m)?;

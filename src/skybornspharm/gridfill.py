@@ -50,13 +50,13 @@ __all__ = [
 ]
 
 FillMethod = Literal[
-    "harmonic", "biharmonic", "blend", "screened", "spectral", "dawson"
+    "harmonic", "biharmonic", "blend", "screened", "spectral", "poisson"
 ]
 InitMode = Literal["zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant"]
 VectorMode = Literal["auto", "cartesian", "spectral", "component"]
 
 _PDE_METHODS = ("harmonic", "biharmonic", "blend", "screened")
-_ALL_METHODS = _PDE_METHODS + ("spectral", "dawson")
+_ALL_METHODS = _PDE_METHODS + ("spectral", "poisson")
 _INIT_MODES = ("zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant")
 _VECTOR_MODES = ("auto", "cartesian", "spectral", "component")
 _DEFAULT_SCREENED_LENGTH_SCALE = 2000e3  # 2000 km in meters
@@ -166,7 +166,7 @@ def _validate_tol(tol: Union[str, float], method: str) -> float:
     if isinstance(tol, str):
         if tol.lower() != "auto":
             raise ValidationError(f'tol must be "auto" or a positive float, got {tol!r}')
-        if method == "dawson":
+        if method == "poisson":
             return 1e-4
         if method == "spectral":
             return 1e-6
@@ -190,7 +190,7 @@ def _validate_max_iter(max_iter: Union[str, int], method: str) -> Optional[int]:
             raise ValidationError(
                 f'max_iter must be "auto" or a positive integer, got {max_iter!r}'
             )
-        if method == "dawson":
+        if method == "poisson":
             return 500
         return None
     if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)):
@@ -205,7 +205,7 @@ def _validate_max_iter(max_iter: Union[str, int], method: str) -> Optional[int]:
 
 def _validate_relax(relax: Optional[float], method: str) -> Optional[float]:
     if relax is None:
-        return 0.6 if method == "dawson" else None
+        return 0.6 if method == "poisson" else None
     if isinstance(relax, bool):
         raise ValidationError(f"relax must be a float in (0, 2), got {relax!r}")
     try:
@@ -392,9 +392,9 @@ def _validate_method_geometry(
     method: str, vector_mode: str, geom: _GridGeometry, ntrunc: Optional[int]
 ) -> Optional[int]:
     """Validate compatibility between fill method, vector_mode, and grid geometry."""
-    if method == "dawson" and geom.is_reduced:
+    if method == "poisson" and geom.is_reduced:
         raise ValidationError(
-            'method="dawson" is only supported on 2D rectangular grids, not reduced Gaussian (pl) grids'
+            'method="poisson" is only supported on 2D rectangular grids, not reduced Gaussian (pl) grids'
         )
     if method == "spectral" or vector_mode == "spectral":
         if geom.gridtype == "regular" and not geom.is_uniform_pole_regular:
@@ -1235,7 +1235,7 @@ def _cartesian_to_uv_batch(
     return u_c, v_c
 
 
-def _run_pde_or_dawson_scalar(
+def _run_pde_or_poisson_scalar(
     work_c: np.ndarray,
     mask_c: np.ndarray,
     shared_mask: Optional[np.ndarray],
@@ -1251,7 +1251,7 @@ def _run_pde_or_dawson_scalar(
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
-    """Dispatch scalar PDE or Dawson fill to `_spharm_rs.gridfill`."""
+    """Dispatch scalar PDE or planar Poisson SOR fill to `_spharm_rs.gridfill`."""
     if work_c.shape[0] == 0:
         return _aggregate_infos([], method)
 
@@ -1262,7 +1262,7 @@ def _run_pde_or_dawson_scalar(
         else np.ascontiguousarray(mask_c, dtype=np.int32)
     )
 
-    if method == "dawson":
+    if method == "poisson":
         if not np.isfinite(work_c).all():
             for k in range(work_c.shape[0]):
                 m_k = mask_c[k]
@@ -1279,7 +1279,7 @@ def _run_pde_or_dawson_scalar(
                         )
                     work_c[k][bad] = fill_v
         raw_info = _call_backend(
-            gf_rs.fill_dawson,
+            gf_rs.fill_poisson,
             work_c,
             masks=masks_arg,
             relaxc=0.6 if relax_val is None else relax_val,
@@ -1288,7 +1288,7 @@ def _run_pde_or_dawson_scalar(
             cyclic=True,
             init_mode=init_mode,
             initial_value=initial_value,
-            operation_name="gridfill dawson",
+            operation_name="gridfill poisson",
         )
         return _normalize_backend_infos(raw_info, work_c.shape[0], method)
 
@@ -1333,7 +1333,7 @@ def _run_pde_or_dawson_scalar(
     return _normalize_backend_infos(raw_info, work_c.shape[0], method)
 
 
-def _run_pde_or_dawson_vector(
+def _run_pde_or_poisson_vector(
     u_c: np.ndarray,
     v_c: np.ndarray,
     mask_c: np.ndarray,
@@ -1351,7 +1351,7 @@ def _run_pde_or_dawson_vector(
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
-    """Dispatch vector PDE or Dawson fill to `_spharm_rs.gridfill`."""
+    """Dispatch vector PDE or planar Poisson SOR fill to `_spharm_rs.gridfill`."""
     if u_c.shape[0] == 0:
         return _aggregate_infos([], method)
 
@@ -1363,7 +1363,7 @@ def _run_pde_or_dawson_vector(
     )
 
     if eff_vector_mode == "component":
-        info_u = _run_pde_or_dawson_scalar(
+        info_u = _run_pde_or_poisson_scalar(
             u_c,
             mask_c,
             shared_mask,
@@ -1378,7 +1378,7 @@ def _run_pde_or_dawson_vector(
             blend_alpha=blend_alpha,
             blend_length=blend_length,
         )
-        info_v = _run_pde_or_dawson_scalar(
+        info_v = _run_pde_or_poisson_scalar(
             v_c,
             mask_c,
             shared_mask,
@@ -1405,18 +1405,18 @@ def _run_pde_or_dawson_vector(
             method=method,
         )
 
-    if method == "dawson":
-        # Explicit vector_mode="cartesian" with dawson
+    if method == "poisson":
+        # Explicit vector_mode="cartesian" with poisson
         vx, vy, vz = _uv_to_cartesian_batch(u_c, v_c, geom)
         infos = []
         for comp in (vx, vy, vz):
             infos.append(
-                _run_pde_or_dawson_scalar(
+                _run_pde_or_poisson_scalar(
                     comp,
                     mask_c,
                     shared_mask,
                     geom,
-                    method="dawson",
+                    method="poisson",
                     init_mode=init_mode,
                     initial_value=initial_value,
                     tol_val=tol_val,
@@ -1696,14 +1696,14 @@ class GridFillPlan:
                 self.initial_value,
                 return_info,
             )
-        elif self.method == "dawson":
+        elif self.method == "poisson":
             mask_c = np.broadcast_to(self.mask[None, ...], work_c.shape)
-            info = _run_pde_or_dawson_scalar(
+            info = _run_pde_or_poisson_scalar(
                 work_c,
                 mask_c,
                 self.mask,
                 self._geom,
-                method="dawson",
+                method="poisson",
                 init_mode=self.init_mode,
                 initial_value=self.initial_value,
                 tol_val=self.tol_val,
@@ -1749,7 +1749,7 @@ class GridFillPlan:
         if eff_vm == "auto":
             if self.method == "spectral":
                 eff_vm = "spectral"
-            elif self.method == "dawson":
+            elif self.method == "poisson":
                 eff_vm = "component"
             else:
                 eff_vm = "cartesian"
@@ -1839,7 +1839,7 @@ class GridFillPlan:
             info = _normalize_backend_infos(raw_info, nt, self.method)
         else:
             mask_c = np.broadcast_to(self.mask[None, ...], u_c.shape)
-            info = _run_pde_or_dawson_vector(
+            info = _run_pde_or_poisson_vector(
                 u_c,
                 v_c,
                 mask_c,
@@ -1999,7 +1999,7 @@ def _gridfill_impl(
             return_info,
         )
     else:
-        info = _run_pde_or_dawson_scalar(
+        info = _run_pde_or_poisson_scalar(
             work_c,
             mask_c,
             shared_mask,
@@ -2091,7 +2091,7 @@ def _gridfill_vector_impl(
     if eff_vm == "auto":
         if norm_method == "spectral":
             eff_vm = "spectral"
-        elif norm_method == "dawson":
+        elif norm_method == "poisson":
             eff_vm = "component"
         else:
             eff_vm = "cartesian"
@@ -2224,7 +2224,7 @@ def _gridfill_vector_impl(
             return_info,
         )
     else:
-        info = _run_pde_or_dawson_vector(
+        info = _run_pde_or_poisson_vector(
             u_c,
             v_c,
             union_mask_c,
@@ -2350,7 +2350,7 @@ def gridfill_vector(
     ``vector_mode="auto"``, applies 3D Cartesian ``(Vx, Vy, Vz)`` tangent
     projection for PDE methods, native vector ``(vrt, div)`` ``CG-Sobolev``
     inpainting for ``method="spectral"``, and component-wise filling for
-    ``method="dawson"``. Returns ``(u_filled, v_filled)`` or
+    ``method="poisson"``. Returns ``(u_filled, v_filled)`` or
     ``(u_filled, v_filled, GridFillInfo)`` when ``return_info=True``.
     """
     return _gridfill_vector_impl(

@@ -39,7 +39,7 @@ GAUSS_V_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/gaussian/vwnd.ref.npy"
 MEAN_U_NC = SKYBORN_WINDSPHARM_ROOT / "examples/example_data/uwnd_mean.nc"
 MEAN_V_NC = SKYBORN_WINDSPHARM_ROOT / "examples/example_data/vwnd_mean.nc"
 
-ALL_SIX_METHODS = ("harmonic", "biharmonic", "blend", "screened", "spectral", "dawson")
+ALL_SIX_METHODS = ("harmonic", "biharmonic", "blend", "screened", "spectral", "poisson")
 REDUCED_FIVE_METHODS = ("harmonic", "biharmonic", "blend", "screened", "spectral")
 
 
@@ -185,7 +185,7 @@ def test_gridfill_pole_free_regular_and_validation_errors():
     masked = truth.copy()
     masked[mask] = np.nan
 
-    for method in ("harmonic", "biharmonic", "blend", "screened", "dawson"):
+    for method in ("harmonic", "biharmonic", "blend", "screened", "poisson"):
         out, info = gridfill(
             masked, gridtype="regular", lat=lat, method=method, return_info=True
         )
@@ -196,12 +196,12 @@ def test_gridfill_pole_free_regular_and_validation_errors():
     with pytest.raises(ValidationError):
         gridfill(masked, gridtype="regular", lat=lat, method="spectral")
 
-    # Reduced Gaussian MUST reject dawson with ValidationError
+    # Reduced Gaussian MUST reject poisson with ValidationError
     pl = np.array([16, 20, 24, 24, 20, 16], dtype=np.int32)
     rg_data = np.zeros(int(pl.sum()), dtype=np.float64)
     rg_data[:4] = np.nan
     with pytest.raises(ValidationError):
-        gridfill(rg_data, pl=pl, method="dawson")
+        gridfill(rg_data, pl=pl, method="poisson")
 
     # Invalid method / mismatched mask shape
     with pytest.raises(ValidationError):
@@ -388,9 +388,9 @@ def test_real_uwnd_vwnd_regular_73x144_all_methods_and_windspharm_metrics():
             np.sqrt(np.mean(du[polar_mask] ** 2 + dv[polar_mask] ** 2))
         )
 
-    # 3D Cartesian & spectral vector wind must outperform component-wise dawson near poles
+    # 3D Cartesian & spectral vector wind must outperform component-wise poisson near poles
     for smart in ("harmonic", "biharmonic", "blend", "screened", "spectral"):
-        assert polar_vec_err[smart] < polar_vec_err["dawson"]
+        assert polar_vec_err[smart] < polar_vec_err["poisson"]
     assert gap_vec_rmse["biharmonic"] < 15.0
 
     # End-to-end missing_policy="fill" into getvrtdivspec & getpsichi
@@ -505,7 +505,7 @@ def test_real_uwnd_vwnd_gaussian_72x144_all_methods_and_diagnostics():
             )
         )
     for smart in ("harmonic", "biharmonic", "blend", "screened", "spectral"):
-        assert polar_err[smart] < polar_err["dawson"]
+        assert polar_err[smart] < polar_err["poisson"]
 
     # missing_policy="fill" into getvrtdivspec & getpsichi
     vrt_f, div_f = sht.getvrtdivspec(

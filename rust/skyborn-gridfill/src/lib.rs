@@ -2,7 +2,7 @@
 //! for regular, Gaussian, and packed reduced Gaussian grids.
 //!
 //! Includes:
-//! - [`dawson`]: Exact parity implementation of Dawson's `gridfill` 5-point SOR relaxation,
+//! - [`poisson`]: Planar 5-point Poisson SOR relaxation (compatible with `ajdawson/gridfill`),
 //!   accelerated with hoisted schedules, zero-copy `f64` C-order solves, and a 4-wide `[f64; 4]`
 //!   shared-mask multi-RHS batch kernel.
 //! - [`spherical`]: True spherical-metric conservative finite-volume solver & reusable
@@ -12,7 +12,7 @@
 //!   [`ReducedGridFillPlan`] on packed ECMWF-style reduced Gaussian grids (`pl[j]`).
 
 mod convergence;
-pub mod dawson;
+pub mod poisson;
 pub mod reduced;
 pub mod spherical;
 
@@ -635,9 +635,9 @@ pub(crate) fn cartesian_to_uv(
 mod tests {
     use std::f64::consts::PI;
 
-    use crate::dawson::{
+    use crate::poisson::{
         poisson_fill_corder, poisson_fill_corder_shared_mask, poisson_fill_grids_strided,
-        poisson_fill_slice_inplace, DawsonOptions,
+        poisson_fill_slice_inplace, PoissonOptions,
     };
     use crate::reduced::{
         reduced_gaussian_fill_batch, reduced_gaussian_fill_uv_batch,
@@ -706,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn dawson_exact_parity_and_4wide_batch() {
+    fn poisson_exact_parity_and_4wide_batch() {
         let nlat = 18;
         let nlon = 36;
         let plane = nlat * nlon;
@@ -737,7 +737,7 @@ mod tests {
             }
         }
 
-        let opts = DawsonOptions {
+        let opts = PoissonOptions {
             relaxc: 0.6,
             tolerance: 1e-7,
             itermax: 800,
