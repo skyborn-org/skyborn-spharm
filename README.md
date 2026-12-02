@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/skyborn_spharm_logo.svg" alt="skyborn-spharm" width="220">
+  <img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_logo.svg" alt="skyborn-spharm" width="220">
 </p>
 
 <h1 align="center">skyborn-spharm (<code>skybornspharm</code>)</h1>
@@ -35,7 +35,7 @@
 
 ### Waves on a Sphere: Orthogonal Spherical Harmonic Basis
 
-<p align="center"><img src="assets/skyborn_spharm_modes_primer.svg" alt="Spherical Harmonic Modes Primer" width="880"/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_modes_primer.svg" alt="Spherical Harmonic Modes Primer" width="880"/></p>
 
 Just as a 1D Fourier series decomposes a signal around a circle into pure sine and cosine waves, **spherical harmonics** $Y_n^m(\theta,\lambda) = \bar{P}_n^m(\sin\theta)e^{im\lambda}$ decompose global geophysical fields (such as wind, vorticity, geopotential, and temperature) into smooth, orthogonal 2D wave patterns over the entire sphere:
 
@@ -47,9 +47,9 @@ Because $Y_n^m(\theta,\lambda)$ are smooth global eigenfunctions of the spherica
 
 ### From Grid to Spectrum and Back: Analysis, Spectral Calculus & Synthesis
 
-<p align="center"><img src="assets/skyborn_spharm_analysis_synthesis.svg" alt="Spherical Harmonic Analysis and Synthesis" width="880"/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_analysis_synthesis.svg" alt="Spherical Harmonic Analysis and Synthesis" width="880"/></p>
 
-<p align="center"><img src="assets/skyborn_spharm_transforms_overview.svg" alt="Analysis, Synthesis, and Algebraic Spectral Calculus Overview" width="880"/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_transforms_overview.svg" alt="Analysis, Synthesis, and Algebraic Spectral Calculus Overview" width="880"/></p>
 
 ---
 
@@ -59,11 +59,11 @@ All benchmarks below were measured after warmup (median wall time and physical p
 
 ### 1. Architecture, Numerical Precision & Packaging
 
-<p align="center"><img src="assets/skyborn_spharm_architecture.svg" alt="Pure-Rust vs. Legacy Fortran Architecture, Precision, and Packaging" width="880"/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_architecture.svg" alt="Pure-Rust vs. Legacy Fortran Architecture, Precision, and Packaging" width="880"/></p>
 
 ### 2. End-to-End Speed, Round-Trip Accuracy & Peak Working Memory
 
-<p align="center"><img src="assets/skyborn_spharm_benchmark.svg" alt="Pure-Rust vs. Legacy Fortran Speed, Accuracy, and Peak Working Memory Benchmarks" width="880"/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/skyborn-org/skyborn-spharm/main/assets/skyborn_spharm_benchmark.svg" alt="Pure-Rust vs. Legacy Fortran Speed, Accuracy, and Peak Working Memory Benchmarks" width="880"/></p>
 
 ---
 
