@@ -31,9 +31,21 @@ env:
 
 jobs:
   build_linux:
-    name: Build Linux wheels (manylinux2014 x86_64)
-    runs-on: ubuntu-latest
+    name: Build Linux wheels (${{ matrix.arch_label }})
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-latest
+            arch_label: manylinux2014 x86_64
+            image: quay.io/pypa/manylinux2014_x86_64:latest
+            artifact_suffix: x86_64
+          - runs-on: ubuntu-24.04-arm
+            arch_label: manylinux2014 aarch64
+            image: quay.io/pypa/manylinux2014_aarch64:latest
+            artifact_suffix: aarch64
 
     steps:
       - uses: actions/checkout@v7
@@ -44,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_x86_64:latest"
+          IMAGE="${{ matrix.image }}"
           for attempt in 1 2 3; do
             if docker pull "$IMAGE"; then
               break
@@ -93,15 +105,16 @@ jobs:
 
       - name: Smoke test Linux wheel
         run: |
-          python -m pip install --upgrade pip numpy 'skyborn-backend>=0.2.0'
+          python -m pip install --upgrade pip numpy 'skyborn-backend>=0.2.4'
           WHL=$(find dist -name '*-cp312-*manylinux*.whl' | head -n 1)
-          echo "Testing $WHL"
+          test -n "$WHL"
+          echo "Testing $WHL on $(uname -m)"
           pip install --no-deps "$WHL"
-          python -B -c "from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap, gridfill, _spharm_rs; import numpy as np; assert not hasattr(_spharm_rs, 'gridfill'); s = SpharmTransform(36, 19); g = np.ones((19, 36)); assert np.allclose(s.spectogrd(s.grdtospec(g)), g); g[0, 0] = np.nan; assert np.all(np.isfinite(gridfill(g))); print('linux wheel ok')"
+          python -B -c "import platform; from skybornspharm import Spharmt, ReducedGaussianSpharmt, SpharmTransform, invlap, gridfill, _spharm_rs; import numpy as np; assert not hasattr(_spharm_rs, 'gridfill'); s = SpharmTransform(36, 19); g = np.ones((19, 36)); assert np.allclose(s.spectogrd(s.grdtospec(g)), g); g[0, 0] = np.nan; assert np.all(np.isfinite(gridfill(g))); print('linux wheel ok:', platform.machine())"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux
+          name: wheels-linux-${{ matrix.artifact_suffix }}
           path: dist/*.whl
 
   build_macos:
