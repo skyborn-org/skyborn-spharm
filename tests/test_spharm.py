@@ -1516,6 +1516,147 @@ class TestSpharmtAdditionalCoverage:
         assert np.all(np.isfinite(chi))
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
+    @pytest.mark.parametrize(
+        ("gridtype", "legfunc"),
+        [
+            ("regular", "stored"),
+            ("regular", "computed"),
+            ("gaussian", "stored"),
+            ("gaussian", "computed"),
+        ],
+    )
+    def test_getpsi_and_getchi_single_fused_core_call_and_parity(
+        self, monkeypatch, gridtype, legfunc
+    ):
+        """getpsi/getchi should execute in 1 fused Rust core call and match getpsichi."""
+        from skybornspharm import SpharmTransform
+
+        rng = np.random.default_rng(20261206)
+        for layout, shape in (("c", (3, 19, 36)), ("legacy", (19, 36, 3))):
+            sht = SpharmTransform(
+                nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc, layout=layout
+            )
+            u64 = rng.standard_normal(shape)
+            v64 = rng.standard_normal(shape)
+            u32 = u64.astype(np.float32)
+            v32 = v64.astype(np.float32)
+
+            calls = []
+            real_core = sht._core
+
+            class CoreProxy:
+                def __getattr__(self, name):
+                    return getattr(real_core, name)
+
+                def getpsi(self, *args, **kwargs):
+                    calls.append("getpsi")
+                    return real_core.getpsi(*args, **kwargs)
+
+                def getchi(self, *args, **kwargs):
+                    calls.append("getchi")
+                    return real_core.getchi(*args, **kwargs)
+
+            monkeypatch.setattr(sht, "_core", CoreProxy())
+
+            psi_ref, chi_ref = sht.getpsichi(u64, v64, ntrunc=12)
+            psi_only = sht.getpsi(u64, v64, ntrunc=12)
+            chi_only = sht.getchi(u64, v64, ntrunc=12)
+            assert calls == ["getpsi", "getchi"]
+            np.testing.assert_allclose(psi_only, psi_ref, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(chi_only, chi_ref, rtol=1e-12, atol=1e-12)
+
+            psi32_ref, chi32_ref = sht.getpsichi(u32, v32)
+            np.testing.assert_allclose(
+                sht.getpsi(u32, v32), psi32_ref, rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_allclose(
+                sht.getchi(u32, v32), chi32_ref, rtol=1e-6, atol=1e-6
+            )
+
+            # Mixed dtype promotion
+            psi_mix_ref, _ = sht.getpsichi(u64, v32)
+            np.testing.assert_allclose(
+                sht.getpsi(u64, v32), psi_mix_ref, rtol=1e-12, atol=1e-12
+            )
+
+            if layout == "c":
+                empty = np.empty((0, 19, 36), dtype=np.float64)
+                assert sht.getpsi(empty, empty).shape == (0, 19, 36)
+                assert sht.getchi(empty, empty).shape == (0, 19, 36)
+
+    @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
+    @pytest.mark.parametrize(
+        ("gridtype", "legfunc"),
+        [
+            ("regular", "stored"),
+            ("regular", "computed"),
+            ("gaussian", "stored"),
+            ("gaussian", "computed"),
+        ],
+    )
+    def test_getgrad_pair_parity_and_single_fused_call(
+        self, monkeypatch, gridtype, legfunc
+    ):
+        """getgrad_pair should match separate getgrad calls in 1 fused Rust call."""
+        from skybornspharm import SpharmTransform
+
+        rng = np.random.default_rng(20261207)
+        for layout, south_to_north in (("c", False), ("c", True), ("legacy", False)):
+            sht = SpharmTransform(
+                nlon=36,
+                nlat=19,
+                gridtype=gridtype,
+                legfunc=legfunc,
+                layout=layout,
+                lat_order="south_to_north" if south_to_north else "north_to_south",
+            )
+            gshape = (4, 19, 36) if layout == "c" else (19, 36, 4)
+            f1 = rng.standard_normal(gshape)
+            f2 = rng.standard_normal(gshape)
+            s1 = sht.grdtospec(f1, ntrunc=14)
+            s2 = sht.grdtospec(f2, ntrunc=14)
+
+            calls = []
+            real_core = sht._core
+
+            class CoreProxy:
+                def __getattr__(self, name):
+                    return getattr(real_core, name)
+
+                def getgrad_pair(self, *args, **kwargs):
+                    calls.append("getgrad_pair")
+                    return real_core.getgrad_pair(*args, **kwargs)
+
+            monkeypatch.setattr(sht, "_core", CoreProxy())
+
+            au_ref, av_ref = sht.getgrad(s1)
+            bu_ref, bv_ref = sht.getgrad(s2)
+            au, av, bu, bv = sht.getgrad_pair(s1, s2)
+            assert calls == ["getgrad_pair"]
+            np.testing.assert_allclose(au, au_ref, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(av, av_ref, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bu, bu_ref, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(bv, bv_ref, rtol=1e-12, atol=1e-12)
+
+            # complex64 parity
+            s1_32 = s1.astype(np.complex64)
+            s2_32 = s2.astype(np.complex64)
+            au32_ref, av32_ref = sht.getgrad(s1_32)
+            bu32_ref, bv32_ref = sht.getgrad(s2_32)
+            au32, av32, bu32, bv32 = sht.getgrad_pair(s1_32, s2_32)
+            assert au32.dtype == np.float32
+            np.testing.assert_allclose(au32, au32_ref, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(av32, av32_ref, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(bu32, bu32_ref, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(bv32, bv32_ref, rtol=1e-6, atol=1e-6)
+
+            if layout == "c":
+                empty_s = np.empty((0, s1.shape[1]), dtype=np.complex128)
+                e_au, e_av, e_bu, e_bv = sht.getgrad_pair(empty_s, empty_s)
+                assert e_au.shape == (0, 19, 36)
+                assert e_bv.shape == (0, 19, 36)
+
+    @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     def test_regrid_edge_cases(self):
         """Test regrid function with edge cases."""
         # Create different grid types

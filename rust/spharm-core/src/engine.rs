@@ -2015,17 +2015,83 @@ impl FullGridEngine {
         south_to_north: bool,
         is_grad: bool,
     ) {
+        self.getuv_or_grad_batch(
+            vrtspec,
+            divspec,
+            None,
+            nt,
+            ntrunc,
+            out_u,
+            out_v,
+            None,
+            None,
+            south_to_north,
+            is_grad,
+        );
+    }
+
+    /// Gradients of two scalar spectral fields (`spec_a`, `spec_b`) synthesised in a single pass.
+    ///
+    /// Shares the vector Legendre table loads, GEMMs, and parallel passes across both fields.
+    /// No direct Fortran counterpart.
+    pub fn getgrad_pair<T: TypedTables>(
+        &self,
+        spec_a: &ndarray::ArrayView2<'_, Complex<T>>,
+        spec_b: &ndarray::ArrayView2<'_, Complex<T>>,
+        nt: usize,
+        ntrunc: usize,
+        out_au: &mut [T],
+        out_av: &mut [T],
+        out_bu: &mut [T],
+        out_bv: &mut [T],
+        south_to_north: bool,
+    ) {
+        self.getuv_or_grad_batch(
+            None,
+            Some(spec_a),
+            Some(spec_b),
+            nt,
+            ntrunc,
+            out_au,
+            out_av,
+            Some(out_bu),
+            Some(out_bv),
+            south_to_north,
+            true,
+        );
+    }
+
+    fn getuv_or_grad_batch<T: TypedTables>(
+        &self,
+        vrtspec: Option<&ndarray::ArrayView2<'_, Complex<T>>>,
+        divspec: Option<&ndarray::ArrayView2<'_, Complex<T>>>,
+        divspec_b: Option<&ndarray::ArrayView2<'_, Complex<T>>>,
+        nt: usize,
+        ntrunc: usize,
+        out_u: &mut [T],
+        out_v: &mut [T],
+        mut out_bu: Option<&mut [T]>,
+        mut out_bv: Option<&mut [T]>,
+        south_to_north: bool,
+        is_grad: bool,
+    ) {
         if nt == 0 {
             return;
         }
         let has_vrt = vrtspec.is_some() && !is_grad;
         let has_div = divspec.is_some();
+        let is_pair = divspec_b.is_some();
+        let nfields_per_k = if is_pair { 2 } else { 1 };
         let nlat = self.nlat;
         let nlon = self.nlon;
         let plane = nlat * nlon;
         if !has_div && !has_vrt {
             out_u[..nt * plane].fill(T::ZERO);
             out_v[..nt * plane].fill(T::ZERO);
+            if let (Some(bu), Some(bv)) = (out_bu, out_bv) {
+                bu[..nt * plane].fill(T::ZERO);
+                bv[..nt * plane].fill(T::ZERO);
+            }
             return;
         }
 
@@ -2050,7 +2116,7 @@ impl FullGridEngine {
 
         let col_mult = 4usize;
         let per_field_bytes =
-            (4 * plane + 2 * col_mult * mmax * imid + 4 * nlat * nfreq) * T::BYTES;
+            (4 * plane + 2 * col_mult * mmax * imid + 4 * nlat * nfreq) * T::BYTES * nfields_per_k;
         let max_tile = compute_tile_size(per_field_bytes, nt);
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
@@ -2058,12 +2124,12 @@ impl FullGridEngine {
         let scratch_len = c2r.get_scratch_len();
         let nthreads = rayon::current_num_threads().max(1);
 
-        let max_cols = col_mult * max_tile;
+        let max_cols = col_mult * max_tile * nfields_per_k;
         let max_imid_stride = padded_stride(imid * max_cols);
         let max_imm1_stride = padded_stride(imm1 * max_cols);
 
-        // Unified 4*tile column layout:
-        //   vw_e cols 0..2t = ve, 2t..4t = we; vw_o cols 0..2t = vo, 2t..4t = wo
+        // Unified 4*eff_tile column layout:
+        //   vw_e cols 0..2*eff_t = ve, 2*eff_t..4*eff_t = we; vw_o cols 0..2*eff_t = vo, 2*eff_t..4*eff_t = wo
         let mut vw_e_buf = vec![T::ZERO; mmax * max_imid_stride];
         let mut vw_o_buf = vec![T::ZERO; mmax * max_imm1_stride];
 
@@ -2076,11 +2142,12 @@ impl FullGridEngine {
         let mut start = 0usize;
         while start < nt {
             let tile = (nt - start).min(max_tile);
-            let cols = col_mult * tile;
-            let rhs_half_cols = 2 * tile;
+            let eff_tile = tile * nfields_per_k;
+            let cols = col_mult * eff_tile;
+            let rhs_half_cols = 2 * eff_tile;
             let imid_stride = padded_stride(imid * cols);
             let imm1_stride = padded_stride(imm1 * cols);
-            let work_elems = tile * plane;
+            let work_elems = eff_tile * plane;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
             let do_uv_m = |scratch_rhs: &mut (Vec<T>, Vec<T>),
@@ -2225,6 +2292,19 @@ impl FullGridEngine {
                                     v_rhs[row_off + 2 * tk + 1] = bim;
                                     w_rhs[row_off + 2 * tk] = -bim;
                                     w_rhs[row_off + 2 * tk + 1] = bre;
+                                    if let Some(sb) = divspec_b {
+                                        let (bre_b, bim_b) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let db = sb[[start + tk, nm]];
+                                            (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                        };
+                                        let idx = tile + tk;
+                                        v_rhs[row_off + 2 * idx] = bre_b;
+                                        v_rhs[row_off + 2 * idx + 1] = bim_b;
+                                        w_rhs[row_off + 2 * idx] = -bim_b;
+                                        w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                    }
                                 }
                             }
                             if imm1 > 0 {
@@ -2264,6 +2344,19 @@ impl FullGridEngine {
                                     v_rhs[row_off + 2 * tk + 1] = bim;
                                     w_rhs[row_off + 2 * tk] = -bim;
                                     w_rhs[row_off + 2 * tk + 1] = bre;
+                                    if let Some(sb) = divspec_b {
+                                        let (bre_b, bim_b) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let db = sb[[start + tk, nm]];
+                                            (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                        };
+                                        let idx = tile + tk;
+                                        v_rhs[row_off + 2 * idx] = bre_b;
+                                        v_rhs[row_off + 2 * idx + 1] = bim_b;
+                                        w_rhs[row_off + 2 * idx] = -bim_b;
+                                        w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                    }
                                 }
                             }
                             if imid > 0 {
@@ -2415,9 +2508,15 @@ impl FullGridEngine {
                     let i_e = m * imid_stride + i * cols + 2 * tk;
                     let i_o = m * imm1_stride + i * cols + 2 * tk;
                     cpx_ve[m] = Complex::new(vw_e_buf[i_e], vw_e_buf[i_e + 1]);
-                    cpx_we[m] = Complex::new(vw_e_buf[i_e + 2 * tile], vw_e_buf[i_e + 2 * tile + 1]);
+                    cpx_we[m] = Complex::new(
+                        vw_e_buf[i_e + rhs_half_cols],
+                        vw_e_buf[i_e + rhs_half_cols + 1],
+                    );
                     cpx_vo[m] = Complex::new(vw_o_buf[i_o], vw_o_buf[i_o + 1]);
-                    cpx_wo[m] = Complex::new(vw_o_buf[i_o + 2 * tile], vw_o_buf[i_o + 2 * tile + 1]);
+                    cpx_wo[m] = Complex::new(
+                        vw_o_buf[i_o + rhs_half_cols],
+                        vw_o_buf[i_o + rhs_half_cols + 1],
+                    );
                 }
                 if mmax < nfreq {
                     cpx_ve[mmax..nfreq].fill(T::complex_zero());
@@ -2476,7 +2575,10 @@ impl FullGridEngine {
                 for m in 0..mmax {
                     let i_e = m * imid_stride + i * cols + 2 * tk;
                     cpx_ve[m] = Complex::new(vw_e_buf[i_e], vw_e_buf[i_e + 1]);
-                    cpx_we[m] = Complex::new(vw_e_buf[i_e + 2 * tile], vw_e_buf[i_e + 2 * tile + 1]);
+                    cpx_we[m] = Complex::new(
+                        vw_e_buf[i_e + rhs_half_cols],
+                        vw_e_buf[i_e + rhs_half_cols + 1],
+                    );
                 }
                 if mmax < nfreq {
                     cpx_ve[mmax..nfreq].fill(T::complex_zero());
@@ -2496,80 +2598,55 @@ impl FullGridEngine {
                 }
             };
 
-            let u_tile = &mut out_u[start * plane..(start + tile) * plane];
-            let v_tile = &mut out_v[start * plane..(start + tile) * plane];
-
-            if work_elems >= PAR_WORK_THRESHOLD {
-                if tile >= nthreads || tile >= 8 {
-                    u_tile
-                        .par_chunks_mut(plane)
-                        .zip(v_tile.par_chunks_mut(plane))
-                        .enumerate()
-                        .for_each_init(init_uv_c2r, |st, (tk, (u_out, v_out))| {
-                            let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) = st;
-                            let eq_off = if is_odd_nlat { nlon } else { 0 };
-                            let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
-                            let (u_eq, u2) = u_rest.split_at_mut(eq_off);
-                            let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
-                            let (v_eq, v2) = v_rest.split_at_mut(eq_off);
-                            for (i, ((ur1, ur2), (vr1, vr2))) in u1
-                                .chunks_mut(nlon)
-                                .zip(u2.chunks_mut(nlon).rev())
-                                .zip(v1.chunks_mut(nlon).zip(v2.chunks_mut(nlon).rev()))
-                                .enumerate()
-                            {
-                                unfold_uv_pair(
-                                    tk, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
-                                    scratch, ur1, ur2, vr1, vr2,
-                                );
-                            }
-                            if is_odd_nlat {
-                                unfold_uv_eq(tk, cpx_ve, cpx_we, r_ve, r_we, scratch, u_eq, v_eq);
-                            }
-                        });
-                } else {
-                    for (tk, (u_out, v_out)) in
-                        u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
-                    {
-                        let eq_off = if is_odd_nlat { nlon } else { 0 };
-                        let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
-                        let (u_eq, u2) = u_rest.split_at_mut(eq_off);
-                        let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
-                        let (v_eq, v2) = v_rest.split_at_mut(eq_off);
-                        u1.par_chunks_mut(nlon)
-                            .zip(u2.par_chunks_mut(nlon).rev())
-                            .zip(v1.par_chunks_mut(nlon).zip(v2.par_chunks_mut(nlon).rev()))
-                            .enumerate()
-                            .for_each_init(init_uv_c2r, |st, (i, ((ur1, ur2), (vr1, vr2)))| {
-                                let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) =
-                                    st;
-                                unfold_uv_pair(
-                                    tk, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
-                                    scratch, ur1, ur2, vr1, vr2,
-                                );
-                            });
-                        if is_odd_nlat {
-                            let (mut cpx_ve, _, mut cpx_we, _, mut r_ve, _, mut r_we, _, mut scratch) =
-                                init_uv_c2r();
-                            unfold_uv_eq(
-                                tk,
-                                &mut cpx_ve,
-                                &mut cpx_we,
-                                &mut r_ve,
-                                &mut r_we,
-                                &mut scratch,
-                                u_eq,
-                                v_eq,
-                            );
-                        }
-                    }
+            let run_unfold_field_par = |ek: usize, u_out: &mut [T], v_out: &mut [T]| {
+                let eq_off = if is_odd_nlat { nlon } else { 0 };
+                let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
+                let (u_eq, u2) = u_rest.split_at_mut(eq_off);
+                let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
+                let (v_eq, v2) = v_rest.split_at_mut(eq_off);
+                u1.par_chunks_mut(nlon)
+                    .zip(u2.par_chunks_mut(nlon).rev())
+                    .zip(v1.par_chunks_mut(nlon).zip(v2.par_chunks_mut(nlon).rev()))
+                    .enumerate()
+                    .for_each_init(init_uv_c2r, |st, (i, ((ur1, ur2), (vr1, vr2)))| {
+                        let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) = st;
+                        unfold_uv_pair(
+                            ek, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
+                            scratch, ur1, ur2, vr1, vr2,
+                        );
+                    });
+                if is_odd_nlat {
+                    let (mut cpx_ve, _, mut cpx_we, _, mut r_ve, _, mut r_we, _, mut scratch) =
+                        init_uv_c2r();
+                    unfold_uv_eq(
+                        ek,
+                        &mut cpx_ve,
+                        &mut cpx_we,
+                        &mut r_ve,
+                        &mut r_we,
+                        &mut scratch,
+                        u_eq,
+                        v_eq,
+                    );
                 }
-            } else {
-                let (mut cpx_ve, mut cpx_vo, mut cpx_we, mut cpx_wo, mut r_ve, mut r_vo, mut r_we, mut r_wo, mut scratch) =
-                    init_uv_c2r();
-                for (tk, (u_out, v_out)) in
-                    u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
-                {
+            };
+
+            let run_unfold_field_seq =
+                |ek: usize,
+                 st: &mut (
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<T>,
+                    Vec<T>,
+                    Vec<T>,
+                    Vec<T>,
+                    Vec<Complex<T>>,
+                ),
+                 u_out: &mut [T],
+                 v_out: &mut [T]| {
+                    let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) = st;
                     let eq_off = if is_odd_nlat { nlon } else { 0 };
                     let (u1, u_rest) = u_out.split_at_mut(imm1 * nlon);
                     let (u_eq, u2) = u_rest.split_at_mut(eq_off);
@@ -2582,34 +2659,71 @@ impl FullGridEngine {
                         .enumerate()
                     {
                         unfold_uv_pair(
-                            tk,
-                            i,
-                            &mut cpx_ve,
-                            &mut cpx_vo,
-                            &mut cpx_we,
-                            &mut cpx_wo,
-                            &mut r_ve,
-                            &mut r_vo,
-                            &mut r_we,
-                            &mut r_wo,
-                            &mut scratch,
-                            ur1,
-                            ur2,
-                            vr1,
-                            vr2,
+                            ek, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
+                            scratch, ur1, ur2, vr1, vr2,
                         );
                     }
                     if is_odd_nlat {
-                        unfold_uv_eq(
-                            tk,
-                            &mut cpx_ve,
-                            &mut cpx_we,
-                            &mut r_ve,
-                            &mut r_we,
-                            &mut scratch,
-                            u_eq,
-                            v_eq,
-                        );
+                        unfold_uv_eq(ek, cpx_ve, cpx_we, r_ve, r_we, scratch, u_eq, v_eq);
+                    }
+                };
+
+            let u_tile = &mut out_u[start * plane..(start + tile) * plane];
+            let v_tile = &mut out_v[start * plane..(start + tile) * plane];
+            let mut bu_tile = out_bu
+                .as_deref_mut()
+                .map(|s| &mut s[start * plane..(start + tile) * plane]);
+            let mut bv_tile = out_bv
+                .as_deref_mut()
+                .map(|s| &mut s[start * plane..(start + tile) * plane]);
+
+            if work_elems >= PAR_WORK_THRESHOLD {
+                if eff_tile >= nthreads || eff_tile >= 8 {
+                    if let (Some(bu_t), Some(bv_t)) = (bu_tile.as_deref_mut(), bv_tile.as_deref_mut()) {
+                        u_tile
+                            .par_chunks_mut(plane)
+                            .zip(v_tile.par_chunks_mut(plane))
+                            .zip(bu_t.par_chunks_mut(plane).zip(bv_t.par_chunks_mut(plane)))
+                            .enumerate()
+                            .for_each_init(init_uv_c2r, |st, (tk, ((au_out, av_out), (bu_out, bv_out)))| {
+                                run_unfold_field_seq(tk, st, au_out, av_out);
+                                run_unfold_field_seq(tile + tk, st, bu_out, bv_out);
+                            });
+                    } else {
+                        u_tile
+                            .par_chunks_mut(plane)
+                            .zip(v_tile.par_chunks_mut(plane))
+                            .enumerate()
+                            .for_each_init(init_uv_c2r, |st, (tk, (u_out, v_out))| {
+                                run_unfold_field_seq(tk, st, u_out, v_out);
+                            });
+                    }
+                } else {
+                    for (tk, (u_out, v_out)) in
+                        u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
+                    {
+                        run_unfold_field_par(tk, u_out, v_out);
+                    }
+                    if let (Some(bu_t), Some(bv_t)) = (bu_tile.as_deref_mut(), bv_tile.as_deref_mut()) {
+                        for (tk, (bu_out, bv_out)) in
+                            bu_t.chunks_mut(plane).zip(bv_t.chunks_mut(plane)).enumerate()
+                        {
+                            run_unfold_field_par(tile + tk, bu_out, bv_out);
+                        }
+                    }
+                }
+            } else {
+                let mut st = init_uv_c2r();
+                for (tk, (u_out, v_out)) in
+                    u_tile.chunks_mut(plane).zip(v_tile.chunks_mut(plane)).enumerate()
+                {
+                    run_unfold_field_seq(tk, &mut st, u_out, v_out);
+                }
+                if let (Some(bu_t), Some(bv_t)) = (bu_tile.as_deref_mut(), bv_tile.as_deref_mut()) {
+                    for (tk, (bu_out, bv_out)) in
+                        bu_t.chunks_mut(plane).zip(bv_t.chunks_mut(plane)).enumerate()
+                    {
+                        run_unfold_field_seq(tile + tk, &mut st, bu_out, bv_out);
                     }
                 }
             }

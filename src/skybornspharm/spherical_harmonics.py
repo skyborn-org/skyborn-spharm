@@ -1224,6 +1224,39 @@ class Spharmt:
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
         )
 
+    def getgrad_pair(
+        self, spec_a: ComplexArray, spec_b: ComplexArray
+    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+        """Compute vector gradients for two scalar spectra in one pass."""
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
+            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
+        )
+        if nt == 0:
+            rdtype = np.dtype(
+                np.float64 if a_2d.dtype == np.complex128 else np.float32
+            )
+            empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
+            return (
+                self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+            )
+
+        au, av, bu, bv = _call_backend(
+            self._core.getgrad_pair,
+            a_2d,
+            b_2d,
+            south_to_north=self.south_to_north,
+            operation_name="getgrad_pair transform",
+        )
+        return (
+            self._restore_grid_output(au, resolved_layout, batch_shape),
+            self._restore_grid_output(av, resolved_layout, batch_shape),
+            self._restore_grid_output(bu, resolved_layout, batch_shape),
+            self._restore_grid_output(bv, resolved_layout, batch_shape),
+        )
+
     def grdtospec(
         self,
         datagrid: FloatArray,
@@ -1444,6 +1477,39 @@ class Spharmt:
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
         )
 
+    def getgrad_pair(
+        self, spec_a: ComplexArray, spec_b: ComplexArray
+    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+        """Compute vector gradients for two scalar spectra in one pass."""
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
+            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
+        )
+        if nt == 0:
+            rdtype = np.dtype(
+                np.float64 if a_2d.dtype == np.complex128 else np.float32
+            )
+            empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
+            return (
+                self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+            )
+
+        au, av, bu, bv = _call_backend(
+            self._core.getgrad_pair,
+            a_2d,
+            b_2d,
+            south_to_north=self.south_to_north,
+            operation_name="getgrad_pair transform",
+        )
+        return (
+            self._restore_grid_output(au, resolved_layout, batch_shape),
+            self._restore_grid_output(av, resolved_layout, batch_shape),
+            self._restore_grid_output(bu, resolved_layout, batch_shape),
+            self._restore_grid_output(bv, resolved_layout, batch_shape),
+        )
+
     def getpsichi_component(
         self,
         ugrid: FloatArray,
@@ -1470,26 +1536,14 @@ class Spharmt:
             empty = np.empty((0, self.nlat, self.nlon), dtype=u_3d.dtype)
             return self._restore_grid_output(empty, resolved_layout, batch_shape)
 
-        core_fn = self._core.getvrtspec if component == "psi" else self._core.getdivspec
-        spec_2d = _call_backend(
+        core_fn = self._core.getpsi if component == "psi" else self._core.getchi
+        grid_3d = _call_backend(
             core_fn,
             u_3d,
             v_3d,
             ntrunc=ntrunc,
             south_to_north=self.south_to_north,
-            operation_name=f"{operation_name} analysis",
-        )
-        invlap_2d = _call_backend(
-            _spharm_rs.invlap,
-            spec_2d,
-            self.rsphere,
-            operation_name=operation_name,
-        )
-        grid_3d = _call_backend(
-            self._core.spectogrd,
-            invlap_2d,
-            south_to_north=self.south_to_north,
-            operation_name=f"{operation_name} spectogrd",
+            operation_name=f"{operation_name} transform",
         )
         return self._restore_grid_output(grid_3d, resolved_layout, batch_shape)
 
@@ -1748,6 +1802,39 @@ class Spharmt:
         return (
             self._restore_grid_output(u_3d, resolved_layout, batch_shape),
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
+        )
+
+    def getgrad_pair(
+        self, spec_a: ComplexArray, spec_b: ComplexArray
+    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+        """Compute vector gradients for two scalar spectra in one pass."""
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
+            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
+        )
+        if nt == 0:
+            rdtype = np.dtype(
+                np.float64 if a_2d.dtype == np.complex128 else np.float32
+            )
+            empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
+            return (
+                self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+            )
+
+        au, av, bu, bv = _call_backend(
+            self._core.getgrad_pair,
+            a_2d,
+            b_2d,
+            south_to_north=self.south_to_north,
+            operation_name="getgrad_pair transform",
+        )
+        return (
+            self._restore_grid_output(au, resolved_layout, batch_shape),
+            self._restore_grid_output(av, resolved_layout, batch_shape),
+            self._restore_grid_output(bu, resolved_layout, batch_shape),
+            self._restore_grid_output(bv, resolved_layout, batch_shape),
         )
 
     def specsmooth(

@@ -947,7 +947,7 @@ fn multsmoothfact<'py>(
 
 /// Spherical-harmonic transform engine for a full latitude-longitude grid (regular or Gaussian).
 ///
-/// Created with `RustSpharmCore(nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored")`. Grid fields are `(nt, nlat, nlon)` arrays (float32 or float64), spectral fields are `(nt, nmdim)` complex arrays in the triangular packing described in the module docs. Methods: `grdtospec`, `spectogrd`, `getvrtdivspec`, `getvrtspec`, `getdivspec`, `getuv`, `getpsichi`, `getgrad`; read-only attributes `nlon`, `nlat`, `rsphere`, `gridtype`, `legfunc`.
+/// Created with `RustSpharmCore(nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored")`. Grid fields are `(nt, nlat, nlon)` arrays (float32 or float64), spectral fields are `(nt, nmdim)` complex arrays in the triangular packing described in the module docs. Methods: `grdtospec`, `spectogrd`, `getvrtdivspec`, `getvrtspec`, `getdivspec`, `getuv`, `getpsichi`, `getpsi`, `getchi`, `getgrad`, `getgrad_pair`; read-only attributes `nlon`, `nlat`, `rsphere`, `gridtype`, `legfunc`.
 ///
 /// Fortran: scalar analysis/synthesis `shaec`/`shaes`/`shagc`/`shags` and `shsec`/`shses`/`shsgc`/`shsgs`; vector analysis/synthesis `vhaec`/`vhaes`/`vhagc`/`vhags` and `vhsec`/`vhses`/`vhsgc`/`vhsgs`; spectral packing `onedtotwod*.f`, `twodtooned*.f`.
 ///
@@ -1132,6 +1132,186 @@ impl RustSpharmCore {
             to_py_grid3(py, nt, nlat, nlon, psi),
             to_py_grid3(py, nt, nlat, nlon, chi),
         ))
+    }
+
+    /// Typed worker for single-component `getpsi` (`VectorMode::VrtOnly`) or `getchi` (`VectorMode::DivOnly`).
+    fn run_getpsichi_single<'py, T: TypedTables + numpy::Element>(
+        &self,
+        py: Python<'py>,
+        u: ArrayView3<'_, T>,
+        v: ArrayView3<'_, T>,
+        ntrunc: usize,
+        south_to_north: bool,
+        mode: VectorMode,
+        op_name: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let nt = validate_grid3_shape(u.shape(), self.engine.nlat, self.engine.nlon, op_name)?;
+        if u.shape() != v.shape() {
+            return Err(PyValueError::new_err(format!(
+                "ugrid shape {:?} must match vgrid shape {:?}",
+                u.shape(),
+                v.shape()
+            )));
+        }
+        let nmdim = nmdim_from_ntrunc(ntrunc);
+        let rsphere = self.engine.rsphere;
+        let nlat = self.engine.nlat;
+        let nlon = self.engine.nlon;
+        let plane = nlat * nlon;
+        let mut out = vec![T::ZERO; nt * plane];
+
+        if nt > 0 {
+            maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+                let per_field_bytes = nmdim * std::mem::size_of::<Complex<T>>();
+                let tile_max = compute_tile_size(per_field_bytes, nt);
+                let mut spec = vec![T::complex_zero(); tile_max * nmdim];
+
+                for start in (0..nt).step_by(tile_max) {
+                    let t = (nt - start).min(tile_max);
+                    let u_sub = u.slice(s![start..start + t, .., ..]);
+                    let v_sub = v.slice(s![start..start + t, .., ..]);
+                    match mode {
+                        VectorMode::VrtOnly => self.engine.getvrtdivspec(
+                            &u_sub,
+                            &v_sub,
+                            Some(&mut spec[..t * nmdim]),
+                            None,
+                            ntrunc,
+                            south_to_north,
+                            VectorMode::VrtOnly,
+                        ),
+                        VectorMode::DivOnly => self.engine.getvrtdivspec(
+                            &u_sub,
+                            &v_sub,
+                            None,
+                            Some(&mut spec[..t * nmdim]),
+                            ntrunc,
+                            south_to_north,
+                            VectorMode::DivOnly,
+                        ),
+                        VectorMode::VrtDiv => unreachable!(),
+                    }
+                    apply_invlap_inplace(&mut spec[..t * nmdim], t, nmdim, ntrunc, rsphere);
+                    let spec_v = ArrayView2::from_shape((t, nmdim), &spec[..t * nmdim]).unwrap();
+                    self.engine.spectogrd(
+                        &spec_v,
+                        ntrunc,
+                        &mut out[start * plane..(start + t) * plane],
+                        south_to_north,
+                    );
+                }
+            });
+        }
+
+        Ok(to_py_grid3(py, nt, nlat, nlon, out))
+    }
+
+    /// Dtype dispatcher for single-component `getpsi` / `getchi`.
+    fn dispatch_psichi_single<'py>(
+        &self,
+        py: Python<'py>,
+        ugrid: &Bound<'py, PyAny>,
+        vgrid: &Bound<'py, PyAny>,
+        ntrunc: Option<isize>,
+        south_to_north: bool,
+        mode: VectorMode,
+        op_name: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
+        let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
+        let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
+        let u64 = if u32.is_none() {
+            ugrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
+        } else {
+            None
+        };
+        let v64 = if v32.is_none() {
+            vgrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
+        } else {
+            None
+        };
+        match (u64, u32, v64, v32) {
+            (Some(u), None, Some(v), None) => self.run_getpsichi_single(
+                py,
+                u.as_array(),
+                v.as_array(),
+                ntrunc,
+                south_to_north,
+                mode,
+                op_name,
+            ),
+            (None, Some(u), None, Some(v)) => self.run_getpsichi_single(
+                py,
+                u.as_array(),
+                v.as_array(),
+                ntrunc,
+                south_to_north,
+                mode,
+                op_name,
+            ),
+            (Some(u), None, None, Some(v)) => {
+                let vo = v.as_array().mapv(|x| x as f64);
+                self.run_getpsichi_single(
+                    py,
+                    u.as_array(),
+                    vo.view(),
+                    ntrunc,
+                    south_to_north,
+                    mode,
+                    op_name,
+                )
+            }
+            (None, Some(u), Some(v), None) => {
+                let uo = u.as_array().mapv(|x| x as f64);
+                self.run_getpsichi_single(
+                    py,
+                    uo.view(),
+                    v.as_array(),
+                    ntrunc,
+                    south_to_north,
+                    mode,
+                    op_name,
+                )
+            }
+            _ => Err(PyTypeError::new_err(format!(
+                "{op_name} expects 3D (nt, nlat, nlon) float32 or float64 arrays"
+            ))),
+        }
+    }
+
+    fn run_getgrad_pair<'py, T: TypedTables + numpy::Element>(
+        &self,
+        py: Python<'py>,
+        va: ArrayView2<'_, Complex<T>>,
+        vb: ArrayView2<'_, Complex<T>>,
+        nt: usize,
+        ntrunc: usize,
+        south_to_north: bool,
+    ) -> (Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>) {
+        let plane = self.engine.nlat * self.engine.nlon;
+        let mut au = vec![T::ZERO; nt * plane];
+        let mut av = vec![T::ZERO; nt * plane];
+        let mut bu = vec![T::ZERO; nt * plane];
+        let mut bv = vec![T::ZERO; nt * plane];
+        maybe_detach(py, 2 * nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine.getgrad_pair(
+                &va,
+                &vb,
+                nt,
+                ntrunc,
+                &mut au,
+                &mut av,
+                &mut bu,
+                &mut bv,
+                south_to_north,
+            )
+        });
+        (
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, au),
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, av),
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bu),
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bv),
+        )
     }
 
     /// Dtype dispatcher for the full-grid vector analysis methods: resolve `ntrunc` (`None` means `nlat - 1`), extract `ugrid` and `vgrid` as float32 or float64 3-D arrays and call `run_vec_analysis`.
@@ -1598,6 +1778,48 @@ impl RustSpharmCore {
         }
     }
 
+    /// Streamfunction of a wind field given on the grid (`psi = invlap(vrt)`), without computing velocity potential.
+    #[pyo3(signature = (ugrid, vgrid, ntrunc=None, south_to_north=false))]
+    fn getpsi<'py>(
+        &self,
+        py: Python<'py>,
+        ugrid: &Bound<'py, PyAny>,
+        vgrid: &Bound<'py, PyAny>,
+        ntrunc: Option<isize>,
+        south_to_north: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.dispatch_psichi_single(
+            py,
+            ugrid,
+            vgrid,
+            ntrunc,
+            south_to_north,
+            VectorMode::VrtOnly,
+            "getpsi",
+        )
+    }
+
+    /// Velocity potential of a wind field given on the grid (`chi = invlap(div)`), without computing streamfunction.
+    #[pyo3(signature = (ugrid, vgrid, ntrunc=None, south_to_north=false))]
+    fn getchi<'py>(
+        &self,
+        py: Python<'py>,
+        ugrid: &Bound<'py, PyAny>,
+        vgrid: &Bound<'py, PyAny>,
+        ntrunc: Option<isize>,
+        south_to_north: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.dispatch_psichi_single(
+            py,
+            ugrid,
+            vgrid,
+            ntrunc,
+            south_to_north,
+            VectorMode::DivOnly,
+            "getchi",
+        )
+    }
+
     /// Gradient of scalar fields given by spectral coefficients.
     ///
     /// Parameters: `dataspec` (complex64 or complex128 array `(nt, nmdim)`); `south_to_north` (bool, default False).
@@ -1674,6 +1896,56 @@ impl RustSpharmCore {
         }
         Err(PyTypeError::new_err(
             "getgrad expects a 2D (nt, nmdim) complex64 or complex128 numpy array",
+        ))
+    }
+
+    /// Gradients of two scalar spectral fields (`spec_a`, `spec_b`) synthesised in one pass.
+    ///
+    /// Parameters: `spec_a`, `spec_b` (complex64 or complex128 arrays of identical shape `(nt, nmdim)`, same dtype); `south_to_north` (bool, default False).
+    ///
+    /// Returns `(a_u, a_v, b_u, b_v)`, four real arrays of shape `(nt, nlat, nlon)`.
+    #[pyo3(signature = (spec_a, spec_b, south_to_north=false))]
+    fn getgrad_pair<'py>(
+        &self,
+        py: Python<'py>,
+        spec_a: &Bound<'py, PyAny>,
+        spec_b: &Bound<'py, PyAny>,
+        south_to_north: bool,
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+        if let (Ok(a32), Ok(b32)) = (
+            spec_a.extract::<PyReadonlyArray2<'py, Complex32>>(),
+            spec_b.extract::<PyReadonlyArray2<'py, Complex32>>(),
+        ) {
+            let (nt, _nmdim, ntrunc) =
+                validate_spec2_shape(a32.shape(), self.engine.nlat - 1, "getgrad_pair")?;
+            if a32.shape() != b32.shape() {
+                return Err(PyValueError::new_err(
+                    "spec_a and spec_b must have the same shape",
+                ));
+            }
+            let (mut oa, mut ob) = (Vec::new(), Vec::new());
+            let va = view2_c32(&a32, &mut oa);
+            let vb = view2_c32(&b32, &mut ob);
+            return Ok(self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north));
+        }
+        if let (Ok(a64), Ok(b64)) = (
+            spec_a.extract::<PyReadonlyArray2<'py, Complex64>>(),
+            spec_b.extract::<PyReadonlyArray2<'py, Complex64>>(),
+        ) {
+            let (nt, _nmdim, ntrunc) =
+                validate_spec2_shape(a64.shape(), self.engine.nlat - 1, "getgrad_pair")?;
+            if a64.shape() != b64.shape() {
+                return Err(PyValueError::new_err(
+                    "spec_a and spec_b must have the same shape",
+                ));
+            }
+            let (mut oa, mut ob) = (Vec::new(), Vec::new());
+            let va = view2_c64(&a64, &mut oa);
+            let vb = view2_c64(&b64, &mut ob);
+            return Ok(self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north));
+        }
+        Err(PyTypeError::new_err(
+            "getgrad_pair expects matching 2D (nt, nmdim) complex64 or complex128 arrays",
         ))
     }
 }
