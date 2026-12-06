@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Tuple, Union
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -52,7 +52,9 @@ __all__ = [
 FillMethod = Literal[
     "auto", "harmonic", "biharmonic", "blend", "screened", "spectral", "poisson"
 ]
-InitMode = Literal["zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant"]
+InitMode = Literal[
+    "zonal_mean", "global_mean", "zonal_linear", "zero", "value", "constant"
+]
 VectorMode = Literal["auto", "cartesian", "spectral", "component"]
 
 _PDE_METHODS = ("harmonic", "biharmonic", "blend", "screened")
@@ -84,12 +86,12 @@ class _GridGeometry:
 
     gridtype: str  # "regular", "gaussian", or "reduced_gaussian"
     nlat: int
-    nlon: Optional[int]
+    nlon: int | None
     npoints: int
-    pl: Optional[NDArray[np.int32]]
-    pl_data: Optional[NDArray[np.int32]]
+    pl: NDArray[np.int32] | None
+    pl_data: NDArray[np.int32] | None
     colat_rad: NDArray[np.float64]
-    lon_rad: Optional[NDArray[np.float64]]
+    lon_rad: NDArray[np.float64] | None
     south_to_north: bool
     is_reduced: bool
     is_uniform_pole_regular: bool
@@ -139,13 +141,11 @@ def _validate_method(method: str) -> str:
         raise ValidationError(f"method must be a string, got {type(method).__name__}")
     norm = method.lower()
     if norm not in _ALL_METHODS:
-        raise ValidationError(
-            f'method must be one of {_ALL_METHODS}, got "{method}"'
-        )
+        raise ValidationError(f'method must be one of {_ALL_METHODS}, got "{method}"')
     return norm
 
 
-def _validate_init_mode(init: str, initial_value: float) -> Tuple[str, float]:
+def _validate_init_mode(init: str, initial_value: float) -> tuple[str, float]:
     if not isinstance(init, str):
         raise ValidationError(f"init must be a string, got {type(init).__name__}")
     norm = init.lower()
@@ -191,10 +191,12 @@ def _validate_rsphere(rsphere: float) -> float:
     return val
 
 
-def _validate_tol(tol: Union[str, float], method: str) -> float:
+def _validate_tol(tol: str | float, method: str) -> float:
     if isinstance(tol, str):
         if tol.lower() != "auto":
-            raise ValidationError(f'tol must be "auto" or a positive float, got {tol!r}')
+            raise ValidationError(
+                f'tol must be "auto" or a positive float, got {tol!r}'
+            )
         if method == "poisson":
             return 1e-4
         if method == "spectral":
@@ -213,7 +215,7 @@ def _validate_tol(tol: Union[str, float], method: str) -> float:
     return val
 
 
-def _validate_max_iter(max_iter: Union[str, int], method: str) -> Optional[int]:
+def _validate_max_iter(max_iter: str | int, method: str) -> int | None:
     if isinstance(max_iter, str):
         if max_iter.lower() != "auto":
             raise ValidationError(
@@ -232,7 +234,7 @@ def _validate_max_iter(max_iter: Union[str, int], method: str) -> Optional[int]:
     return val
 
 
-def _validate_relax(relax: Optional[float], method: str) -> Optional[float]:
+def _validate_relax(relax: float | None, method: str) -> float | None:
     if relax is None:
         return 0.6 if method == "poisson" else None
     if isinstance(relax, bool):
@@ -251,12 +253,12 @@ def _validate_relax(relax: Optional[float], method: str) -> Optional[float]:
 def _validate_pde_params(
     method: str,
     rsphere: float,
-    length_scale: Optional[float],
+    length_scale: float | None,
     blend_alpha: float,
     blend_length: float,
     spectral_reg: float,
-) -> Tuple[Optional[float], float, float, float]:
-    length_scale_rad: Optional[float] = None
+) -> tuple[float | None, float, float, float]:
+    length_scale_rad: float | None = None
     if length_scale is not None:
         if isinstance(length_scale, bool):
             raise ValidationError("length_scale must be a positive float")
@@ -287,7 +289,9 @@ def _validate_pl(pl: ArrayLike) -> NDArray[np.int32]:
     if arr.ndim != 1:
         raise ValidationError(f"pl must be rank 1, got shape {arr.shape}")
     if arr.size < MIN_NLAT:
-        raise ValidationError(f"pl must contain at least {MIN_NLAT} rows, got {arr.size}")
+        raise ValidationError(
+            f"pl must contain at least {MIN_NLAT} rows, got {arr.size}"
+        )
     if not np.issubdtype(arr.dtype, np.integer):
         raise ValidationError(f"pl must have an integer dtype, got {arr.dtype}")
     arr_i32 = np.ascontiguousarray(arr, dtype=np.int32)
@@ -302,9 +306,9 @@ def _resolve_grid_geometry(
     *,
     gridtype: str,
     nlat: int,
-    nlon: Optional[int],
-    lat: Optional[FloatArray],
-    pl: Optional[IntArray],
+    nlon: int | None,
+    lat: FloatArray | None,
+    pl: IntArray | None,
     lat_order: str,
 ) -> _GridGeometry:
     """Validate grid parameters and construct colatitude/longitude coordinates."""
@@ -418,8 +422,8 @@ def _resolve_grid_geometry(
 
 
 def _validate_method_geometry(
-    method: str, vector_mode: str, geom: _GridGeometry, ntrunc: Optional[int]
-) -> Optional[int]:
+    method: str, vector_mode: str, geom: _GridGeometry, ntrunc: int | None
+) -> int | None:
     """Validate compatibility between fill method, vector_mode, and grid geometry."""
     if method == "poisson" and geom.is_reduced:
         raise ValidationError(
@@ -431,13 +435,18 @@ def _validate_method_geometry(
                 'method="spectral" requires a pole-inclusive uniform regular grid; '
                 'use "harmonic", "biharmonic", "blend", or "screened" for pole-free or non-uniform grids'
             )
-        if geom.gridtype in ("gaussian", "reduced_gaussian") and not geom.is_gaussian_exact:
+        if (
+            geom.gridtype in ("gaussian", "reduced_gaussian")
+            and not geom.is_gaussian_exact
+        ):
             raise ValidationError(
                 'method="spectral" requires standard Gaussian latitudes'
             )
 
     if ntrunc is None:
-        return geom.nlat - 1 if method == "spectral" or vector_mode == "spectral" else None
+        return (
+            geom.nlat - 1 if method == "spectral" or vector_mode == "spectral" else None
+        )
     if isinstance(ntrunc, bool) or not isinstance(ntrunc, (int, np.integer)):
         raise ValidationError(f"ntrunc must be an integer, got {ntrunc!r}")
     nt_val = int(ntrunc)
@@ -451,11 +460,11 @@ def _validate_method_geometry(
 def _infer_2d_layout_and_shape(
     arr: np.ndarray,
     layout: str,
-    lat: Optional[FloatArray],
-    mask_arr: Optional[np.ndarray],
-    expected_spatial: Optional[Tuple[int, int]],
+    lat: FloatArray | None,
+    mask_arr: np.ndarray | None,
+    expected_spatial: tuple[int, int] | None,
     operation_name: str,
-) -> Tuple[str, int, int, Tuple[int, ...]]:
+) -> tuple[str, int, int, tuple[int, ...]]:
     """Resolve ('c'|'legacy', nlat, nlon, batch_shape) for 2D/ND rectangular grid arrays."""
     if arr.ndim < 2:
         raise ValidationError(
@@ -530,7 +539,7 @@ def _infer_2d_layout_and_shape(
 
 def _infer_reduced_layout_and_shape(
     arr: np.ndarray, layout: str, npoints: int, operation_name: str
-) -> Tuple[str, Tuple[int, ...]]:
+) -> tuple[str, tuple[int, ...]]:
     """Resolve ('c'|'legacy', batch_shape) for packed reduced Gaussian arrays."""
     if arr.ndim < 1:
         raise ValidationError(
@@ -572,19 +581,15 @@ def _infer_reduced_layout_and_shape(
 
 def _extract_raw_and_ma_mask(
     data: Any, inplace: bool, precision: str, name: str
-) -> Tuple[np.ndarray, Optional[np.ndarray], np.dtype]:
+) -> tuple[np.ndarray, np.ndarray | None, np.dtype]:
     """Extract underlying ndarray, optional MaskedArray mask, and output dtype."""
     is_ma = np.ma.isMaskedArray(data)
     if inplace:
         if not isinstance(data, np.ndarray):
-            raise ValidationError(
-                f"inplace=True requires a numpy.ndarray for {name}"
-            )
+            raise ValidationError(f"inplace=True requires a numpy.ndarray for {name}")
         raw = data.data if is_ma else data
         if not raw.flags.writeable:
-            raise ValidationError(
-                f"inplace=True requires a writeable array for {name}"
-            )
+            raise ValidationError(f"inplace=True requires a writeable array for {name}")
         if raw.dtype not in (np.float32, np.float64):
             raise ValidationError(
                 f"inplace=True requires float32 or float64 dtype for {name}, got {raw.dtype}"
@@ -595,7 +600,11 @@ def _extract_raw_and_ma_mask(
                 f"inplace=True with {raw.dtype} conflicts with precision={precision!r}"
             )
     else:
-        raw = data.data if is_ma else (data if type(data) is np.ndarray else np.asarray(data))
+        raw = (
+            data.data
+            if is_ma
+            else (data if type(data) is np.ndarray else np.asarray(data))
+        )
         out_dtype = _resolve_public_real_dtype(precision, raw)
 
     ma_mask = np.ma.getmaskarray(data) if (is_ma and np.ma.is_masked(data)) else None
@@ -605,8 +614,8 @@ def _extract_raw_and_ma_mask(
 def _to_c_batch(
     arr: np.ndarray,
     resolved_layout: str,
-    spatial_shape: Tuple[int, ...],
-    batch_shape: Tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    batch_shape: tuple[int, ...],
     dtype: np.dtype,
     copy_if_alias: bool,
 ) -> np.ndarray:
@@ -618,9 +627,7 @@ def _to_c_batch(
     elif resolved_layout == "c":
         reshaped = arr.reshape((nt,) + spatial_shape)
     else:
-        reshaped = np.moveaxis(
-            arr.reshape(spatial_shape + (nt,)), -1, 0
-        )
+        reshaped = np.moveaxis(arr.reshape(spatial_shape + (nt,)), -1, 0)
 
     if reshaped.dtype == dtype and reshaped.flags.c_contiguous:
         return reshaped.copy() if copy_if_alias else reshaped
@@ -630,12 +637,14 @@ def _to_c_batch(
 def _restore_from_c_batch(
     c_batch: np.ndarray,
     resolved_layout: str,
-    spatial_shape: Tuple[int, ...],
-    batch_shape: Tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    batch_shape: tuple[int, ...],
     out_dtype: np.dtype,
 ) -> np.ndarray:
     """Restore (nt, *spatial_shape) back to caller's shape, layout, and dtype."""
-    arr = c_batch if c_batch.dtype == out_dtype else c_batch.astype(out_dtype, copy=False)
+    arr = (
+        c_batch if c_batch.dtype == out_dtype else c_batch.astype(out_dtype, copy=False)
+    )
     if not batch_shape:
         return arr[0]
     if resolved_layout == "c":
@@ -647,8 +656,8 @@ def _write_back_inplace(
     target: np.ndarray,
     filled_c: np.ndarray,
     resolved_layout: str,
-    spatial_shape: Tuple[int, ...],
-    batch_shape: Tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    batch_shape: tuple[int, ...],
 ) -> None:
     """Write filled result back into caller's original array when not already aliased."""
     if np.shares_memory(target, filled_c) and target.dtype == filled_c.dtype:
@@ -660,21 +669,21 @@ def _write_back_inplace(
 
 
 def _normalize_mask_array(
-    mask: Optional[ArrayLike],
-    ma_mask: Optional[np.ndarray],
+    mask: ArrayLike | None,
+    ma_mask: np.ndarray | None,
     work_c: np.ndarray,
     resolved_layout: str,
-    spatial_shape: Tuple[int, ...],
-    batch_shape: Tuple[int, ...],
-    orig_shape: Tuple[int, ...],
+    spatial_shape: tuple[int, ...],
+    batch_shape: tuple[int, ...],
+    orig_shape: tuple[int, ...],
     name: str,
-) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Build C-contiguous bool mask (nt, *spatial_shape) and optional shared 2D/1D mask."""
     nt = work_c.shape[0]
     nonfinite = ~np.isfinite(work_c)
 
-    explicit_spatial: Optional[np.ndarray] = None
-    explicit_full: Optional[np.ndarray] = None
+    explicit_spatial: np.ndarray | None = None
+    explicit_full: np.ndarray | None = None
 
     def _ingest_mask_source(src: ArrayLike, label: str) -> None:
         nonlocal explicit_spatial, explicit_full
@@ -709,7 +718,9 @@ def _normalize_mask_array(
         if explicit_spatial is not None:
             combined |= explicit_spatial[None, ...]
     elif explicit_spatial is not None:
-        combined = np.broadcast_to(explicit_spatial[None, ...], work_c.shape) | nonfinite
+        combined = (
+            np.broadcast_to(explicit_spatial[None, ...], work_c.shape) | nonfinite
+        )
     else:
         combined = nonfinite
 
@@ -809,18 +820,18 @@ def _estimate_reduced_gap_radius(mask_1d: np.ndarray, pl: np.ndarray) -> int:
 
 
 def _resolve_auto_method(
-    mask_c: Optional[np.ndarray],
-    shared_mask: Optional[np.ndarray],
+    mask_c: np.ndarray | None,
+    shared_mask: np.ndarray | None,
     geom: _GridGeometry,
     *,
     for_transform: bool = False,
-    known_gap_radius: Optional[int] = None,
+    known_gap_radius: int | None = None,
 ) -> str:
     """Choose concrete PDE method ('harmonic' or 'blend') when `method='auto'`."""
     if known_gap_radius is not None:
         radius = int(known_gap_radius)
     else:
-        rep_mask: Optional[np.ndarray] = None
+        rep_mask: np.ndarray | None = None
         if shared_mask is not None:
             if np.any(shared_mask):
                 rep_mask = shared_mask
@@ -904,7 +915,7 @@ def _create_sht_core(geom: _GridGeometry, rsphere: float) -> Any:
 def _spectral_fill_scalar_batch(
     work_c: np.ndarray,
     mask_c: np.ndarray,
-    shared_mask: Optional[np.ndarray],
+    shared_mask: np.ndarray | None,
     geom: _GridGeometry,
     rsphere: float,
     core: Any,
@@ -923,11 +934,13 @@ def _spectral_fill_scalar_batch(
     indxm, indxn = getspecindx(ntrunc)
     mw = np.where(indxm == 0, 1.0, 2.0)
     nn1 = (indxn * (indxn + 1)).astype(np.float64)
-    reg_diag = spectral_reg * (nn1 ** 2)
+    reg_diag = spectral_reg * (nn1**2)
     s2n = geom.south_to_north
     plane_size = geom.npoints
 
-    def _solve_group(indices: np.ndarray, mask_slice: np.ndarray) -> list[dict[str, Any]]:
+    def _solve_group(
+        indices: np.ndarray, mask_slice: np.ndarray
+    ) -> list[dict[str, Any]]:
         n_miss = int(np.count_nonzero(mask_slice))
         valid = ~mask_slice
         grp_infos: list[dict[str, Any]] = []
@@ -947,7 +960,11 @@ def _spectral_fill_scalar_batch(
                 )
             return grp_infos
 
-        gap_rad = _compute_gap_radius_fallback(mask_slice, geom.is_reduced) if return_info else 0
+        gap_rad = (
+            _compute_gap_radius_fallback(mask_slice, geom.is_reduced)
+            if return_info
+            else 0
+        )
         if n_miss == plane_size:
             work_c[indices] = initial_value
             for _ in indices:
@@ -1048,7 +1065,9 @@ def _spectral_fill_scalar_batch(
             if cont_idx.size > 0:
                 z_cont = r[cont_idx] * pinv[None, :]
                 rz_new = _dot(r[cont_idx], z_cont)
-                beta = np.where(rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0)
+                beta = np.where(
+                    rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0
+                )
                 p[cont_idx] = z_cont + beta[:, None] * p[cont_idx]
                 z[cont_idx] = z_cont
                 rz_old[cont_idx] = rz_new
@@ -1092,7 +1111,7 @@ def _spectral_fill_vector_batch(
     u_c: np.ndarray,
     v_c: np.ndarray,
     mask_c: np.ndarray,
-    shared_mask: Optional[np.ndarray],
+    shared_mask: np.ndarray | None,
     geom: _GridGeometry,
     rsphere: float,
     core: Any,
@@ -1113,7 +1132,7 @@ def _spectral_fill_vector_batch(
     nn1 = np.maximum(1.0, (indxn * (indxn + 1)).astype(np.float64))
     ke_w = mw * (rsphere * rsphere) / nn1
     ke_w[indxn == 0] = 0.0
-    reg_mult = spectral_reg * (nn1 ** 2)
+    reg_mult = spectral_reg * (nn1**2)
     s2n = geom.south_to_north
     plane_size = geom.npoints
 
@@ -1123,7 +1142,9 @@ def _spectral_fill_vector_batch(
         term = np.real(np.conj(av) * bv) + np.real(np.conj(ad) * bd)
         return np.sum(ke_w[None, :] * term, axis=1)
 
-    def _solve_group(indices: np.ndarray, mask_slice: np.ndarray) -> list[dict[str, Any]]:
+    def _solve_group(
+        indices: np.ndarray, mask_slice: np.ndarray
+    ) -> list[dict[str, Any]]:
         n_miss = int(np.count_nonzero(mask_slice))
         valid = ~mask_slice
         grp_infos: list[dict[str, Any]] = []
@@ -1143,7 +1164,11 @@ def _spectral_fill_vector_batch(
                 )
             return grp_infos
 
-        gap_rad = _compute_gap_radius_fallback(mask_slice, geom.is_reduced) if return_info else 0
+        gap_rad = (
+            _compute_gap_radius_fallback(mask_slice, geom.is_reduced)
+            if return_info
+            else 0
+        )
         if n_miss == plane_size:
             u_c[indices] = initial_value
             v_c[indices] = initial_value
@@ -1241,7 +1266,10 @@ def _spectral_fill_vector_batch(
             rd[step_idx] -= alpha[:, None] * apd[valid_step]
 
             r_norm = np.sqrt(
-                np.maximum(_dot_vec(rv[step_idx], rd[step_idx], rv[step_idx], rd[step_idx]), 0.0)
+                np.maximum(
+                    _dot_vec(rv[step_idx], rd[step_idx], rv[step_idx], rd[step_idx]),
+                    0.0,
+                )
             )
             rel_step = r_norm / b_norm[step_idx]
             n_iters[step_idx] = it
@@ -1256,7 +1284,9 @@ def _spectral_fill_vector_batch(
                 zv_c = rv[cont_idx] * pinv[None, :]
                 zd_c = rd[cont_idx] * pinv[None, :]
                 rz_new = _dot_vec(rv[cont_idx], rd[cont_idx], zv_c, zd_c)
-                beta = np.where(rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0)
+                beta = np.where(
+                    rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0
+                )
                 pv[cont_idx] = zv_c + beta[:, None] * pv[cont_idx]
                 pd[cont_idx] = zd_c + beta[:, None] * pd[cont_idx]
                 zv[cont_idx] = zv_c
@@ -1304,7 +1334,7 @@ def _spectral_fill_vector_batch(
 
 def _uv_to_cartesian_batch(
     u_c: np.ndarray, v_c: np.ndarray, geom: _GridGeometry
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert tangent winds (u, v) to 3D Cartesian (Vx, Vy, Vz) on 2D grids."""
     lat_rad = (0.5 * math.pi) - geom.colat_rad
     sin_phi = np.sin(lat_rad)[:, None]
@@ -1323,7 +1353,7 @@ def _uv_to_cartesian_batch(
 
 def _cartesian_to_uv_batch(
     vx: np.ndarray, vy: np.ndarray, vz: np.ndarray, geom: _GridGeometry
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Project 3D Cartesian vectors back to spherical tangent winds (u, v)."""
     lat_rad = (0.5 * math.pi) - geom.colat_rad
     sin_phi = np.sin(lat_rad)[:, None]
@@ -1342,16 +1372,16 @@ def _cartesian_to_uv_batch(
 def _run_pde_or_poisson_scalar(
     work_c: np.ndarray,
     mask_c: np.ndarray,
-    shared_mask: Optional[np.ndarray],
+    shared_mask: np.ndarray | None,
     geom: _GridGeometry,
     *,
     method: str,
     init_mode: str,
     initial_value: float,
     tol_val: float,
-    max_iter_val: Optional[int],
-    relax_val: Optional[float],
-    length_scale_rad: Optional[float],
+    max_iter_val: int | None,
+    relax_val: float | None,
+    length_scale_rad: float | None,
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
@@ -1403,7 +1433,9 @@ def _run_pde_or_poisson_scalar(
                 scales[k] = 1.0
             else:
                 v64 = np.asarray(valid_vals, dtype=np.float64)
-                scales[k] = max(float(np.std(v64)), 1e-12 * float(np.max(np.abs(v64))), 1e-30)
+                scales[k] = max(
+                    float(np.std(v64)), 1e-12 * float(np.max(np.abs(v64))), 1e-30
+                )
             gap_radii[k] = (
                 shared_gap
                 if shared_gap is not None
@@ -1579,7 +1611,7 @@ def _run_pde_or_poisson_vector(
     u_c: np.ndarray,
     v_c: np.ndarray,
     mask_c: np.ndarray,
-    shared_mask: Optional[np.ndarray],
+    shared_mask: np.ndarray | None,
     geom: _GridGeometry,
     *,
     method: str,
@@ -1587,9 +1619,9 @@ def _run_pde_or_poisson_vector(
     init_mode: str,
     initial_value: float,
     tol_val: float,
-    max_iter_val: Optional[int],
-    relax_val: Optional[float],
-    length_scale_rad: Optional[float],
+    max_iter_val: int | None,
+    relax_val: float | None,
+    length_scale_rad: float | None,
     blend_alpha: float,
     blend_length: float,
 ) -> GridFillInfo:
@@ -1745,19 +1777,19 @@ class GridFillPlan:
         mask: ArrayLike,
         *,
         gridtype: str = "regular",
-        lat: Optional[FloatArray] = None,
-        pl: Optional[IntArray] = None,
+        lat: FloatArray | None = None,
+        pl: IntArray | None = None,
         rsphere: float = DEFAULT_EARTH_RADIUS,
         method: FillMethod = "auto",
         init: InitMode = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         layout: LayoutMode = "auto",
         lat_order: LatOrderMode = "auto",
@@ -1775,15 +1807,18 @@ class GridFillPlan:
         self.tol_val = _validate_tol(tol, req_method)
         self.max_iter_val = _validate_max_iter(max_iter, req_method)
         self.relax_val = _validate_relax(relax, req_method)
-        self.length_scale_rad, self.blend_alpha, self.blend_length, self.spectral_reg = (
-            _validate_pde_params(
-                req_method,
-                self.rsphere,
-                length_scale,
-                blend_alpha,
-                blend_length,
-                spectral_reg,
-            )
+        (
+            self.length_scale_rad,
+            self.blend_alpha,
+            self.blend_length,
+            self.spectral_reg,
+        ) = _validate_pde_params(
+            req_method,
+            self.rsphere,
+            length_scale,
+            blend_alpha,
+            blend_length,
+            spectral_reg,
         )
         self.layout = _validate_layout(layout)
         _validate_lat_order(lat_order)
@@ -1828,9 +1863,7 @@ class GridFillPlan:
         self._build_backend_plan()
         if req_method == "auto":
             known_rad = (
-                int(self._rust_plan.gap_radius)
-                if self._rust_plan is not None
-                else None
+                int(self._rust_plan.gap_radius) if self._rust_plan is not None else None
             )
             self.method = _resolve_auto_method(
                 None,
@@ -1869,7 +1902,9 @@ class GridFillPlan:
 
     def _prepare_scalar_work(
         self, data: FloatArray, inplace: bool, op_name: str
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], np.dtype, str, Tuple[int, ...], np.ndarray]:
+    ) -> tuple[
+        np.ndarray, np.ndarray | None, np.dtype, str, tuple[int, ...], np.ndarray
+    ]:
         raw, ma_mask, out_dtype = _extract_raw_and_ma_mask(
             data, inplace, self.precision, op_name
         )
@@ -1887,7 +1922,11 @@ class GridFillPlan:
                 op_name,
             )
 
-        if ma_mask is not None and not np.array_equal(ma_mask, self.mask) and ma_mask.shape == self.spatial_shape:
+        if (
+            ma_mask is not None
+            and not np.array_equal(ma_mask, self.mask)
+            and ma_mask.shape == self.spatial_shape
+        ):
             raise ValidationError("MaskedArray mask does not match GridFillPlan mask")
 
         work_c = _to_c_batch(
@@ -1912,10 +1951,10 @@ class GridFillPlan:
         *,
         inplace: bool = False,
         return_info: bool = False,
-    ) -> Union[FloatArray, Tuple[FloatArray, GridFillInfo]]:
+    ) -> FloatArray | tuple[FloatArray, GridFillInfo]:
         """Fill missing values in ``data`` using the precomputed plan."""
-        raw, _, out_dtype, resolved_layout, batch_shape, work_c = self._prepare_scalar_work(
-            data, inplace, "GridFillPlan.fill"
+        raw, _, out_dtype, resolved_layout, batch_shape, work_c = (
+            self._prepare_scalar_work(data, inplace, "GridFillPlan.fill")
         )
         nt = work_c.shape[0]
         if nt == 0:
@@ -2011,13 +2050,14 @@ class GridFillPlan:
         *,
         inplace: bool = False,
         return_info: bool = False,
-        vector_mode: Optional[VectorMode] = None,
-    ) -> Union[
-        Tuple[FloatArray, FloatArray],
-        Tuple[FloatArray, FloatArray, GridFillInfo],
-    ]:
+        vector_mode: VectorMode | None = None,
+    ) -> tuple[FloatArray, FloatArray] | tuple[FloatArray, FloatArray, GridFillInfo]:
         """Fill missing values in paired vector wind components ``(u, v)``."""
-        eff_vm = self.vector_mode if vector_mode is None else _validate_vector_mode(vector_mode)
+        eff_vm = (
+            self.vector_mode
+            if vector_mode is None
+            else _validate_vector_mode(vector_mode)
+        )
         if eff_vm == "auto":
             if self.method == "spectral":
                 eff_vm = "spectral"
@@ -2074,7 +2114,9 @@ class GridFillPlan:
         nt = u_c.shape[0]
         if nt > 0:
             valid = ~self.mask
-            if not (np.isfinite(u_c[:, valid]).all() and np.isfinite(v_c[:, valid]).all()):
+            if not (
+                np.isfinite(u_c[:, valid]).all() and np.isfinite(v_c[:, valid]).all()
+            ):
                 raise ValidationError(
                     "GridFillPlan.fill_uv encountered non-finite values outside the plan mask"
                 )
@@ -2182,32 +2224,32 @@ class GridFillPlan:
 def _gridfill_impl(
     data: FloatArray,
     *,
-    mask: Optional[ArrayLike] = None,
+    mask: ArrayLike | None = None,
     gridtype: str = "regular",
-    lat: Optional[FloatArray] = None,
-    pl: Optional[IntArray] = None,
+    lat: FloatArray | None = None,
+    pl: IntArray | None = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
     method: FillMethod = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
-    tol: Union[str, float] = "auto",
-    max_iter: Union[str, int] = "auto",
-    relax: Optional[float] = None,
-    length_scale: Optional[float] = None,
+    tol: str | float = "auto",
+    max_iter: str | int = "auto",
+    relax: float | None = None,
+    length_scale: float | None = None,
     blend_alpha: float = 0.5,
     blend_length: float = 0.05,
-    ntrunc: Optional[int] = None,
+    ntrunc: int | None = None,
     spectral_reg: float = 1e-6,
     layout: LayoutMode = "auto",
     lat_order: LatOrderMode = "auto",
     precision: PrecisionMode = "auto",
     inplace: bool = False,
     return_info: bool = False,
-    plan: Optional[GridFillPlan] = None,
+    plan: GridFillPlan | None = None,
     _core: Any = None,
-    _expected_spatial: Optional[Tuple[int, int]] = None,
+    _expected_spatial: tuple[int, int] | None = None,
     _for_transform: bool = False,
-) -> Union[FloatArray, Tuple[FloatArray, GridFillInfo]]:
+) -> FloatArray | tuple[FloatArray, GridFillInfo]:
     """Internal scalar gap-filling driver shared by standalone and instance methods."""
     if plan is not None:
         if not isinstance(plan, GridFillPlan):
@@ -2216,8 +2258,12 @@ def _gridfill_impl(
             )
         if mask is not None:
             m_check = np.asarray(mask, dtype=bool)
-            if m_check.shape != plan.mask.shape or not np.array_equal(m_check, plan.mask):
-                raise ValidationError("mask does not match the provided GridFillPlan mask")
+            if m_check.shape != plan.mask.shape or not np.array_equal(
+                m_check, plan.mask
+            ):
+                raise ValidationError(
+                    "mask does not match the provided GridFillPlan mask"
+                )
         return plan.fill(data, inplace=inplace, return_info=return_info)
 
     norm_method = _validate_method(method)
@@ -2248,7 +2294,7 @@ def _gridfill_impl(
         resolved_layout, batch_shape = _infer_reduced_layout_and_shape(
             raw, norm_layout, npoints, "gridfill"
         )
-        spatial_shape: Tuple[int, ...] = (npoints,)
+        spatial_shape: tuple[int, ...] = (npoints,)
     else:
         resolved_layout, nlat, nlon, batch_shape = _infer_2d_layout_and_shape(
             raw, norm_layout, lat, mask_preview, _expected_spatial, "gridfill"
@@ -2285,9 +2331,7 @@ def _gridfill_impl(
     )
 
     eff_method = (
-        _resolve_auto_method(
-            mask_c, shared_mask, geom, for_transform=_for_transform
-        )
+        _resolve_auto_method(mask_c, shared_mask, geom, for_transform=_for_transform)
         if norm_method == "auto"
         else norm_method
     )
@@ -2341,38 +2385,35 @@ def _gridfill_vector_impl(
     u: FloatArray,
     v: FloatArray,
     *,
-    mask: Optional[ArrayLike] = None,
-    mask_u: Optional[ArrayLike] = None,
-    mask_v: Optional[ArrayLike] = None,
+    mask: ArrayLike | None = None,
+    mask_u: ArrayLike | None = None,
+    mask_v: ArrayLike | None = None,
     gridtype: str = "regular",
-    lat: Optional[FloatArray] = None,
-    pl: Optional[IntArray] = None,
+    lat: FloatArray | None = None,
+    pl: IntArray | None = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
     method: FillMethod = "auto",
     vector_mode: VectorMode = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
-    tol: Union[str, float] = "auto",
-    max_iter: Union[str, int] = "auto",
-    relax: Optional[float] = None,
-    length_scale: Optional[float] = None,
+    tol: str | float = "auto",
+    max_iter: str | int = "auto",
+    relax: float | None = None,
+    length_scale: float | None = None,
     blend_alpha: float = 0.5,
     blend_length: float = 0.05,
-    ntrunc: Optional[int] = None,
+    ntrunc: int | None = None,
     spectral_reg: float = 1e-6,
     layout: LayoutMode = "auto",
     lat_order: LatOrderMode = "auto",
     precision: PrecisionMode = "auto",
     inplace: bool = False,
     return_info: bool = False,
-    plan: Optional[GridFillPlan] = None,
+    plan: GridFillPlan | None = None,
     _core: Any = None,
-    _expected_spatial: Optional[Tuple[int, int]] = None,
+    _expected_spatial: tuple[int, int] | None = None,
     _for_transform: bool = False,
-) -> Union[
-    Tuple[FloatArray, FloatArray],
-    Tuple[FloatArray, FloatArray, GridFillInfo],
-]:
+) -> tuple[FloatArray, FloatArray] | tuple[FloatArray, FloatArray, GridFillInfo]:
     """Internal vector gap-filling driver shared by standalone and instance methods."""
     if mask is not None and (mask_u is not None or mask_v is not None):
         raise ValidationError("Specify either 'mask' or 'mask_u'/'mask_v', not both")
@@ -2384,8 +2425,12 @@ def _gridfill_vector_impl(
             )
         if mask is not None:
             m_check = np.asarray(mask, dtype=bool)
-            if m_check.shape != plan.mask.shape or not np.array_equal(m_check, plan.mask):
-                raise ValidationError("mask does not match the provided GridFillPlan mask")
+            if m_check.shape != plan.mask.shape or not np.array_equal(
+                m_check, plan.mask
+            ):
+                raise ValidationError(
+                    "mask does not match the provided GridFillPlan mask"
+                )
         if mask_u is not None or mask_v is not None:
             raise ValidationError(
                 "mask_u/mask_v cannot be passed alongside a fixed GridFillPlan"
@@ -2430,7 +2475,9 @@ def _gridfill_vector_impl(
             f"inplace=True requires matching dtypes for u and v, got {u_raw.dtype} and {v_raw.dtype}"
         )
     shared_out_dtype = (
-        u_raw.dtype if inplace else _resolve_public_real_dtype(norm_precision, u_raw, v_raw)
+        u_raw.dtype
+        if inplace
+        else _resolve_public_real_dtype(norm_precision, u_raw, v_raw)
     )
 
     mask_preview = None
@@ -2449,7 +2496,7 @@ def _gridfill_vector_impl(
         resolved_layout, batch_shape = _infer_reduced_layout_and_shape(
             u_raw, norm_layout, npoints, "gridfill_vector"
         )
-        spatial_shape: Tuple[int, ...] = (npoints,)
+        spatial_shape: tuple[int, ...] = (npoints,)
     else:
         resolved_layout, nlat, nlon, batch_shape = _infer_2d_layout_and_shape(
             u_raw, norm_layout, lat, mask_preview, _expected_spatial, "gridfill_vector"
@@ -2506,7 +2553,7 @@ def _gridfill_vector_impl(
     union_mask_c = np.ascontiguousarray(mask_u_c | mask_v_c, dtype=bool)
     nt = u_c.shape[0]
     if nt == 0:
-        shared_mask: Optional[np.ndarray] = np.zeros(spatial_shape, dtype=bool)
+        shared_mask: np.ndarray | None = np.zeros(spatial_shape, dtype=bool)
     elif nt == 1:
         shared_mask = np.ascontiguousarray(union_mask_c[0], dtype=bool)
     else:
@@ -2581,29 +2628,29 @@ def _gridfill_vector_impl(
 def gridfill(
     data: FloatArray,
     *,
-    mask: Optional[ArrayLike] = None,
+    mask: ArrayLike | None = None,
     gridtype: str = "regular",
-    lat: Optional[FloatArray] = None,
-    pl: Optional[IntArray] = None,
+    lat: FloatArray | None = None,
+    pl: IntArray | None = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
     method: FillMethod = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
-    tol: Union[str, float] = "auto",
-    max_iter: Union[str, int] = "auto",
-    relax: Optional[float] = None,
-    length_scale: Optional[float] = None,
+    tol: str | float = "auto",
+    max_iter: str | int = "auto",
+    relax: float | None = None,
+    length_scale: float | None = None,
     blend_alpha: float = 0.5,
     blend_length: float = 0.05,
-    ntrunc: Optional[int] = None,
+    ntrunc: int | None = None,
     spectral_reg: float = 1e-6,
     layout: LayoutMode = "auto",
     lat_order: LatOrderMode = "auto",
     precision: PrecisionMode = "auto",
     inplace: bool = False,
     return_info: bool = False,
-    plan: Optional[GridFillPlan] = None,
-) -> Union[FloatArray, Tuple[FloatArray, GridFillInfo]]:
+    plan: GridFillPlan | None = None,
+) -> FloatArray | tuple[FloatArray, GridFillInfo]:
     """Fill missing values in global scalar fields on regular, Gaussian, or reduced Gaussian grids."""
     return _gridfill_impl(
         data,
@@ -2636,35 +2683,32 @@ def gridfill_vector(
     u: FloatArray,
     v: FloatArray,
     *,
-    mask: Optional[ArrayLike] = None,
-    mask_u: Optional[ArrayLike] = None,
-    mask_v: Optional[ArrayLike] = None,
+    mask: ArrayLike | None = None,
+    mask_u: ArrayLike | None = None,
+    mask_v: ArrayLike | None = None,
     gridtype: str = "regular",
-    lat: Optional[FloatArray] = None,
-    pl: Optional[IntArray] = None,
+    lat: FloatArray | None = None,
+    pl: IntArray | None = None,
     rsphere: float = DEFAULT_EARTH_RADIUS,
     method: FillMethod = "auto",
     vector_mode: VectorMode = "auto",
     init: InitMode = "zonal_mean",
     initial_value: float = 0.0,
-    tol: Union[str, float] = "auto",
-    max_iter: Union[str, int] = "auto",
-    relax: Optional[float] = None,
-    length_scale: Optional[float] = None,
+    tol: str | float = "auto",
+    max_iter: str | int = "auto",
+    relax: float | None = None,
+    length_scale: float | None = None,
     blend_alpha: float = 0.5,
     blend_length: float = 0.05,
-    ntrunc: Optional[int] = None,
+    ntrunc: int | None = None,
     spectral_reg: float = 1e-6,
     layout: LayoutMode = "auto",
     lat_order: LatOrderMode = "auto",
     precision: PrecisionMode = "auto",
     inplace: bool = False,
     return_info: bool = False,
-    plan: Optional[GridFillPlan] = None,
-) -> Union[
-    Tuple[FloatArray, FloatArray],
-    Tuple[FloatArray, FloatArray, GridFillInfo],
-]:
+    plan: GridFillPlan | None = None,
+) -> tuple[FloatArray, FloatArray] | tuple[FloatArray, FloatArray, GridFillInfo]:
     """Fill missing values in paired vector wind fields ``(u, v)`` on the sphere.
 
     Uses union mask ``mask_u | mask_v`` when component masks differ. With

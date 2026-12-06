@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Optional, Tuple, Union
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -71,9 +72,9 @@ class ReducedGaussianSpharmt:
         precision: str = "auto",
         layout: str = "auto",
         lat_order: str = "auto",
-        lat: Optional[FloatArray] = None,
+        lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         self.pl = self._validate_pl(pl)
         self.nlat = int(self.pl.size)
@@ -149,7 +150,7 @@ class ReducedGaussianSpharmt:
     def close(self) -> None:
         """Compatibility no-op for callers that manage transform lifetimes."""
 
-    def _validate_ntrunc(self, ntrunc: Optional[int]) -> int:
+    def _validate_ntrunc(self, ntrunc: int | None) -> int:
         if ntrunc is None:
             return self.nlat - 1
         ntrunc = int(ntrunc)
@@ -161,7 +162,7 @@ class ReducedGaussianSpharmt:
 
     def _resolve_grid_layout(
         self, data: np.ndarray, operation_name: str
-    ) -> Tuple[str, Tuple[int, ...]]:
+    ) -> tuple[str, tuple[int, ...]]:
         if data.ndim < 1:
             raise ValidationError(
                 f"{operation_name} needs at least a rank 1 packed array, "
@@ -212,14 +213,18 @@ class ReducedGaussianSpharmt:
         self,
         data: FloatArray,
         operation_name: str,
-        target_dtype: Optional[np.dtype] = None,
-    ) -> Tuple[str, int, FloatArray, Tuple[int, ...]]:
+        target_dtype: np.dtype | None = None,
+    ) -> tuple[str, int, FloatArray, tuple[int, ...]]:
         arr = data if type(data) is np.ndarray else np.asarray(data)
         resolved_layout, batch_shape = self._resolve_grid_layout(arr, operation_name)
         compute_dtype = (
             self._public_real_dtype(arr)
             if target_dtype is None
-            else (target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype))
+            else (
+                target_dtype
+                if type(target_dtype) is np.dtype
+                else np.dtype(target_dtype)
+            )
         )
         nt = 1 if not batch_shape else math.prod(batch_shape)
 
@@ -249,8 +254,8 @@ class ReducedGaussianSpharmt:
         self,
         data: ComplexArray,
         operation_name: str,
-        target_dtype: Optional[np.dtype] = None,
-    ) -> Tuple[str, int, int, ComplexArray, Tuple[int, ...]]:
+        target_dtype: np.dtype | None = None,
+    ) -> tuple[str, int, int, ComplexArray, tuple[int, ...]]:
         arr = data if type(data) is np.ndarray else np.asarray(data)
         if arr.ndim < 1:
             raise ValidationError(
@@ -267,7 +272,7 @@ class ReducedGaussianSpharmt:
 
     def _prepare_paired_grid_inputs(
         self, ugrid: FloatArray, vgrid: FloatArray, operation_name: str
-    ) -> Tuple[str, int, FloatArray, FloatArray, Tuple[int, ...]]:
+    ) -> tuple[str, int, FloatArray, FloatArray, tuple[int, ...]]:
         u_arr = ugrid if type(ugrid) is np.ndarray else np.asarray(ugrid)
         v_arr = vgrid if type(vgrid) is np.ndarray else np.asarray(vgrid)
         if u_arr.shape != v_arr.shape:
@@ -286,7 +291,7 @@ class ReducedGaussianSpharmt:
 
     def _prepare_paired_spectral_inputs(
         self, spec_a: ComplexArray, spec_b: ComplexArray, operation_name: str
-    ) -> Tuple[str, int, int, ComplexArray, ComplexArray, Tuple[int, ...]]:
+    ) -> tuple[str, int, int, ComplexArray, ComplexArray, tuple[int, ...]]:
         return _prepare_paired_spectral_2d(
             spec_a,
             spec_b,
@@ -299,8 +304,8 @@ class ReducedGaussianSpharmt:
         self,
         grid_2d: FloatArray,
         resolved_layout: str,
-        batch_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        batch_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> FloatArray:
         array = np.asarray(grid_2d)
         if output_dtype is not None and array.dtype != np.dtype(output_dtype):
@@ -315,8 +320,8 @@ class ReducedGaussianSpharmt:
         self,
         spec_2d: ComplexArray,
         resolved_layout: str,
-        batch_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        batch_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
         return _restore_spectral_nd(
             spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype
@@ -325,13 +330,13 @@ class ReducedGaussianSpharmt:
     # Legacy internal adapters used by Skyborn's ReducedVectorWind (expects (npoints, nt) <-> (nmdim, nt))
     def _validate_grid_data(
         self, data: FloatArray, operation_name: str
-    ) -> Tuple[int, FloatArray, Tuple[int, ...]]:
+    ) -> tuple[int, FloatArray, tuple[int, ...]]:
         _, nt, c_2d, batch_shape = self._prepare_grid_input(data, operation_name)
         return nt, c_2d, batch_shape
 
     def _validate_spectral_data(
         self, data: ComplexArray, operation_name: str
-    ) -> Tuple[int, int, ComplexArray, Tuple[int, ...]]:
+    ) -> tuple[int, int, ComplexArray, tuple[int, ...]]:
         _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(
             data, operation_name
         )
@@ -339,7 +344,7 @@ class ReducedGaussianSpharmt:
 
     def _validate_paired_grid_data(
         self, ugrid: FloatArray, vgrid: FloatArray, operation_name: str
-    ) -> Tuple[int, FloatArray, FloatArray, Tuple[int, ...]]:
+    ) -> tuple[int, FloatArray, FloatArray, tuple[int, ...]]:
         if np.shape(ugrid) != np.shape(vgrid):
             raise ValidationError("ugrid and vgrid must have the same shape")
         nt, u_norm, extra_shape = self._validate_grid_data(ugrid, operation_name)
@@ -350,7 +355,7 @@ class ReducedGaussianSpharmt:
 
     def _validate_paired_spectral_data(
         self, spec_a: ComplexArray, spec_b: ComplexArray, operation_name: str
-    ) -> Tuple[int, int, ComplexArray, ComplexArray, Tuple[int, ...]]:
+    ) -> tuple[int, int, ComplexArray, ComplexArray, tuple[int, ...]]:
         if np.shape(spec_a) != np.shape(spec_b):
             raise ValidationError("paired spectra must have the same shape")
         nt_a, ntrunc_a, a_norm, extra_shape = self._validate_spectral_data(
@@ -366,8 +371,8 @@ class ReducedGaussianSpharmt:
     def _restore_spectral_shape(
         self,
         dataspec: ComplexArray,
-        extra_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        extra_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
         arr = np.asarray(dataspec)
         if not extra_shape:
@@ -386,8 +391,8 @@ class ReducedGaussianSpharmt:
     def _restore_grid_shape(
         self,
         datagrid: FloatArray,
-        extra_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        extra_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> FloatArray:
         arr = np.asarray(datagrid)
         if not extra_shape:
@@ -406,7 +411,7 @@ class ReducedGaussianSpharmt:
     def _analyze_scalar(
         self,
         datagrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
     ) -> ComplexArray:
         ntrunc = self._validate_ntrunc(ntrunc)
@@ -424,7 +429,7 @@ class ReducedGaussianSpharmt:
     def _synthesize_scalar(
         self,
         dataspec: ComplexArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
     ) -> FloatArray:
         self._validate_ntrunc(ntrunc)
@@ -442,9 +447,9 @@ class ReducedGaussianSpharmt:
         self,
         dataspec_a: ComplexArray,
         dataspec_b: ComplexArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         self._validate_ntrunc(ntrunc)
         arr_a = np.asarray(dataspec_a)
         arr_b = np.asarray(dataspec_b)
@@ -463,9 +468,9 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
-    ) -> Tuple[ComplexArray, ComplexArray]:
+    ) -> tuple[ComplexArray, ComplexArray]:
         ntrunc = self._validate_ntrunc(ntrunc)
         u_arr = np.asarray(ugrid)
         v_arr = np.asarray(vgrid)
@@ -485,7 +490,7 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
     ) -> ComplexArray:
         ntrunc = self._validate_ntrunc(ntrunc)
@@ -507,7 +512,7 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
     ) -> ComplexArray:
         ntrunc = self._validate_ntrunc(ntrunc)
@@ -528,9 +533,9 @@ class ReducedGaussianSpharmt:
     def _synthesize_gradient(
         self,
         dataspec: ComplexArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         self._validate_ntrunc(ntrunc)
         arr = np.asarray(dataspec)
         c_2d = np.ascontiguousarray(arr if c_order else arr.T)
@@ -546,9 +551,9 @@ class ReducedGaussianSpharmt:
         self,
         dataspec_a: ComplexArray,
         dataspec_b: ComplexArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         c_order: bool = False,
-    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         self._validate_ntrunc(ntrunc)
         arr_a = np.asarray(dataspec_a)
         arr_b = np.asarray(dataspec_b)
@@ -563,9 +568,7 @@ class ReducedGaussianSpharmt:
         )
         return (au, av, bu, bv) if c_order else (au.T, av.T, bu.T, bv.T)
 
-    def _invlap(
-        self, dataspec: ComplexArray, c_order: bool = False
-    ) -> ComplexArray:
+    def _invlap(self, dataspec: ComplexArray, c_order: bool = False) -> ComplexArray:
         arr = np.asarray(dataspec)
         c_2d = np.ascontiguousarray(arr if c_order else arr.T)
         inv = _call_backend(
@@ -586,21 +589,21 @@ class ReducedGaussianSpharmt:
         self,
         data: FloatArray,
         *,
-        mask: Optional[Any] = None,
+        mask: Any | None = None,
         method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         inplace: bool = False,
         return_info: bool = False,
-        plan: Optional[Any] = None,
+        plan: Any | None = None,
         _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in a packed reduced Gaussian scalar field."""
@@ -638,24 +641,24 @@ class ReducedGaussianSpharmt:
         u: FloatArray,
         v: FloatArray,
         *,
-        mask: Optional[Any] = None,
-        mask_u: Optional[Any] = None,
-        mask_v: Optional[Any] = None,
+        mask: Any | None = None,
+        mask_u: Any | None = None,
+        mask_v: Any | None = None,
         method: str = "auto",
         vector_mode: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         inplace: bool = False,
         return_info: bool = False,
-        plan: Optional[Any] = None,
+        plan: Any | None = None,
         _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in packed reduced Gaussian vector winds ``(u, v)``."""
@@ -699,13 +702,13 @@ class ReducedGaussianSpharmt:
         method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         vector_mode: str = "auto",
     ) -> Any:
@@ -744,10 +747,10 @@ class ReducedGaussianSpharmt:
     def grdtospec(
         self,
         datagrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Analyze packed reduced Gaussian scalar data into `spharm` spectra."""
         datagrid = self._preprocess_scalar_missing(
@@ -800,15 +803,13 @@ class ReducedGaussianSpharmt:
 
     def _spectogrd_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         """Synthesize two scalar spectra together through one batched call."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "_spectogrd_pair")
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty = np.empty((0, self.npoints), dtype=rdtype)
             return (
                 self._restore_grid_output(empty, resolved_layout, batch_shape),
@@ -831,11 +832,11 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[ComplexArray, ComplexArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[ComplexArray, ComplexArray]:
         """Compute vorticity and divergence spectra from packed reduced-grid winds."""
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtdivspec", missing_policy, gridfill_kwargs
@@ -852,7 +853,9 @@ class ReducedGaussianSpharmt:
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
+                self._restore_spectral_output(
+                    empty.copy(), resolved_layout, batch_shape
+                ),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -872,10 +875,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute only vorticity spectral coefficients from packed winds."""
         ugrid, vgrid = self._preprocess_uv_missing(
@@ -908,10 +911,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute only divergence spectral coefficients from packed winds."""
         ugrid, vgrid = self._preprocess_uv_missing(
@@ -942,7 +945,7 @@ class ReducedGaussianSpharmt:
 
     def getuv(
         self, vrtspec: ComplexArray, divspec: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         """Synthesize packed reduced-grid winds from vorticity/divergence spectra."""
         resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(vrtspec, divspec, "getuv")
@@ -969,7 +972,7 @@ class ReducedGaussianSpharmt:
             self._restore_grid_output(v_2d, resolved_layout, batch_shape),
         )
 
-    def getgrad(self, chispec: ComplexArray) -> Tuple[FloatArray, FloatArray]:
+    def getgrad(self, chispec: ComplexArray) -> tuple[FloatArray, FloatArray]:
         """Compute the packed reduced-grid vector gradient of a scalar spectrum."""
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             chispec, "getgrad"
@@ -997,15 +1000,13 @@ class ReducedGaussianSpharmt:
 
     def getgrad_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute packed reduced-grid gradients for two scalar spectra at once."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty = np.empty((0, self.npoints), dtype=rdtype)
             return (
                 self._restore_grid_output(empty, resolved_layout, batch_shape),
@@ -1065,11 +1066,11 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int],
-        component: Optional[str],
+        ntrunc: int | None,
+        component: str | None,
         operation_name: str,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ):
         """Analyze winds and apply inverse Laplacian directly in 2D (nt, nmdim)."""
         ugrid, vgrid = self._preprocess_uv_missing(
@@ -1133,10 +1134,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute streamfunction spectral coefficients from packed winds."""
         resolved_layout, _, psi_2d, batch_shape = self._psichi_spec_2d(
@@ -1154,10 +1155,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute velocity-potential spectral coefficients from packed winds."""
         resolved_layout, _, chi_2d, batch_shape = self._psichi_spec_2d(
@@ -1175,11 +1176,11 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[ComplexArray, ComplexArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[ComplexArray, ComplexArray]:
         """Compute streamfunction and velocity-potential spectra from packed winds."""
         resolved_layout, _, (psi_2d, chi_2d), batch_shape = self._psichi_spec_2d(
             ugrid,
@@ -1199,10 +1200,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Compute streamfunction from packed winds without materializing chi."""
         resolved_layout, nt, psi_2d, batch_shape = self._psichi_spec_2d(
@@ -1235,10 +1236,10 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Compute velocity potential from packed winds without materializing psi."""
         resolved_layout, nt, chi_2d, batch_shape = self._psichi_spec_2d(
@@ -1271,11 +1272,11 @@ class ReducedGaussianSpharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[FloatArray, FloatArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
         """Compute streamfunction and velocity potential from packed winds."""
         resolved_layout, nt, (psi_2d, chi_2d), batch_shape = self._psichi_spec_2d(
             ugrid,
@@ -1312,8 +1313,8 @@ class ReducedGaussianSpharmt:
         datagrid: FloatArray,
         smooth: FloatArray,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply latitude-dependent spectral smoothing to a packed scalar field."""
         datagrid = self._preprocess_scalar_missing(
@@ -1363,9 +1364,9 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
         precision: str = "auto",
         layout: str = "c",
         lat_order: str = "auto",
-        lat: Optional[FloatArray] = None,
+        lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             pl=pl,
