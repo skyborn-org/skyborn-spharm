@@ -44,7 +44,8 @@ from __future__ import annotations
 
 import math
 import sys
-from typing import Any, Callable, Literal, Mapping, Optional, Tuple, Union
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 __all__ = [
     "Spharmt",
@@ -195,8 +196,8 @@ def _validate_missing_policy(missing_policy: str) -> str:
 
 
 def _validate_gridfill_kwargs(
-    gridfill_kwargs: Optional[Mapping[str, Any]],
-) -> Optional[dict[str, Any]]:
+    gridfill_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
     """Validate optional gridfill keyword mapping."""
     if gridfill_kwargs is None:
         return None
@@ -222,8 +223,8 @@ def _has_missing_or_nonfinite(data: Any) -> bool:
 
 
 def _merge_gridfill_kwargs(
-    instance_kwargs: Optional[dict[str, Any]],
-    call_kwargs: Optional[Mapping[str, Any]],
+    instance_kwargs: dict[str, Any] | None,
+    call_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Merge instance and per-call gridfill keyword arguments safely."""
     merged: dict[str, Any] = {}
@@ -250,8 +251,8 @@ def _gridfill_module():
 
 
 def _resolve_lat_order(
-    nlat: int, lat_order: str, lat: Optional[FloatArray]
-) -> Tuple[str, bool]:
+    nlat: int, lat_order: str, lat: FloatArray | None
+) -> tuple[str, bool]:
     """Validate optional latitude coordinates and resolve south-to-north flag."""
     normalized_order = _validate_lat_order(lat_order)
     if lat is None:
@@ -318,7 +319,7 @@ def _resolve_public_complex_dtype(precision: str, *arrays: np.ndarray) -> np.dty
 
 def _infer_ntrunc_from_spec_size(
     size: int, max_ntrunc: int, check_bounds: bool = True
-) -> Optional[int]:
+) -> int | None:
     """Infer triangular truncation ntrunc from a 1D spectral length, or None."""
     if size < 1:
         return None
@@ -332,7 +333,7 @@ def _infer_ntrunc_from_spec_size(
 
 def _resolve_spectral_layout(
     data: np.ndarray, layout: str, max_ntrunc: int, operation_name: str
-) -> Tuple[str, int, Tuple[int, ...]]:
+) -> tuple[str, int, tuple[int, ...]]:
     """Resolve spectral axis position ('c' vs 'legacy'), ntrunc, and batch shape."""
     if data.ndim < 1:
         raise ValidationError(
@@ -418,8 +419,8 @@ def _resolve_spectral_layout(
 def _restore_spectral_nd(
     spec_2d: ComplexArray,
     resolved_layout: str,
-    batch_shape: Tuple[int, ...],
-    output_dtype: Optional[np.dtype] = None,
+    batch_shape: tuple[int, ...],
+    output_dtype: np.dtype | None = None,
 ) -> ComplexArray:
     """Restore (nt, nmdim) spectral coefficients to caller's shape and dtype."""
     array = np.asarray(spec_2d)
@@ -438,8 +439,8 @@ def _prepare_spectral_2d(
     max_ntrunc: int,
     precision: str,
     operation_name: str,
-    target_dtype: Optional[np.dtype] = None,
-) -> Tuple[str, int, int, ComplexArray, Tuple[int, ...]]:
+    target_dtype: np.dtype | None = None,
+) -> tuple[str, int, int, ComplexArray, tuple[int, ...]]:
     """Validate and normalize spectral input to C-contiguous (nt, nmdim)."""
     arr = data if type(data) is np.ndarray else np.asarray(data)
     resolved_layout, ntrunc, batch_shape = _resolve_spectral_layout(
@@ -481,12 +482,12 @@ def _prepare_paired_spectral_2d(
     spec_a: ComplexArray,
     spec_b: ComplexArray,
     prepare_single: Callable[
-        [ComplexArray, str, Optional[np.dtype]],
-        Tuple[str, int, int, ComplexArray, Tuple[int, ...]],
+        [ComplexArray, str, np.dtype | None],
+        tuple[str, int, int, ComplexArray, tuple[int, ...]],
     ],
     precision: str,
     operation_name: str,
-) -> Tuple[str, int, int, ComplexArray, ComplexArray, Tuple[int, ...]]:
+) -> tuple[str, int, int, ComplexArray, ComplexArray, tuple[int, ...]]:
     """Validate and normalize paired spectra with shared compute dtype."""
     a_arr = spec_a if type(spec_a) is np.ndarray else np.asarray(spec_a)
     b_arr = spec_b if type(spec_b) is np.ndarray else np.asarray(spec_b)
@@ -510,7 +511,9 @@ def _prepare_paired_spectral_2d(
     return layout_a, nt_a, ntrunc_a, a_2d, b_2d, batch_a
 
 
-def _call_backend(func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any) -> Any:
+def _call_backend(
+    func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any
+) -> Any:
     """Invoke a Rust backend function, wrapping unexpected errors as SpheremackError."""
     try:
         return func(*args, **kwargs)
@@ -546,9 +549,9 @@ class Spharmt:
         precision: PrecisionMode = "auto",
         layout: LayoutMode = "auto",
         lat_order: LatOrderMode = "auto",
-        lat: Optional[FloatArray] = None,
+        lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         """
         Create a Spharmt class instance.
@@ -642,7 +645,9 @@ class Spharmt:
 
     def _public_complex_dtype(self, *arrays: np.ndarray) -> np.dtype:
         """Resolve the public complex output dtype for this instance."""
-        return _resolve_public_complex_dtype(getattr(self, "precision", "auto"), *arrays)
+        return _resolve_public_complex_dtype(
+            getattr(self, "precision", "auto"), *arrays
+        )
 
     def __setattr__(self, key: str, val: Any) -> None:
         """Prevent modification of read-only instance variables."""
@@ -665,7 +670,7 @@ class Spharmt:
 
     def _resolve_grid_layout(
         self, data: np.ndarray, operation_name: str
-    ) -> Tuple[str, Tuple[int, ...]]:
+    ) -> tuple[str, tuple[int, ...]]:
         """Validate grid rank/dimensions and resolve 'c' vs 'legacy' layout."""
         if data.ndim < 2:
             raise ValidationError(
@@ -718,15 +723,19 @@ class Spharmt:
         self,
         data: FloatArray,
         operation_name: str,
-        target_dtype: Optional[np.dtype] = None,
-    ) -> Tuple[str, int, FloatArray, Tuple[int, ...]]:
+        target_dtype: np.dtype | None = None,
+    ) -> tuple[str, int, FloatArray, tuple[int, ...]]:
         """Normalize grid input to C-contiguous (nt, nlat, nlon) without extra copies."""
         arr = data if type(data) is np.ndarray else np.asarray(data)
         resolved_layout, batch_shape = self._resolve_grid_layout(arr, operation_name)
         compute_dtype = (
             self._public_real_dtype(arr)
             if target_dtype is None
-            else (target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype))
+            else (
+                target_dtype
+                if type(target_dtype) is np.dtype
+                else np.dtype(target_dtype)
+            )
         )
         nt = 1 if not batch_shape else math.prod(batch_shape)
 
@@ -748,8 +757,8 @@ class Spharmt:
         self,
         data: ComplexArray,
         operation_name: str,
-        target_dtype: Optional[np.dtype] = None,
-    ) -> Tuple[str, int, int, ComplexArray, Tuple[int, ...]]:
+        target_dtype: np.dtype | None = None,
+    ) -> tuple[str, int, int, ComplexArray, tuple[int, ...]]:
         """Normalize spectral input to C-contiguous (nt, nmdim)."""
         return _prepare_spectral_2d(
             data,
@@ -762,7 +771,7 @@ class Spharmt:
 
     def _prepare_paired_grid_inputs(
         self, ugrid: FloatArray, vgrid: FloatArray, operation_name: str
-    ) -> Tuple[str, int, FloatArray, FloatArray, Tuple[int, ...]]:
+    ) -> tuple[str, int, FloatArray, FloatArray, tuple[int, ...]]:
         """Validate and normalize a pair of grid arrays with shared compute dtype."""
         u_arr = ugrid if type(ugrid) is np.ndarray else np.asarray(ugrid)
         v_arr = vgrid if type(vgrid) is np.ndarray else np.asarray(vgrid)
@@ -782,7 +791,7 @@ class Spharmt:
 
     def _prepare_paired_spectral_inputs(
         self, spec_a: ComplexArray, spec_b: ComplexArray, operation_name: str
-    ) -> Tuple[str, int, int, ComplexArray, ComplexArray, Tuple[int, ...]]:
+    ) -> tuple[str, int, int, ComplexArray, ComplexArray, tuple[int, ...]]:
         """Validate and normalize a pair of spectral arrays with shared compute dtype."""
         return _prepare_paired_spectral_2d(
             spec_a,
@@ -796,8 +805,8 @@ class Spharmt:
         self,
         grid_3d: FloatArray,
         resolved_layout: str,
-        batch_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        batch_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> FloatArray:
         """Restore (nt, nlat, nlon) Rust output to caller's shape and dtype."""
         array = np.asarray(grid_3d)
@@ -813,15 +822,15 @@ class Spharmt:
         self,
         spec_2d: ComplexArray,
         resolved_layout: str,
-        batch_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        batch_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
         """Restore (nt, nmdim) Rust output to caller's shape and dtype."""
         return _restore_spectral_nd(
             spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype
         )
 
-    def _validate_ntrunc(self, ntrunc: Optional[int], max_allowed: int) -> int:
+    def _validate_ntrunc(self, ntrunc: int | None, max_allowed: int) -> int:
         """Validate and return appropriate ntrunc value."""
         if ntrunc is None:
             return self.nlat - 1
@@ -835,14 +844,14 @@ class Spharmt:
     # Legacy internal validation/restoration compatibility helpers
     def _validate_grid_data(
         self, data: FloatArray, operation_name: str
-    ) -> Tuple[int, FloatArray, Tuple[int, ...]]:
+    ) -> tuple[int, FloatArray, tuple[int, ...]]:
         """Validate grid data and return flattened C-order (nt, nlat, nlon) array."""
         _, nt, c_3d, batch_shape = self._prepare_grid_input(data, operation_name)
         return nt, c_3d, batch_shape
 
     def _validate_spectral_data(
         self, data: ComplexArray, operation_name: str
-    ) -> Tuple[int, int, ComplexArray, Tuple[int, ...]]:
+    ) -> tuple[int, int, ComplexArray, tuple[int, ...]]:
         """Validate spectral data and return flattened C-order (nt, nmdim) array."""
         _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(
             data, operation_name
@@ -852,8 +861,8 @@ class Spharmt:
     def _restore_grid_shape(
         self,
         datagrid: FloatArray,
-        extra_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        extra_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> FloatArray:
         """Restore flattened grid fields according to instance layout."""
         mode = "c" if getattr(self, "layout", "auto") == "c" else "legacy"
@@ -862,8 +871,8 @@ class Spharmt:
     def _restore_spectral_shape(
         self,
         dataspec: ComplexArray,
-        extra_shape: Tuple[int, ...],
-        output_dtype: Optional[np.dtype] = None,
+        extra_shape: tuple[int, ...],
+        output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
         """Restore flattened spectral fields according to instance layout."""
         mode = "c" if getattr(self, "layout", "auto") == "c" else "legacy"
@@ -871,7 +880,7 @@ class Spharmt:
 
     def _spectogrd_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         """Synthesize two scalar spectra together through one batched call."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "_spectogrd_pair")
@@ -883,7 +892,9 @@ class Spharmt:
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=real_dtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         stacked = np.concatenate((a_2d, b_2d), axis=0)
@@ -931,9 +942,7 @@ class Spharmt:
         self, dataspec: ComplexArray, operation_name: str = "_lapspec"
     ) -> ComplexArray:
         """Apply the forward Laplacian to a scalar spectrum and preserve shape."""
-        return self._apply_lap_operator(
-            dataspec, _spharm_rs.lap, "lap", operation_name
-        )
+        return self._apply_lap_operator(dataspec, _spharm_rs.lap, "lap", operation_name)
 
     def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
         """Apply the inverse spherical Laplacian to spectral coefficients."""
@@ -955,8 +964,8 @@ class Spharmt:
         self,
         datagrid: FloatArray,
         operation_name: str,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply instance/per-call missing_policy to scalar grid data."""
         policy = (
@@ -987,9 +996,9 @@ class Spharmt:
         ugrid: FloatArray,
         vgrid: FloatArray,
         operation_name: str,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[FloatArray, FloatArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
         """Apply instance/per-call missing_policy to paired vector winds."""
         policy = (
             getattr(self, "missing_policy", "ignore")
@@ -1027,21 +1036,21 @@ class Spharmt:
         self,
         data: FloatArray,
         *,
-        mask: Optional[Any] = None,
+        mask: Any | None = None,
         method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         inplace: bool = False,
         return_info: bool = False,
-        plan: Optional[Any] = None,
+        plan: Any | None = None,
         _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in a scalar field on this transform's grid."""
@@ -1079,24 +1088,24 @@ class Spharmt:
         u: FloatArray,
         v: FloatArray,
         *,
-        mask: Optional[Any] = None,
-        mask_u: Optional[Any] = None,
-        mask_v: Optional[Any] = None,
+        mask: Any | None = None,
+        mask_u: Any | None = None,
+        mask_v: Any | None = None,
         method: str = "auto",
         vector_mode: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         inplace: bool = False,
         return_info: bool = False,
-        plan: Optional[Any] = None,
+        plan: Any | None = None,
         _for_transform: bool = False,
     ) -> Any:
         """Fill missing values in paired vector winds ``(u, v)`` on this transform's grid."""
@@ -1140,13 +1149,13 @@ class Spharmt:
         method: str = "auto",
         init: str = "zonal_mean",
         initial_value: float = 0.0,
-        tol: Union[str, float] = "auto",
-        max_iter: Union[str, int] = "auto",
-        relax: Optional[float] = None,
-        length_scale: Optional[float] = None,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
         blend_alpha: float = 0.5,
         blend_length: float = 0.05,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         spectral_reg: float = 1e-6,
         vector_mode: str = "auto",
     ) -> Any:
@@ -1182,7 +1191,7 @@ class Spharmt:
 
     def _getuv_spec_component(
         self, dataspec: ComplexArray, component: str, operation_name: str
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         """Synthesize wind from a single vorticity or divergence spectral field."""
         if component not in ("div", "vrt"):
             raise ValidationError(
@@ -1199,7 +1208,9 @@ class Spharmt:
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=real_dtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         zeros = np.zeros_like(spec_2d)
@@ -1226,21 +1237,25 @@ class Spharmt:
 
     def getgrad_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute vector gradients for two scalar spectra in one pass."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         au, av, bu, bv = _call_backend(
@@ -1260,10 +1275,10 @@ class Spharmt:
     def grdtospec(
         self,
         datagrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """
         Grid to spectral transform (spherical harmonic analysis).
@@ -1337,11 +1352,11 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[ComplexArray, ComplexArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[ComplexArray, ComplexArray]:
         """Compute spectral coefficients of vorticity and divergence from vector wind."""
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtdivspec", missing_policy, gridfill_kwargs
@@ -1358,7 +1373,9 @@ class Spharmt:
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
+                self._restore_spectral_output(
+                    empty.copy(), resolved_layout, batch_shape
+                ),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -1378,10 +1395,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute only vorticity spectral coefficients from vector wind."""
         ugrid, vgrid = self._preprocess_uv_missing(
@@ -1414,10 +1431,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute only divergence spectral coefficients from vector wind."""
         ugrid, vgrid = self._preprocess_uv_missing(
@@ -1448,7 +1465,7 @@ class Spharmt:
 
     def getuv(
         self, vrtspec: ComplexArray, divspec: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray]:
         """Compute vector wind from spectral coefficients of vorticity and divergence."""
         if np.shape(vrtspec) != np.shape(divspec):
             raise ValidationError("vrtspec and divspec must have the same shape")
@@ -1462,7 +1479,9 @@ class Spharmt:
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         u_3d, v_3d = _call_backend(
@@ -1479,21 +1498,25 @@ class Spharmt:
 
     def getgrad_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute vector gradients for two scalar spectra in one pass."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         au, av, bu, bv = _call_backend(
@@ -1514,11 +1537,11 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int],
+        ntrunc: int | None,
         component: str,
         operation_name: str,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Compute one streamfunction or velocity-potential grid component."""
         if component not in ("psi", "chi"):
@@ -1551,11 +1574,11 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int],
+        ntrunc: int | None,
         component: str,
         operation_name: str,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute one streamfunction or velocity-potential spectrum."""
         if component not in ("psi", "chi"):
@@ -1591,10 +1614,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute streamfunction spectral coefficients without gridding."""
         if missing_policy is None and gridfill_kwargs is None:
@@ -1615,10 +1638,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> ComplexArray:
         """Compute velocity-potential spectral coefficients without gridding."""
         if missing_policy is None and gridfill_kwargs is None:
@@ -1639,11 +1662,11 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[ComplexArray, ComplexArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[ComplexArray, ComplexArray]:
         """Compute streamfunction and velocity-potential spectra."""
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getpsichispec", missing_policy, gridfill_kwargs
@@ -1671,7 +1694,9 @@ class Spharmt:
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
+                self._restore_spectral_output(
+                    empty.copy(), resolved_layout, batch_shape
+                ),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -1697,10 +1722,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Compute streamfunction from vector wind without materializing chi."""
         if missing_policy is None and gridfill_kwargs is None:
@@ -1721,10 +1746,10 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Compute velocity potential from vector wind without materializing psi."""
         if missing_policy is None and gridfill_kwargs is None:
@@ -1745,11 +1770,11 @@ class Spharmt:
         self,
         ugrid: FloatArray,
         vgrid: FloatArray,
-        ntrunc: Optional[int] = None,
+        ntrunc: int | None = None,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
-    ) -> Tuple[FloatArray, FloatArray]:
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
         """Compute streamfunction and velocity potential from vector wind."""
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getpsichi", missing_policy, gridfill_kwargs
@@ -1778,7 +1803,7 @@ class Spharmt:
             self._restore_grid_output(chi_3d, resolved_layout, batch_shape),
         )
 
-    def getgrad(self, chispec: ComplexArray) -> Tuple[FloatArray, FloatArray]:
+    def getgrad(self, chispec: ComplexArray) -> tuple[FloatArray, FloatArray]:
         """Compute vector gradient from spectral coefficients."""
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             chispec, "getgrad"
@@ -1790,7 +1815,9 @@ class Spharmt:
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         u_3d, v_3d = _call_backend(
@@ -1806,21 +1833,25 @@ class Spharmt:
 
     def getgrad_pair(
         self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> Tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute vector gradients for two scalar spectra in one pass."""
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
-                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
+                self._restore_grid_output(
+                    empty_3d.copy(), resolved_layout, batch_shape
+                ),
             )
 
         au, av, bu, bv = _call_backend(
@@ -1842,8 +1873,8 @@ class Spharmt:
         datagrid: FloatArray,
         smooth: FloatArray,
         *,
-        missing_policy: Optional[MissingPolicy] = None,
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply isotropic spectral smoothing to grid data."""
         datagrid = self._preprocess_scalar_missing(
@@ -1896,9 +1927,9 @@ class SpharmTransform(Spharmt):
         precision: PrecisionMode = "auto",
         layout: LayoutMode = "c",
         lat_order: LatOrderMode = "auto",
-        lat: Optional[FloatArray] = None,
+        lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
-        gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             nlon=nlon,
@@ -1922,11 +1953,11 @@ def regrid(
     grdin: Spharmt,
     grdout: Spharmt,
     datagrid: FloatArray,
-    ntrunc: Optional[int] = None,
-    smooth: Optional[FloatArray] = None,
+    ntrunc: int | None = None,
+    smooth: FloatArray | None = None,
     *,
-    missing_policy: Optional[MissingPolicy] = None,
-    gridfill_kwargs: Optional[Mapping[str, Any]] = None,
+    missing_policy: MissingPolicy | None = None,
+    gridfill_kwargs: Mapping[str, Any] | None = None,
 ) -> FloatArray:
     """Regrid data using spectral interpolation with optional smoothing and truncation."""
     datagrid_arr = np.asarray(datagrid)
@@ -1984,7 +2015,9 @@ def _apply_standalone_lap_like(
     try:
         rsphere_val = float(rsphere)
     except (TypeError, ValueError) as exc:
-        raise ValidationError(f"rsphere must be a positive number, got {rsphere!r}") from exc
+        raise ValidationError(
+            f"rsphere must be a positive number, got {rsphere!r}"
+        ) from exc
     if not math.isfinite(rsphere_val) or rsphere_val <= 0.0:
         raise ValidationError(f"rsphere must be positive, got {rsphere}")
 
@@ -2017,9 +2050,7 @@ def lap(
     Supports 1D ``(nmdim,)``, C-order ``(..., nmdim)``, and legacy ``(nmdim, ...)``
     arrays while preserving ``complex64``/``complex128`` precision and input layout.
     """
-    return _apply_standalone_lap_like(
-        dataspec, rsphere, layout, _spharm_rs.lap, "lap"
-    )
+    return _apply_standalone_lap_like(dataspec, rsphere, layout, _spharm_rs.lap, "lap")
 
 
 def invlap(
@@ -2038,7 +2069,7 @@ def invlap(
     )
 
 
-def gaussian_lats_wts(nlat: int) -> Tuple[FloatArray, FloatArray]:
+def gaussian_lats_wts(nlat: int) -> tuple[FloatArray, FloatArray]:
     """Compute Gaussian latitudes (degrees north, N2S) and quadrature weights."""
     try:
         lats, wts = _spharm_rs.gaussian_lats_wts(int(nlat))
@@ -2047,7 +2078,7 @@ def gaussian_lats_wts(nlat: int) -> Tuple[FloatArray, FloatArray]:
     return np.asarray(lats, dtype=np.float64), np.asarray(wts, dtype=np.float64)
 
 
-def getspecindx(ntrunc: int) -> Tuple[IntArray, IntArray]:
+def getspecindx(ntrunc: int) -> tuple[IntArray, IntArray]:
     """Compute indices of zonal wavenumber and degree for spherical harmonic coefficients."""
     if ntrunc < 0:
         raise ValidationError(f"ntrunc must be non-negative, got {ntrunc}")
@@ -2065,7 +2096,7 @@ def getspecindx(ntrunc: int) -> Tuple[IntArray, IntArray]:
     return indxm, indxn
 
 
-def getgeodesicpts(m: int) -> Tuple[FloatArray, FloatArray]:
+def getgeodesicpts(m: int) -> tuple[FloatArray, FloatArray]:
     """Compute lat/lon values (degrees) for icosahedral geodesic points."""
     if m < 2:
         raise ValidationError(f"m must be >= 2, got {m}")
@@ -2094,7 +2125,7 @@ def legendre(lat: float, ntrunc: int) -> FloatArray:
 
 def specintrp(
     lon: float, dataspec: ComplexArray, legfuncs: FloatArray
-) -> Union[float, complex]:
+) -> float | complex:
     """Spectral interpolation to arbitrary point on sphere."""
     spec_arr = np.asarray(dataspec)
     leg_arr = np.asarray(legfuncs)

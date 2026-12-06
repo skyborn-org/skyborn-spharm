@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       full_matrix:
-        description: "Build full cp39-cp315 matrix (otherwise cp312 smoke test)"
+        description: "Build full cp310-cp315 matrix (otherwise cp312 smoke test)"
         type: boolean
         default: false
   release:
@@ -69,7 +69,7 @@ jobs:
               /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
               /opt/python/cp312-cp312/bin/maturin --version
               if [ "$FULL_MATRIX" = "true" ]; then
-                TAGS="cp39-cp39 cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
+                TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
               else
                 TAGS="cp312-cp312"
               fi
@@ -128,12 +128,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Setup Python 3.9-3.15 (Full matrix)
+      - name: Setup Python 3.10-3.15 (Full matrix)
         if: ${{ env.FULL_MATRIX == 'true' }}
         uses: actions/setup-python@v6
         with:
           python-version: |
-            3.9
             3.10
             3.11
             3.12
@@ -147,7 +146,7 @@ jobs:
         run: |
           shopt -s nullglob
           if [ "${{ env.FULL_MATRIX }}" = "true" ]; then
-            VERS="3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+            VERS="3.10 3.11 3.12 3.13 3.14 3.15"
           else
             VERS="3.12"
           fi
@@ -230,12 +229,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Setup Python 3.9-3.15 (Full matrix)
+      - name: Setup Python 3.10-3.15 (Full matrix)
         if: ${{ env.FULL_MATRIX == 'true' }}
         uses: actions/setup-python@v6
         with:
           python-version: |
-            3.9
             3.10
             3.11
             3.12
@@ -247,7 +245,7 @@ jobs:
         id: py
         shell: pwsh
         run: |
-          $vers = if ($env:FULL_MATRIX -eq 'true') { @('3.9','3.10','3.11','3.12','3.13','3.14','3.15') } else { @('3.12') }
+          $vers = if ($env:FULL_MATRIX -eq 'true') { @('3.10','3.11','3.12','3.13','3.14','3.15') } else { @('3.12') }
           $list = @()
           foreach ($v in $vers) {
             $p = (Get-ChildItem "$env:RUNNER_TOOL_CACHE\Python\$v.*\x64\python.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName

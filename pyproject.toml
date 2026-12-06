@@ -10,7 +10,7 @@ readme = "README.md"
 authors = [{ name = "Qianye Su", email = "suqianye2000@gmail.com" }]
 license = "BSD-3-Clause"
 license-files = ["LICENSE", "LICENSE.spherepack"]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = [
     "atmospheric-science",
     "meteorology",
@@ -24,7 +24,6 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Atmospheric Science",
     "Topic :: Scientific/Engineering :: Physics",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -62,7 +61,7 @@ exclude = ["assets/**", "fortran_ref/**", "tests/_fortran_ref/**", "rust/target/
 
 [tool.black]
 line-length = 88
-target-version = ["py39", "py310", "py311", "py312", "py313", "py314"]
+target-version = ["py310", "py311", "py312", "py313", "py314"]
 
 [tool.isort]
 profile = "black"
