@@ -38,7 +38,11 @@
 //!   `zfin1`/`zvin1`/`zwin1`.
 //! - Rows are stored `[n * imid + i]` (C order) rather than Fortran `z(imid, nlat, 3)`.
 
+use rayon::prelude::*;
+
 use crate::legendre::dnlfk;
+
+const REGULAR_STRIP_SIZE: usize = 16;
 
 /// Fourier coefficients `cv[0..ncv]` of $\bar V_n^m(\theta)$ from those of $\bar P_n^m$.
 ///
@@ -810,6 +814,7 @@ fn dzwt(nlat: usize, m: usize, n: usize, th: f64, czw: &[f64]) -> f64 {
 /// Difference from Fortran: the `a`, `b`, `c` coefficients are computed in the loop (Fortran
 /// stores them in `abc` at index `((m-2)*(nlat+nlat-m-1))/2 + n + 1`); a ring of three `m`-slices
 /// replaces `i1`, `i2`, `i3`; the `Z` rows are streamed instead of stored in `wzfin`.
+#[cfg(test)]
 pub(crate) fn compute_regular_scalar_z<F>(
     nlat: usize,
     mmax: usize,
@@ -923,6 +928,7 @@ pub(crate) fn compute_regular_scalar_z<F>(
 ///
 /// Difference from Fortran: as for `compute_regular_scalar_z`; additionally the W rows for
 /// `m = 0` are emitted as explicit zeros (Fortran `zwin1` never stores them).
+#[cfg(test)]
 pub(crate) fn compute_regular_vector_zw<FV, FW>(
     nlat: usize,
     mmax: usize,
@@ -1099,5 +1105,462 @@ pub(crate) fn compute_regular_vector_zw<FV, FW>(
             }
             emit_w(m, n, &ring[cur + n * imid..cur + (n + 1) * imid]);
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegularKind {
+    ScalarZ,
+    VectorZv,
+    VectorZw,
+}
+
+struct StripRecurrenceState {
+    i0: usize,
+    i1: usize,
+    len: usize,
+    ring: [Vec<f64>; 3],
+    out: Vec<f64>,
+}
+
+impl StripRecurrenceState {
+    fn new(i0: usize, i1: usize, n_stride: usize, win_m: usize) -> Self {
+        let len = i1 - i0;
+        let slice_len = n_stride * len;
+        Self {
+            i0,
+            i1,
+            len,
+            ring: [
+                vec![0.0_f64; slice_len],
+                vec![0.0_f64; slice_len],
+                vec![0.0_f64; slice_len],
+            ],
+            out: vec![0.0_f64; win_m * slice_len],
+        }
+    }
+
+    #[inline]
+    fn load_seed_m(&mut self, slot: usize, seed_m: &[f64], m: usize, max_n: usize, imid: usize) {
+        let len = self.len;
+        let dst_slice = &mut self.ring[slot];
+        for n in m..=max_n {
+            let src = &seed_m[n * imid + self.i0..n * imid + self.i1];
+            let dst = &mut dst_slice[n * len..(n + 1) * len];
+            dst.copy_from_slice(src);
+        }
+    }
+
+    #[inline]
+    fn split_ring(&mut self, m: usize) -> (&[f64], &mut [f64]) {
+        let [s0, s1, s2] = &mut self.ring;
+        match m % 3 {
+            0 => (&*s1, &mut *s0),
+            1 => (&*s2, &mut *s1),
+            _ => (&*s0, &mut *s2),
+        }
+    }
+
+    #[inline]
+    fn copy_cur_to_out(&mut self, m_local: usize, m: usize, max_n: usize) {
+        let n_stride = max_n + 1;
+        let len = self.len;
+        let cur_idx = m % 3;
+        let start = m * len;
+        let end = n_stride * len;
+        let out_start = (m_local * n_stride + m) * len;
+        let out_end = (m_local * n_stride + n_stride) * len;
+        self.out[out_start..out_end].copy_from_slice(&self.ring[cur_idx][start..end]);
+    }
+
+    #[inline(never)]
+    fn advance_m(&mut self, kind: RegularKind, m: usize, max_n: usize) {
+        let len = self.len;
+        let fm = m as f64;
+        let tm = fm + fm;
+        let tph = match kind {
+            RegularKind::VectorZw => fm / (fm - 2.0),
+            RegularKind::ScalarZ | RegularKind::VectorZv => 1.0,
+        };
+        let (m2, cur) = self.split_ring(m);
+
+        // n = m
+        {
+            let temp = tm * (tm - 1.0);
+            let tpn = match kind {
+                RegularKind::ScalarZ => 1.0,
+                RegularKind::VectorZv | RegularKind::VectorZw => {
+                    (fm - 2.0) * (fm - 1.0) / (fm * (fm + 1.0))
+                }
+            };
+            let a = tph * (tpn * (tm + 1.0) * (tm - 2.0) / temp).sqrt();
+            let c = tph * (2.0 / temp).sqrt();
+            let dst = &mut cur[m * len..(m + 1) * len];
+            let s_mm2 = &m2[(m - 2) * len..(m - 1) * len];
+            let s_m = &m2[m * len..(m + 1) * len];
+            for k in 0..len {
+                dst[k] = a * s_mm2[k] - c * s_m[k];
+            }
+        }
+
+        // n = m + 1
+        if m + 1 <= max_n {
+            let temp = tm * (tm + 1.0);
+            let tpn = match kind {
+                RegularKind::ScalarZ => 1.0,
+                RegularKind::VectorZv | RegularKind::VectorZw => {
+                    (fm - 1.0) * fm / ((fm + 1.0) * (fm + 2.0))
+                }
+            };
+            let a = tph * (tpn * (tm + 3.0) * (tm - 2.0) / temp).sqrt();
+            let c = tph * (6.0 / temp).sqrt();
+            let dst = &mut cur[(m + 1) * len..(m + 2) * len];
+            let s_mm1 = &m2[(m - 1) * len..m * len];
+            let s_mp1 = &m2[(m + 1) * len..(m + 2) * len];
+            for k in 0..len {
+                dst[k] = a * s_mm1[k] - c * s_mp1[k];
+            }
+        }
+
+        // n = m + 2 ..= max_n
+        for n in (m + 2)..=max_n {
+            let fn_ = n as f64;
+            let tn = fn_ + fn_;
+            let cn = (tn + 1.0) / (tn - 3.0);
+            let tpn = match kind {
+                RegularKind::ScalarZ => 1.0,
+                RegularKind::VectorZv | RegularKind::VectorZw => {
+                    (fn_ - 2.0) * (fn_ - 1.0) / (fn_ * (fn_ + 1.0))
+                }
+            };
+            let fnpm = fn_ + fm;
+            let fnmm = fn_ - fm;
+            let temp = fnpm * (fnpm - 1.0);
+            let a = tph * (tpn * cn * (fnpm - 3.0) * (fnpm - 2.0) / temp).sqrt();
+            let b = (tpn * cn * fnmm * (fnmm - 1.0) / temp).sqrt();
+            let c = tph * ((fnmm + 1.0) * (fnmm + 2.0) / temp).sqrt();
+
+            let (lo, hi) = cur.split_at_mut(n * len);
+            let dst = &mut hi[..len];
+            let cur_nm2 = &lo[(n - 2) * len..(n - 1) * len];
+            let m2_nm2 = &m2[(n - 2) * len..(n - 1) * len];
+            let m2_n = &m2[n * len..(n + 1) * len];
+            for k in 0..len {
+                dst[k] = a * m2_nm2[k] + b * cur_nm2[k] - c * m2_n[k];
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn gather_window_parallel(
+    states: &[StripRecurrenceState],
+    m_start: usize,
+    cur_win: usize,
+    n_stride: usize,
+    imid: usize,
+    win_buf: &mut [f64],
+) {
+    win_buf[..cur_win * n_stride * imid]
+        .par_chunks_exact_mut(imid)
+        .enumerate()
+        .for_each(|(idx, dst_row)| {
+            let m_local = idx / n_stride;
+            let n = idx % n_stride;
+            let m = m_start + m_local;
+            if n < m {
+                dst_row.fill(0.0);
+                return;
+            }
+            let row_off = m_local * n_stride + n;
+            for st in states {
+                let src = &st.out[row_off * st.len..(row_off + 1) * st.len];
+                dst_row[st.i0..st.i1].copy_from_slice(src);
+            }
+        });
+}
+
+#[inline(never)]
+fn run_m_windows(
+    states: &mut [StripRecurrenceState],
+    win_buf: &mut [f64],
+    kind: RegularKind,
+    m_begin: usize,
+    m_cap: usize,
+    win_m: usize,
+    max_n: usize,
+    imid: usize,
+    on_window: &mut dyn FnMut(usize, usize, usize, &[f64]),
+) {
+    let n_stride = max_n + 1;
+    let mut m_start = m_begin;
+    while m_start < m_cap {
+        let m_end = (m_start + win_m).min(m_cap);
+        let cur_win = m_end - m_start;
+        states.par_iter_mut().for_each(|st| {
+            for m in m_start..m_end {
+                st.advance_m(kind, m, max_n);
+                st.copy_cur_to_out(m - m_start, m, max_n);
+            }
+        });
+        gather_window_parallel(states, m_start, cur_win, n_stride, imid, win_buf);
+        on_window(
+            m_start,
+            m_end,
+            n_stride,
+            &win_buf[..cur_win * n_stride * imid],
+        );
+        m_start = m_end;
+    }
+}
+
+fn build_strip_ranges(imid: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity((imid + REGULAR_STRIP_SIZE - 1) / REGULAR_STRIP_SIZE);
+    let mut i0 = 0usize;
+    while i0 < imid {
+        let i1 = (i0 + REGULAR_STRIP_SIZE).min(imid);
+        ranges.push((i0, i1));
+        i0 = i1;
+    }
+    ranges
+}
+
+/// Compute scalar Clenshaw-Curtis quadrature basis $Z_n^m(\theta_i)$ in `f64` up to degree `max_n`,
+/// emitting Rayon-computed windows `m_start..m_end` via `on_window(m_start, m_end, n_stride, buf)`.
+///
+/// The slice `buf` has layout `((m - m_start) * n_stride + n) * imid + i` with `n_stride = max_n + 1`
+/// and `imid = colats_nh.len()`. Seeds `m = 0, 1` are evaluated in parallel via `dnzfk`/`dnzft`,
+/// and `m >= 2` advance in parallel over L2-resident latitude strips.
+pub fn stream_regular_scalar_z_windowed<F>(
+    nlat: usize,
+    max_n: usize,
+    mmax: usize,
+    colats_nh: &[f64],
+    window_m: usize,
+    mut on_window: F,
+) where
+    F: FnMut(usize, usize, usize, &[f64]),
+{
+    let imid = colats_nh.len();
+    let m_cap = mmax.min(max_n + 1);
+    if nlat < 2 || imid == 0 || m_cap == 0 {
+        return;
+    }
+
+    let n_stride = max_n + 1;
+    let m_01 = m_cap.min(2);
+    let mut seed_buf = vec![0.0_f64; m_01 * n_stride * imid];
+
+    seed_buf
+        .par_chunks_exact_mut(imid)
+        .enumerate()
+        .for_each_init(
+            || (vec![0.0_f64; imid + 1], vec![0.0_f64; nlat / 2 + 2]),
+            |(cz, work), (idx, dst)| {
+                let m = idx / n_stride;
+                let n = idx % n_stride;
+                if n < m {
+                    return;
+                }
+                dnzfk(nlat, m, n, cz, work);
+                for (i, &th) in colats_nh.iter().enumerate() {
+                    dst[i] = dnzft(nlat, m, n, th, cz);
+                }
+                dst[0] *= 0.5;
+            },
+        );
+
+    on_window(0, m_01, n_stride, &seed_buf);
+    if m_cap <= 2 {
+        return;
+    }
+
+    let win_m = window_m.max(2) + (window_m.max(2) % 2);
+    let strip_ranges = build_strip_ranges(imid);
+    let mut states: Vec<StripRecurrenceState> = strip_ranges
+        .into_par_iter()
+        .map(|(i0, i1)| {
+            let mut st = StripRecurrenceState::new(i0, i1, n_stride, win_m);
+            st.load_seed_m(0, &seed_buf[..n_stride * imid], 0, max_n, imid);
+            st.load_seed_m(
+                1,
+                &seed_buf[n_stride * imid..2 * n_stride * imid],
+                1,
+                max_n,
+                imid,
+            );
+            st
+        })
+        .collect();
+
+    let mut win_buf = vec![0.0_f64; win_m * n_stride * imid];
+    run_m_windows(
+        &mut states,
+        &mut win_buf,
+        RegularKind::ScalarZ,
+        2,
+        m_cap,
+        win_m,
+        max_n,
+        imid,
+        &mut on_window,
+    );
+}
+
+/// Compute vector Clenshaw-Curtis quadrature bases $Z_{v,n}^m(\theta_i)$ and $Z_{w,n}^m(\theta_i)$
+/// in `f64` up to degree `max_n`, emitting Rayon-computed windows via
+/// `on_v_window(m_start, m_end, n_stride, buf)` and `on_w_window(m_start, m_end, n_stride, buf)`.
+///
+/// The slice `buf` has layout `((m - m_start) * n_stride + n) * imid + i` with `n_stride = max_n + 1`
+/// and `imid = colats_nh.len()`. `on_v_window` is called for all `m` windows first, followed by `on_w_window`.
+pub fn stream_regular_vector_zw_windowed<FV, FW>(
+    nlat: usize,
+    max_n: usize,
+    mmax: usize,
+    colats_nh: &[f64],
+    window_m: usize,
+    mut on_v_window: FV,
+    mut on_w_window: FW,
+) where
+    FV: FnMut(usize, usize, usize, &[f64]),
+    FW: FnMut(usize, usize, usize, &[f64]),
+{
+    let imid = colats_nh.len();
+    let m_cap = mmax.min(max_n + 1);
+    if nlat < 2 || imid == 0 || m_cap == 0 {
+        return;
+    }
+
+    let n_stride = max_n + 1;
+    let win_m = window_m.max(2) + (window_m.max(2) % 2);
+    let strip_ranges = build_strip_ranges(imid);
+
+    // --- ZV phase ---
+    let m_01 = m_cap.min(2);
+    let mut seed_v_buf = vec![0.0_f64; m_01 * n_stride * imid];
+    seed_v_buf
+        .par_chunks_exact_mut(imid)
+        .enumerate()
+        .for_each_init(
+            || {
+                (
+                    vec![0.0_f64; imid + 1],
+                    vec![0.0_f64; nlat / 2 + 2],
+                    vec![0.0_f64; nlat / 2 + 2],
+                )
+            },
+            |(cz, cv, work), (idx, dst)| {
+                let m = idx / n_stride;
+                let n = idx % n_stride;
+                if n < m {
+                    return;
+                }
+                dzvk(nlat, m, n, cz, cv, work);
+                for (i, &th) in colats_nh.iter().enumerate() {
+                    dst[i] = dzvt(nlat, m, n, th, cz);
+                }
+                dst[0] *= 0.5;
+            },
+        );
+    on_v_window(0, m_01, n_stride, &seed_v_buf);
+
+    let mut states: Vec<StripRecurrenceState> = if m_cap > 2 || m_cap > 3 {
+        strip_ranges
+            .iter()
+            .map(|&(i0, i1)| StripRecurrenceState::new(i0, i1, n_stride, win_m))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut win_buf = if m_cap > 2 || m_cap > 3 {
+        vec![0.0_f64; win_m * n_stride * imid]
+    } else {
+        Vec::new()
+    };
+
+    if m_cap > 2 {
+        states.par_iter_mut().for_each(|st| {
+            st.load_seed_m(0, &seed_v_buf[..n_stride * imid], 0, max_n, imid);
+            st.load_seed_m(
+                1,
+                &seed_v_buf[n_stride * imid..2 * n_stride * imid],
+                1,
+                max_n,
+                imid,
+            );
+        });
+        run_m_windows(
+            &mut states,
+            &mut win_buf,
+            RegularKind::VectorZv,
+            2,
+            m_cap,
+            win_m,
+            max_n,
+            imid,
+            &mut on_v_window,
+        );
+    }
+
+    // --- ZW phase ---
+    let m_012 = m_cap.min(3);
+    let mut seed_w_buf = vec![0.0_f64; m_012 * n_stride * imid];
+    seed_w_buf
+        .par_chunks_exact_mut(imid)
+        .enumerate()
+        .for_each_init(
+            || {
+                (
+                    vec![0.0_f64; imid + 1],
+                    vec![0.0_f64; nlat / 2 + 2],
+                    vec![0.0_f64; nlat / 2 + 2],
+                )
+            },
+            |(cz, cw, work), (idx, dst)| {
+                let m = idx / n_stride;
+                let n = idx % n_stride;
+                if m == 0 || n < m {
+                    return;
+                }
+                dzwk(nlat, m, n, cz, cw, work);
+                for (i, &th) in colats_nh.iter().enumerate() {
+                    dst[i] = dzwt(nlat, m, n, th, cz);
+                }
+                dst[0] *= 0.5;
+            },
+        );
+    on_w_window(0, m_012, n_stride, &seed_w_buf);
+
+    if m_cap > 3 {
+        states.par_iter_mut().for_each(|st| {
+            for r in &mut st.ring {
+                r.fill(0.0);
+            }
+            st.load_seed_m(
+                1,
+                &seed_w_buf[n_stride * imid..2 * n_stride * imid],
+                1,
+                max_n,
+                imid,
+            );
+            st.load_seed_m(
+                2,
+                &seed_w_buf[2 * n_stride * imid..3 * n_stride * imid],
+                2,
+                max_n,
+                imid,
+            );
+        });
+        run_m_windows(
+            &mut states,
+            &mut win_buf,
+            RegularKind::VectorZw,
+            3,
+            m_cap,
+            win_m,
+            max_n,
+            imid,
+            &mut on_w_window,
+        );
     }
 }

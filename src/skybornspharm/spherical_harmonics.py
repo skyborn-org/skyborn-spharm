@@ -85,6 +85,7 @@ _private_vars = (
     "nlat",
     "gridtype",
     "legfunc",
+    "max_ntrunc",
     "rsphere",
     "precision",
     "layout",
@@ -533,6 +534,7 @@ class Spharmt:
         rsphere: Sphere radius in meters (read-only after initialization)
         gridtype: Grid type - 'regular' or 'gaussian' (read-only after initialization)
         legfunc: Legendre function handling - 'stored' or 'computed' (read-only after initialization)
+        max_ntrunc: Maximum spectral truncation degree permitted (read-only after initialization)
         precision: Public output precision mode - 'auto', 'single', or 'double'
         layout: Array layout mode - 'legacy', 'c', or 'auto'
         lat_order: Latitude ordering mode - 'north_to_south', 'south_to_north', or 'auto'
@@ -552,6 +554,7 @@ class Spharmt:
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         """
         Create a Spharmt class instance.
@@ -577,6 +580,8 @@ class Spharmt:
                 'ignore' (zero-scan fast path).
             gridfill_kwargs: Optional default keyword arguments passed to
                 `gridfill` / `gridfill_vector` when `missing_policy='fill'`.
+            max_ntrunc: Optional maximum spherical harmonic truncation degree
+                (0 <= max_ntrunc <= nlat - 1). Defaults to nlat - 1.
 
         Raises:
             ValidationError: If input parameters are invalid
@@ -589,6 +594,7 @@ class Spharmt:
         self.rsphere = float(rsphere)
         self.gridtype = gridtype
         self.legfunc = legfunc
+        self.max_ntrunc = self._validate_max_ntrunc(self.nlat, max_ntrunc)
         self.precision = self._validate_precision(precision)
         self.layout = _validate_layout(layout)
         self.lat_order, self.south_to_north = _resolve_lat_order(
@@ -604,6 +610,7 @@ class Spharmt:
             self.rsphere,
             self.gridtype,
             self.legfunc,
+            max_ntrunc=self.max_ntrunc,
             operation_name="RustSpharmCore initialization",
         )
 
@@ -628,6 +635,24 @@ class Spharmt:
         for condition, error_msg in validators:
             if not condition:
                 raise ValidationError(error_msg)
+
+    @staticmethod
+    def _validate_max_ntrunc(nlat: int, max_ntrunc: int | None) -> int:
+        """Validate optional maximum truncation degree against grid resolution."""
+        if max_ntrunc is None:
+            return nlat - 1
+        if isinstance(max_ntrunc, bool) or not isinstance(
+            max_ntrunc, (int, np.integer)
+        ):
+            raise ValidationError(
+                f"max_ntrunc must be an integer or None, got {type(max_ntrunc).__name__}"
+            )
+        val = int(max_ntrunc)
+        if val < 0 or val > nlat - 1:
+            raise ValidationError(
+                f"max_ntrunc must be between 0 and {nlat - 1}, got {val}"
+            )
+        return val
 
     @staticmethod
     def _validate_precision(precision: str) -> str:
@@ -663,9 +688,15 @@ class Spharmt:
 
     def __repr__(self) -> str:
         """Return string representation of Spharmt instance."""
+        if getattr(self, "max_ntrunc", self.nlat - 1) == self.nlat - 1:
+            return (
+                f"{type(self).__name__}({self.nlon:d}, {self.nlat:d}, "
+                f"{self.rsphere:e}, '{self.gridtype}', '{self.legfunc}')"
+            )
         return (
             f"{type(self).__name__}({self.nlon:d}, {self.nlat:d}, "
-            f"{self.rsphere:e}, '{self.gridtype}', '{self.legfunc}')"
+            f"{self.rsphere:e}, '{self.gridtype}', '{self.legfunc}', "
+            f"max_ntrunc={self.max_ntrunc:d})"
         )
 
     def _resolve_grid_layout(
@@ -763,7 +794,7 @@ class Spharmt:
         return _prepare_spectral_2d(
             data,
             getattr(self, "layout", "auto"),
-            self.nlat - 1,
+            getattr(self, "max_ntrunc", self.nlat - 1),
             getattr(self, "precision", "auto"),
             operation_name,
             target_dtype=target_dtype,
@@ -833,7 +864,7 @@ class Spharmt:
     def _validate_ntrunc(self, ntrunc: int | None, max_allowed: int) -> int:
         """Validate and return appropriate ntrunc value."""
         if ntrunc is None:
-            return self.nlat - 1
+            return max_allowed
         ntrunc = int(ntrunc)
         if ntrunc < 0 or ntrunc > max_allowed:
             raise ValidationError(
@@ -1298,7 +1329,7 @@ class Spharmt:
         resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(
             datagrid, "grdtospec"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
             cdtype = np.dtype(
@@ -1364,7 +1395,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getvrtdivspec"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
             cdtype = np.dtype(
@@ -1407,7 +1438,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getvrtspec"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
             cdtype = np.dtype(
@@ -1443,7 +1474,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getdivspec"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
             cdtype = np.dtype(
@@ -1554,7 +1585,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, operation_name
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             empty = np.empty((0, self.nlat, self.nlon), dtype=u_3d.dtype)
             return self._restore_grid_output(empty, resolved_layout, batch_shape)
@@ -1685,7 +1716,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getpsichispec"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
             cdtype = np.dtype(
@@ -1782,7 +1813,7 @@ class Spharmt:
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getpsichi"
         )
-        ntrunc = self._validate_ntrunc(ntrunc, self.nlat - 1)
+        ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             empty = np.empty((0, self.nlat, self.nlon), dtype=u_3d.dtype)
             return (
@@ -1894,7 +1925,7 @@ class Spharmt:
         spec_2d = _call_backend(
             self._core.grdtospec,
             grid_3d,
-            ntrunc=self.nlat - 1,
+            ntrunc=self.max_ntrunc,
             south_to_north=self.south_to_north,
             operation_name="specsmooth grdtospec",
         )
@@ -1930,6 +1961,7 @@ class SpharmTransform(Spharmt):
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         super().__init__(
             nlon=nlon,
@@ -1943,6 +1975,7 @@ class SpharmTransform(Spharmt):
             lat=lat,
             missing_policy=missing_policy,
             gridfill_kwargs=gridfill_kwargs,
+            max_ntrunc=max_ntrunc,
         )
 
 
@@ -1978,7 +2011,10 @@ def regrid(
         smooth_arr = None
 
     if ntrunc is None:
-        ntrunc = min(grdout.nlat - 1, grdin.nlat - 1)
+        ntrunc = min(
+            getattr(grdout, "max_ntrunc", grdout.nlat - 1),
+            getattr(grdin, "max_ntrunc", grdin.nlat - 1),
+        )
 
     datagrid = grdin._preprocess_scalar_missing(
         datagrid, "regrid", missing_policy, gridfill_kwargs

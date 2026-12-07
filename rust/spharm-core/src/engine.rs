@@ -51,9 +51,11 @@ use num_complex::Complex;
 use numpy::ndarray;
 use rayon::prelude::*;
 
-use spharm_math::{GridType, ParityHarmonicTables, ScalarTables, SpharmFloat, VectorTables};
+use spharm_math::otf::{rows_even_for_m, rows_odd_for_m};
+use spharm_math::{GridType, ParityHarmonicTables, SpharmFloat};
 
 use crate::fft::FftCache;
+use crate::otf_engine::{exec_eo_m, exec_tri_m, scale_vec_spec_row, UvSpecCtx};
 use crate::precision::ShtFloat;
 use crate::spectral::spectral_offset;
 
@@ -151,7 +153,7 @@ pub trait FaerGemmFloat: ShtFloat + SpharmFloat {
 macro_rules! impl_faer_gemm {
     ($ty:ty) => {
         impl FaerGemmFloat for $ty {
-            #[inline]
+            #[inline(never)]
             fn faer_gemm(
                 dst: &mut [Self],
                 dst_nrows: usize,
@@ -190,7 +192,7 @@ macro_rules! impl_faer_gemm {
                 matmul(dst_mat, accum, lhs_mat, rhs_mat, 1.0 as $ty, Par::Seq);
             }
 
-            #[inline]
+            #[inline(never)]
             fn faer_gemm_subcols(
                 dst: &mut [Self],
                 nrows: usize,
@@ -233,7 +235,7 @@ macro_rules! impl_faer_gemm {
                 matmul(d_mat, accum, p_sub, r_sub, 1.0 as $ty, Par::Seq);
             }
 
-            #[inline]
+            #[inline(never)]
             fn faer_gemm_subrows_t(
                 dst: &mut [Self],
                 stride: usize,
@@ -279,7 +281,7 @@ macro_rules! impl_faer_gemm {
                 matmul(d_mat, accum, p_sub, r_mat, 1.0 as $ty, Par::Seq);
             }
 
-            #[inline]
+            #[inline(never)]
             fn faer_gemm_dst_subcols(
                 dst: &mut [Self],
                 dst_nrows: usize,
@@ -396,8 +398,11 @@ pub struct FullGridEngine {
     pub rsphere: f64,
     /// Latitude grid: regular (equally spaced, `shaec`/`shaes` family) or Gaussian (`shagc`/`shags` family).
     pub gridtype: GridType,
-    /// Legendre function strategy requested by the caller, `stored` (as `shaes`) or `computed` (as `shaec`); validated in `new` only.
+    /// Legendre function strategy requested by the caller: `"stored"` (cached parity tables) or
+    /// `"computed"` (on-the-fly polar-safe recurrence / windowed regular Clenshaw-Curtis weights).
     pub legfunc: String,
+    /// Maximum spherical harmonic degree permitted by this engine (`<= nlat - 1`).
+    pub max_ntrunc: usize,
     /// Lazily built single-precision parity-split Legendre tables.
     tables_f32: OnceLock<ParityHarmonicTables<f32>>,
     /// Lazily built double-precision parity-split Legendre tables.
@@ -420,8 +425,9 @@ impl FullGridEngine {
     ///   least 3 (`ierror = 1` in `shaec`).
     /// - `rsphere`: sphere radius, must be positive and finite.
     /// - `gridtype`: `GridType::Regular` or `GridType::Gaussian`.
-    /// - `legfunc`: `"stored"` or `"computed"`; mirrors the `shaes` (stored) versus `shaec`
-    ///   (computed) choice but is only validated and recorded in this file.
+    /// - `legfunc`: `"stored"` (cached parity tables) or `"computed"` (on-the-fly transforms with
+    ///   zero persistent table storage).
+    /// - `max_ntrunc`: optional maximum degree (`<= nlat - 1`); defaults to `nlat - 1`.
     ///
     /// Returns an error string instead of the Fortran `ierror` codes when a check fails.
     ///
@@ -435,6 +441,7 @@ impl FullGridEngine {
         rsphere: f64,
         gridtype: GridType,
         legfunc: String,
+        max_ntrunc: Option<usize>,
     ) -> Result<Self, String> {
         if nlon < 4 {
             return Err(format!("nlon must be >= 4, got {nlon}"));
@@ -450,17 +457,42 @@ impl FullGridEngine {
                 "legfunc must be 'stored' or 'computed', got '{legfunc}'"
             ));
         }
+        let max_ntrunc = max_ntrunc.unwrap_or(nlat - 1);
+        if max_ntrunc >= nlat {
+            return Err(format!(
+                "max_ntrunc must be <= nlat - 1 ({}), got {max_ntrunc}",
+                nlat - 1
+            ));
+        }
         Ok(Self {
             nlon,
             nlat,
             rsphere,
             gridtype,
             legfunc,
+            max_ntrunc,
             tables_f32: OnceLock::new(),
             tables_f64: OnceLock::new(),
             fft_f32: FftCache::new(),
             fft_f64: FftCache::new(),
         })
+    }
+
+    /// Return `true` when the engine computes associated Legendre functions on the fly.
+    #[inline]
+    pub fn is_computed(&self) -> bool {
+        self.legfunc == "computed"
+    }
+
+    /// Total heap bytes currently allocated by cached scalar and vector parity tables.
+    pub fn cached_table_bytes(&self) -> usize {
+        self.tables_f32
+            .get()
+            .map_or(0, |t| t.cached_table_bytes())
+            + self
+                .tables_f64
+                .get()
+                .map_or(0, |t| t.cached_table_bytes())
     }
 
     /// Typed access to the lazily built parity-split Legendre tables (scalar and vector) for `T`.
@@ -545,7 +577,6 @@ impl FullGridEngine {
         out_spec[..nt * nmdim].fill(T::complex_zero());
 
         let tables = self.tables::<T>();
-        let sc: &ScalarTables<T> = tables.ensure_scalar();
         let imid = tables.imid;
         let imm1 = tables.imm1;
         // mmax = min0(nlat, nlon/2+1) (shaec1), here also limited to ntrunc+1 zonal wavenumbers.
@@ -558,7 +589,10 @@ impl FullGridEngine {
         // For even nlon the m = nlon/2 Fourier term is the Nyquist term; Fortran halves it: ge(i,nlon,k) = .5*ge(i,nlon,k) (loop 36), and then uses only the cosine coefficient a (mdo = mmax-1 rule).
         let has_nyquist = nlon % 2 == 0 && (nlon / 2) < mmax;
         // Fortran scales the folded rows by tsn = 2/nlon (fsn = 4/nlon for hemispheric input); using 1/nlon yields the 0.5 * (a + i b) normalization of twodtooned.f.
+        // For Gaussian grids, fold the northern-hemisphere quadrature weight directly into the row scale.
+        let is_gaussian = self.gridtype == GridType::Gaussian;
         let inv_nlon = T::from_real(1.0 / (nlon as f64));
+        let weights_scale = &tables.weights_div_nlon;
 
         let per_field_bytes =
             (nlat * nlon + 2 * mmax * imid * 2 + 2 * nlat * nfreq) * T::BYTES;
@@ -582,7 +616,7 @@ impl FullGridEngine {
         // Allocate reusable tile buffers once
         let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
         let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
-        let max_rows_even = sc.p_even.rows_for_m(0, ntrunc).max(1);
+        let max_rows_even = rows_even_for_m(0, ntrunc).max(1);
         let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
 
         let mut fft_even_ki = vec![T::complex_zero(); max_tile * imid * mmax];
@@ -607,6 +641,11 @@ impl FullGridEngine {
                                  fo_row: &mut [Complex<T>]| {
                 let r_n = if south_to_north { nlat - 1 - i } else { i };
                 let r_s = if south_to_north { i } else { nlat - 1 - i };
+                let scale = if is_gaussian {
+                    weights_scale[i]
+                } else {
+                    inv_nlon
+                };
                 if let Some(sl) = contiguous {
                     let base_n = (k * nlat + r_n) * nlon;
                     let base_s = (k * nlat + r_s) * nlon;
@@ -615,15 +654,15 @@ impl FullGridEngine {
                     for j in 0..nlon {
                         let vn = row_n[j];
                         let vs = row_s[j];
-                        real_e[j] = (vn + vs) * inv_nlon;
-                        real_o[j] = (vn - vs) * inv_nlon;
+                        real_e[j] = (vn + vs) * scale;
+                        real_o[j] = (vn - vs) * scale;
                     }
                 } else {
                     for j in 0..nlon {
                         let vn = grid[[k, r_n, j]];
                         let vs = grid[[k, r_s, j]];
-                        real_e[j] = (vn + vs) * inv_nlon;
-                        real_o[j] = (vn - vs) * inv_nlon;
+                        real_e[j] = (vn + vs) * scale;
+                        real_o[j] = (vn - vs) * scale;
                     }
                 }
                 r2c.process_with_scratch(real_e, cpx_buf, scratch)
@@ -648,15 +687,20 @@ impl FullGridEngine {
                                fe_k: &mut [Complex<T>]| {
                 let i = imid - 1;
                 let r_eq = imid - 1;
+                let scale = if is_gaussian {
+                    weights_scale[i]
+                } else {
+                    inv_nlon
+                };
                 if let Some(sl) = contiguous {
                     let base_eq = (k * nlat + r_eq) * nlon;
                     let row_eq = &sl[base_eq..base_eq + nlon];
                     for j in 0..nlon {
-                        real_e[j] = row_eq[j] * inv_nlon;
+                        real_e[j] = row_eq[j] * scale;
                     }
                 } else {
                     for j in 0..nlon {
-                        real_e[j] = grid[[k, r_eq, j]] * inv_nlon;
+                        real_e[j] = grid[[k, r_eq, j]] * scale;
                     }
                 }
                 r2c.process_with_scratch(real_e, cpx_buf, scratch)
@@ -786,67 +830,80 @@ impl FullGridEngine {
                     .for_each(pack_strip);
             }
 
-            // Step 3: Single merged Rayon pass for even + odd Legendre GEMMs into compact triangular spec_tri
+            // Step 3: Legendre transform into compact triangular spec_tri
             {
                 let mut tri_blocks =
                     split_triangular_mut(&mut spec_tri[..m_active_len * cols], mmax, ntrunc, cols);
-                let run_gemm_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
-                    let m = *m;
-                    let ne = sc.z_even.rows_for_m(m, ntrunc);
-                    if ne > 0 && imid > 0 {
-                        let z_blk = sc.z_even.block_for_m(m, ntrunc);
-                        let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
-                        T::faer_gemm(
-                            tmp,
-                            ne,
-                            cols,
-                            Accum::Replace,
-                            z_blk,
-                            ne,
-                            imid,
-                            true,
-                            fe_m,
-                            imid,
-                            cols,
-                        );
-                        for r in 0..ne {
-                            tri_m[(2 * r) * cols..(2 * r + 1) * cols]
-                                .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
-                        }
-                    }
-                    let no = sc.z_odd.rows_for_m(m, ntrunc);
-                    if no > 0 && imm1 > 0 {
-                        let z_blk = sc.z_odd.block_for_m(m, ntrunc);
-                        let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
-                        T::faer_gemm(
-                            tmp,
-                            no,
-                            cols,
-                            Accum::Replace,
-                            z_blk,
-                            no,
-                            imm1,
-                            true,
-                            fo_m,
-                            imm1,
-                            cols,
-                        );
-                        for r in 0..no {
-                            tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols]
-                                .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
-                        }
-                    }
-                };
-                if par_m {
-                    tri_blocks
-                        .par_iter_mut()
-                        .with_max_len(1)
-                        .for_each_init(|| vec![T::ZERO; max_rows_even * cols], run_gemm_m);
+                if self.is_computed() {
+                    self.grdtospec_computed(
+                        tables,
+                        &f_even,
+                        &f_odd,
+                        fe_m_stride,
+                        fo_m_stride,
+                        mmax,
+                        ntrunc,
+                        cols,
+                        par_m,
+                        &mut tri_blocks,
+                    );
                 } else {
-                    let mut tmp = vec![T::ZERO; max_rows_even * cols];
-                    for blk in &mut tri_blocks {
-                        run_gemm_m(&mut tmp, blk);
-                    }
+                    let sc = tables.ensure_scalar_for(ntrunc);
+                    let ze = sc.z_even.as_ref().unwrap_or(&sc.p_even);
+                    let zo = sc.z_odd.as_ref().unwrap_or(&sc.p_odd);
+                    let run_gemm_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
+                        let m = *m;
+                        let ne = ze.rows_for_m(m, ntrunc);
+                        if ne > 0 && imid > 0 {
+                            let z_blk = ze.block_for_m(m, ntrunc);
+                            let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
+                            T::faer_gemm(
+                                tmp,
+                                ne,
+                                cols,
+                                Accum::Replace,
+                                z_blk,
+                                ne,
+                                imid,
+                                true,
+                                fe_m,
+                                imid,
+                                cols,
+                            );
+                            for r in 0..ne {
+                                tri_m[(2 * r) * cols..(2 * r + 1) * cols]
+                                    .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
+                            }
+                        }
+                        let no = zo.rows_for_m(m, ntrunc);
+                        if no > 0 && imm1 > 0 {
+                            let z_blk = zo.block_for_m(m, ntrunc);
+                            let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
+                            T::faer_gemm(
+                                tmp,
+                                no,
+                                cols,
+                                Accum::Replace,
+                                z_blk,
+                                no,
+                                imm1,
+                                true,
+                                fo_m,
+                                imm1,
+                                cols,
+                            );
+                            for r in 0..no {
+                                tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols]
+                                    .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
+                            }
+                        }
+                    };
+                    exec_tri_m(
+                        par_m,
+                        &mut tri_blocks,
+                        &|| vec![T::ZERO; max_rows_even * cols],
+                        &run_gemm_m,
+                    );
                 }
             }
 
@@ -961,7 +1018,6 @@ impl FullGridEngine {
             return;
         }
         let tables = self.tables::<T>();
-        let sc: &ScalarTables<T> = tables.ensure_scalar();
         let imid = tables.imid;
         let imm1 = tables.imm1;
         let mmax = tables.mmax_scalar.min(ntrunc + 1);
@@ -987,7 +1043,7 @@ impl FullGridEngine {
         let max_fo_stride = padded_stride(imm1 * max_cols);
         let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
         let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
-        let max_rows = sc.p_even.rows_for_m(0, ntrunc).max(1);
+        let max_rows = rows_even_for_m(0, ntrunc).max(1);
 
         let mut start = 0usize;
         while start < nt {
@@ -999,101 +1055,115 @@ impl FullGridEngine {
             let work_elems = eff_t * plane;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            // Step 1 & 2 merged: single Rayon pass over m computes BOTH even and odd Legendre GEMMs using thread-local spec_m.
-            let do_syn_m = |spec_m: &mut Vec<T>, (m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
-                let m_base = spectral_offset(m, ntrunc);
-                let nyq_scale = if has_nyquist && m == nlon / 2 {
-                    T::TWO
-                } else {
-                    T::ONE
-                };
-                let zero_im = m == 0 || (has_nyquist && m == nlon / 2);
-
-                let ne = sc.p_even.rows_for_m(m, ntrunc);
-                if ne == 0 || imid == 0 {
-                    fe_m[..imid * cols].fill(T::ZERO);
-                } else {
-                    for r in 0..ne {
-                        let nm = m_base + 2 * r;
-                        let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
-                        for tk in 0..tile {
-                            let ca = spec_a[[start + tk, nm]];
-                            dst_row[2 * tk] = ca.re * nyq_scale;
-                            dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
-                            if let Some(sb) = spec_b {
-                                let cb = sb[[start + tk, nm]];
-                                let idx = tile + tk;
-                                dst_row[2 * idx] = cb.re * nyq_scale;
-                                dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
-                            }
-                        }
-                    }
-                    let p_blk = sc.p_even.block_for_m(m, ntrunc);
-                    T::faer_gemm(
-                        fe_m,
-                        imid,
-                        cols,
-                        Accum::Replace,
-                        p_blk,
-                        imid,
-                        ne,
-                        false,
-                        spec_m,
-                        ne,
-                        cols,
-                    );
-                }
-
-                let no = sc.p_odd.rows_for_m(m, ntrunc);
-                if no == 0 || imm1 == 0 {
-                    fo_m[..imm1 * cols].fill(T::ZERO);
-                } else {
-                    for r in 0..no {
-                        let nm = m_base + 1 + 2 * r;
-                        let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
-                        for tk in 0..tile {
-                            let ca = spec_a[[start + tk, nm]];
-                            dst_row[2 * tk] = ca.re * nyq_scale;
-                            dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
-                            if let Some(sb) = spec_b {
-                                let cb = sb[[start + tk, nm]];
-                                let idx = tile + tk;
-                                dst_row[2 * idx] = cb.re * nyq_scale;
-                                dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
-                            }
-                        }
-                    }
-                    let p_blk = sc.p_odd.block_for_m(m, ntrunc);
-                    T::faer_gemm(
-                        fo_m,
-                        imm1,
-                        cols,
-                        Accum::Replace,
-                        p_blk,
-                        imm1,
-                        no,
-                        false,
-                        spec_m,
-                        no,
-                        cols,
-                    );
-                }
-            };
-            if par_m {
-                f_even[..mmax * fe_m_stride]
-                    .par_chunks_mut(fe_m_stride)
-                    .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(fo_m_stride))
-                    .enumerate()
-                    .for_each_init(|| vec![T::ZERO; max_rows * cols], do_syn_m);
+            // Step 1 & 2 merged: single Rayon pass over m computes BOTH even and odd Legendre synthesis.
+            if self.is_computed() {
+                self.spectogrd_computed(
+                    tables,
+                    spec_a,
+                    spec_b,
+                    start,
+                    tile,
+                    ntrunc,
+                    mmax,
+                    cols,
+                    fe_m_stride,
+                    fo_m_stride,
+                    has_nyquist,
+                    par_m,
+                    &mut f_even,
+                    &mut f_odd,
+                );
             } else {
-                let mut spec_m = vec![T::ZERO; max_rows * cols];
-                for (m, (fe_m, fo_m)) in f_even[..mmax * fe_m_stride]
-                    .chunks_mut(fe_m_stride)
-                    .zip(f_odd[..mmax * fo_m_stride].chunks_mut(fo_m_stride))
-                    .enumerate()
-                {
-                    do_syn_m(&mut spec_m, (m, (fe_m, fo_m)));
-                }
+                let sc = tables.ensure_scalar_for(ntrunc);
+                let do_syn_m = |spec_m: &mut Vec<T>, (m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
+                    let m_base = spectral_offset(m, ntrunc);
+                    let nyq_scale = if has_nyquist && m == nlon / 2 {
+                        T::TWO
+                    } else {
+                        T::ONE
+                    };
+                    let zero_im = m == 0 || (has_nyquist && m == nlon / 2);
+
+                    let ne = sc.p_even.rows_for_m(m, ntrunc);
+                    if ne == 0 || imid == 0 {
+                        fe_m[..imid * cols].fill(T::ZERO);
+                    } else {
+                        for r in 0..ne {
+                            let nm = m_base + 2 * r;
+                            let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
+                            for tk in 0..tile {
+                                let ca = spec_a[[start + tk, nm]];
+                                dst_row[2 * tk] = ca.re * nyq_scale;
+                                dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
+                                if let Some(sb) = spec_b {
+                                    let cb = sb[[start + tk, nm]];
+                                    let idx = tile + tk;
+                                    dst_row[2 * idx] = cb.re * nyq_scale;
+                                    dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
+                                }
+                            }
+                        }
+                        let p_blk = sc.p_even.block_for_m(m, ntrunc);
+                        T::faer_gemm(
+                            fe_m,
+                            imid,
+                            cols,
+                            Accum::Replace,
+                            p_blk,
+                            imid,
+                            ne,
+                            false,
+                            spec_m,
+                            ne,
+                            cols,
+                        );
+                    }
+
+                    let no = sc.p_odd.rows_for_m(m, ntrunc);
+                    if no == 0 || imm1 == 0 {
+                        fo_m[..imm1 * cols].fill(T::ZERO);
+                    } else {
+                        for r in 0..no {
+                            let nm = m_base + 1 + 2 * r;
+                            let dst_row = &mut spec_m[r * cols..(r + 1) * cols];
+                            for tk in 0..tile {
+                                let ca = spec_a[[start + tk, nm]];
+                                dst_row[2 * tk] = ca.re * nyq_scale;
+                                dst_row[2 * tk + 1] = if zero_im { T::ZERO } else { ca.im };
+                                if let Some(sb) = spec_b {
+                                    let cb = sb[[start + tk, nm]];
+                                    let idx = tile + tk;
+                                    dst_row[2 * idx] = cb.re * nyq_scale;
+                                    dst_row[2 * idx + 1] = if zero_im { T::ZERO } else { cb.im };
+                                }
+                            }
+                        }
+                        let p_blk = sc.p_odd.block_for_m(m, ntrunc);
+                        T::faer_gemm(
+                            fo_m,
+                            imm1,
+                            cols,
+                            Accum::Replace,
+                            p_blk,
+                            imm1,
+                            no,
+                            false,
+                            spec_m,
+                            no,
+                            cols,
+                        );
+                    }
+                };
+                exec_eo_m(
+                    par_m,
+                    &mut f_even,
+                    &mut f_odd,
+                    fe_m_stride,
+                    fo_m_stride,
+                    mmax,
+                    &|| vec![T::ZERO; max_rows * cols],
+                    &do_syn_m,
+                );
             }
 
             // Step 3: c2r + unfold
@@ -1352,7 +1422,6 @@ impl FullGridEngine {
         }
 
         let tables = self.tables::<T>();
-        let vt: &VectorTables<T> = tables.ensure_vector();
         let imid = tables.imid;
         let imm1 = tables.imm1;
         // mmax = min0(nlat, (nlon+1)/2) for vectors (vhaec1), here also limited to ntrunc+1.
@@ -1362,7 +1431,10 @@ impl FullGridEngine {
         let nfreq = nlon / 2 + 1;
         let is_odd_nlat = nlat % 2 == 1;
         // The 0.5 scale of twodtooned_vrtdiv.f (scale = 0.5) is absorbed by folding with 1/nlon instead of the Fortran tsn = 2/nlon.
+        // For Gaussian grids, fold the northern-hemisphere quadrature weight directly into the row scale.
+        let is_gaussian = self.gridtype == GridType::Gaussian;
         let inv_nlon = T::from_real(1.0 / (nlon as f64));
+        let weights_scale = &tables.weights_div_nlon;
         let inv_r = 1.0 / self.rsphere;
 
         // Precompute sqrt(n*(n+1))/rsphere scaling factors
@@ -1413,10 +1485,8 @@ impl FullGridEngine {
         let mut rhs_zv_odd = vec![T::ZERO; mmax * max_imid_stride];
         let mut rhs_zw_odd = vec![T::ZERO; mmax * max_imm1_stride];
 
-        let max_rows = vt
-            .v_even
-            .rows_for_m(0, ntrunc)
-            .max(vt.v_odd.rows_for_m(0, ntrunc))
+        let max_rows = rows_even_for_m(0, ntrunc)
+            .max(rows_odd_for_m(0, ntrunc))
             .max(1);
         let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
 
@@ -1454,6 +1524,11 @@ impl FullGridEngine {
                                  wo_row: &mut [Complex<T>]| {
                 let r_n = if south_to_north { nlat - 1 - i } else { i };
                 let r_s = if south_to_north { i } else { nlat - 1 - i };
+                let scale = if is_gaussian {
+                    weights_scale[i]
+                } else {
+                    inv_nlon
+                };
                 if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
                     let bu_n = (k * nlat + r_n) * nlon;
                     let bu_s = (k * nlat + r_s) * nlon;
@@ -1466,10 +1541,10 @@ impl FullGridEngine {
                         let vs = -v_s[j];
                         let wn = u_n[j];
                         let ws = u_s[j];
-                        r_ve[j] = (vn + vs) * inv_nlon;
-                        r_vo[j] = (vn - vs) * inv_nlon;
-                        r_we[j] = (wn + ws) * inv_nlon;
-                        r_wo[j] = (wn - ws) * inv_nlon;
+                        r_ve[j] = (vn + vs) * scale;
+                        r_vo[j] = (vn - vs) * scale;
+                        r_we[j] = (wn + ws) * scale;
+                        r_wo[j] = (wn - ws) * scale;
                     }
                 } else {
                     for j in 0..nlon {
@@ -1477,10 +1552,10 @@ impl FullGridEngine {
                         let vs = -vgrid[[k, r_s, j]];
                         let wn = ugrid[[k, r_n, j]];
                         let ws = ugrid[[k, r_s, j]];
-                        r_ve[j] = (vn + vs) * inv_nlon;
-                        r_vo[j] = (vn - vs) * inv_nlon;
-                        r_we[j] = (wn + ws) * inv_nlon;
-                        r_wo[j] = (wn - ws) * inv_nlon;
+                        r_ve[j] = (vn + vs) * scale;
+                        r_vo[j] = (vn - vs) * scale;
+                        r_we[j] = (wn + ws) * scale;
+                        r_wo[j] = (wn - ws) * scale;
                     }
                 }
                 r2c.process_with_scratch(r_ve, cpx_buf, scratch)
@@ -1508,18 +1583,23 @@ impl FullGridEngine {
                                ve_k: &mut [Complex<T>],
                                we_k: &mut [Complex<T>]| {
                 let i = imid - 1;
+                let scale = if is_gaussian {
+                    weights_scale[i]
+                } else {
+                    inv_nlon
+                };
                 if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
                     let b = (k * nlat + i) * nlon;
                     let u_eq = &usl[b..b + nlon];
                     let v_eq = &vsl[b..b + nlon];
                     for j in 0..nlon {
-                        r_ve[j] = -v_eq[j] * inv_nlon;
-                        r_we[j] = u_eq[j] * inv_nlon;
+                        r_ve[j] = -v_eq[j] * scale;
+                        r_we[j] = u_eq[j] * scale;
                     }
                 } else {
                     for j in 0..nlon {
-                        r_ve[j] = -vgrid[[k, i, j]] * inv_nlon;
-                        r_we[j] = ugrid[[k, i, j]] * inv_nlon;
+                        r_ve[j] = -vgrid[[k, i, j]] * scale;
+                        r_we[j] = ugrid[[k, i, j]] * scale;
                     }
                 }
                 r2c.process_with_scratch(r_ve, cpx_buf, scratch)
@@ -1722,156 +1802,148 @@ impl FullGridEngine {
                     .for_each(pack_vec_strip);
             }
 
-            // Step 3: Single merged Rayon pass for even + odd vector GEMMs + sqrt(n(n+1))/R scaling into spec_tri
+            // Step 3: Even + odd vector Legendre transform + sqrt(n(n+1))/R scaling into spec_tri
             {
                 let mut tri_blocks =
                     split_triangular_mut(&mut spec_tri[..m_active_len * cols], mmax, ntrunc, cols);
-                let run_vec_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
-                    let m = *m;
+                if !self.is_computed() {
+                    let vt = tables.ensure_vector_for(ntrunc);
+                    let zve = vt.zv_even.as_ref().unwrap_or(&vt.v_even);
+                    let zvo = vt.zv_odd.as_ref().unwrap_or(&vt.v_odd);
+                    let zwe = vt.zw_even.as_ref().unwrap_or(&vt.w_even);
+                    let zwo = vt.zw_odd.as_ref().unwrap_or(&vt.w_odd);
+                    let run_vec_m = |tmp: &mut Vec<T>, (m, tri_m): &mut (usize, &mut [T])| {
+                        let m = *m;
 
-                    let ne = vt.zv_even.rows_for_m(m, ntrunc);
-                    if ne > 0 {
-                        let zv_blk = vt.zv_even.block_for_m(m, ntrunc);
-                        let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                        T::faer_gemm(
-                            tmp,
-                            ne,
-                            cols,
-                            Accum::Replace,
-                            zv_blk,
-                            ne,
-                            imm1,
-                            true,
-                            zve_m,
-                            imm1,
-                            cols,
-                        );
-                        if m > 0 && imid > 0 {
-                            let zw_blk = vt.zw_even.block_for_m(m, ntrunc);
-                            let zwe_m = &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
+                        let ne = zve.rows_for_m(m, ntrunc);
+                        if ne > 0 {
+                            let zv_blk = zve.block_for_m(m, ntrunc);
+                            let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
                             T::faer_gemm(
                                 tmp,
                                 ne,
                                 cols,
-                                Accum::Add,
-                                zw_blk,
+                                Accum::Replace,
+                                zv_blk,
                                 ne,
-                                imid,
+                                imm1,
                                 true,
-                                zwe_m,
-                                imid,
+                                zve_m,
+                                imm1,
                                 cols,
                             );
-                        }
-                        for r in 0..ne {
-                            let n = m + 2 * r;
-                            let dst_row = &mut tri_m[(2 * r) * cols..(2 * r + 1) * cols];
-                            if n == 0 || (n == nlat - 1 && m % 2 == 0) {
-                                dst_row.fill(T::ZERO);
-                                continue;
+                            if m > 0 && imid > 0 {
+                                let zw_blk = zwe.block_for_m(m, ntrunc);
+                                let zwe_m =
+                                    &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
+                                T::faer_gemm(
+                                    tmp,
+                                    ne,
+                                    cols,
+                                    Accum::Add,
+                                    zw_blk,
+                                    ne,
+                                    imid,
+                                    true,
+                                    zwe_m,
+                                    imid,
+                                    cols,
+                                );
                             }
-                            let nf = n_factors[n];
-                            let src_row = &tmp[r * cols..(r + 1) * cols];
-                            match mode {
-                                VectorMode::VrtDiv => {
-                                    for tk in 0..tile {
-                                        dst_row[4 * tk] = -nf * src_row[4 * tk];
-                                        dst_row[4 * tk + 1] = -nf * src_row[4 * tk + 1];
-                                        dst_row[4 * tk + 2] = nf * src_row[4 * tk + 2];
-                                        dst_row[4 * tk + 3] = nf * src_row[4 * tk + 3];
-                                    }
+                            for r in 0..ne {
+                                let n = m + 2 * r;
+                                let dst_row = &mut tri_m[(2 * r) * cols..(2 * r + 1) * cols];
+                                if n == 0 || (n == nlat - 1 && m % 2 == 0) {
+                                    dst_row.fill(T::ZERO);
+                                    continue;
                                 }
-                                VectorMode::DivOnly => {
-                                    for c in 0..cols {
-                                        dst_row[c] = -nf * src_row[c];
-                                    }
-                                }
-                                VectorMode::VrtOnly => {
-                                    for c in 0..cols {
-                                        dst_row[c] = nf * src_row[c];
-                                    }
-                                }
+                                scale_vec_spec_row(
+                                    dst_row,
+                                    &tmp[r * cols..(r + 1) * cols],
+                                    n_factors[n],
+                                    mode,
+                                    tile,
+                                );
                             }
                         }
-                    }
 
-                    let no = vt.zv_odd.rows_for_m(m, ntrunc);
-                    if no > 0 {
-                        let zv_blk = vt.zv_odd.block_for_m(m, ntrunc);
-                        let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
-                        T::faer_gemm(
-                            tmp,
-                            no,
-                            cols,
-                            Accum::Replace,
-                            zv_blk,
-                            no,
-                            imid,
-                            true,
-                            zvo_m,
-                            imid,
-                            cols,
-                        );
-                        if m > 0 && imm1 > 0 {
-                            let zw_blk = vt.zw_odd.block_for_m(m, ntrunc);
-                            let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                        let no = zvo.rows_for_m(m, ntrunc);
+                        if no > 0 {
+                            let zv_blk = zvo.block_for_m(m, ntrunc);
+                            let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
                             T::faer_gemm(
                                 tmp,
                                 no,
                                 cols,
-                                Accum::Add,
-                                zw_blk,
+                                Accum::Replace,
+                                zv_blk,
                                 no,
-                                imm1,
+                                imid,
                                 true,
-                                zwo_m,
-                                imm1,
+                                zvo_m,
+                                imid,
                                 cols,
                             );
-                        }
-                        for r in 0..no {
-                            let n = m + 1 + 2 * r;
-                            let dst_row = &mut tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols];
-                            if n == nlat - 1 && m % 2 == 0 {
-                                dst_row.fill(T::ZERO);
-                                continue;
+                            if m > 0 && imm1 > 0 {
+                                let zw_blk = zwo.block_for_m(m, ntrunc);
+                                let zwo_m =
+                                    &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                                T::faer_gemm(
+                                    tmp,
+                                    no,
+                                    cols,
+                                    Accum::Add,
+                                    zw_blk,
+                                    no,
+                                    imm1,
+                                    true,
+                                    zwo_m,
+                                    imm1,
+                                    cols,
+                                );
                             }
-                            let nf = n_factors[n];
-                            let src_row = &tmp[r * cols..(r + 1) * cols];
-                            match mode {
-                                VectorMode::VrtDiv => {
-                                    for tk in 0..tile {
-                                        dst_row[4 * tk] = -nf * src_row[4 * tk];
-                                        dst_row[4 * tk + 1] = -nf * src_row[4 * tk + 1];
-                                        dst_row[4 * tk + 2] = nf * src_row[4 * tk + 2];
-                                        dst_row[4 * tk + 3] = nf * src_row[4 * tk + 3];
-                                    }
+                            for r in 0..no {
+                                let n = m + 1 + 2 * r;
+                                let dst_row = &mut tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols];
+                                if n == nlat - 1 && m % 2 == 0 {
+                                    dst_row.fill(T::ZERO);
+                                    continue;
                                 }
-                                VectorMode::DivOnly => {
-                                    for c in 0..cols {
-                                        dst_row[c] = -nf * src_row[c];
-                                    }
-                                }
-                                VectorMode::VrtOnly => {
-                                    for c in 0..cols {
-                                        dst_row[c] = nf * src_row[c];
-                                    }
-                                }
+                                scale_vec_spec_row(
+                                    dst_row,
+                                    &tmp[r * cols..(r + 1) * cols],
+                                    n_factors[n],
+                                    mode,
+                                    tile,
+                                );
                             }
                         }
-                    }
-                };
+                    };
 
-                if par_m {
-                    tri_blocks
-                        .par_iter_mut()
-                        .with_max_len(1)
-                        .for_each_init(|| vec![T::ZERO; max_rows * cols], run_vec_m);
+                    exec_tri_m(
+                        par_m,
+                        &mut tri_blocks,
+                        &|| vec![T::ZERO; max_rows * cols],
+                        &run_vec_m,
+                    );
                 } else {
-                    let mut tmp = vec![T::ZERO; max_rows * cols];
-                    for blk in &mut tri_blocks {
-                        run_vec_m(&mut tmp, blk);
-                    }
+                    self.getvrtdivspec_computed(
+                        tables,
+                        &rhs_zv_even,
+                        &rhs_zw_even,
+                        &rhs_zv_odd,
+                        &rhs_zw_odd,
+                        imm1_stride,
+                        imid_stride,
+                        mmax,
+                        ntrunc,
+                        tile,
+                        cols,
+                        mode,
+                        &n_factors,
+                        par_m,
+                        &mut tri_blocks,
+                    );
                 }
             }
 
@@ -2096,7 +2168,6 @@ impl FullGridEngine {
         }
 
         let tables = self.tables::<T>();
-        let vt: &VectorTables<T> = tables.ensure_vector();
         let imid = tables.imid;
         let imm1 = tables.imm1;
         let mmax = tables.mmax_vector.min(ntrunc + 1);
@@ -2133,10 +2204,8 @@ impl FullGridEngine {
         let mut vw_e_buf = vec![T::ZERO; mmax * max_imid_stride];
         let mut vw_o_buf = vec![T::ZERO; mmax * max_imm1_stride];
 
-        let max_rows = vt
-            .v_even
-            .rows_for_m(0, ntrunc)
-            .max(vt.v_odd.rows_for_m(0, ntrunc))
+        let max_rows = rows_even_for_m(0, ntrunc)
+            .max(rows_odd_for_m(0, ntrunc))
             .max(1);
 
         let mut start = 0usize;
@@ -2150,328 +2219,342 @@ impl FullGridEngine {
             let work_elems = eff_tile * plane;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            let do_uv_m = |scratch_rhs: &mut (Vec<T>, Vec<T>),
-                           (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
-                let (v_rhs, w_rhs) = scratch_rhs;
-                let ne = vt.v_even.rows_for_m(m, ntrunc);
-                let no = vt.v_odd.rows_for_m(m, ntrunc);
-                let m_base = spectral_offset(m, ntrunc);
-                let vwe_active = &mut vwe_m[..imid * cols];
-                let vwo_active = &mut vwo_m[..imm1 * cols];
+            if !self.is_computed() {
+                let vt = tables.ensure_vector_for(ntrunc);
+                let do_uv_m = |scratch_rhs: &mut (Vec<T>, Vec<T>),
+                               (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
+                    let (v_rhs, w_rhs) = scratch_rhs;
+                    let ne = vt.v_even.rows_for_m(m, ntrunc);
+                    let no = vt.v_odd.rows_for_m(m, ntrunc);
+                    let m_base = spectral_offset(m, ntrunc);
+                    let vwe_active = &mut vwe_m[..imid * cols];
+                    let vwo_active = &mut vwo_m[..imm1 * cols];
 
-                match (has_div, has_vrt) {
-                    (true, true) => {
-                        if ne == 0 {
+                    match (has_div, has_vrt) {
+                        (true, true) => {
+                            if ne == 0 {
+                                vwe_active.fill(T::ZERO);
+                                vwo_active.fill(T::ZERO);
+                            } else {
+                                for r in 0..ne {
+                                    let n = m + 2 * r;
+                                    let nm = m_base + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                    let row_off = r * cols;
+                                    for tk in 0..tile {
+                                        let (bre, bim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let d = divspec.unwrap()[[start + tk, nm]];
+                                            if is_grad {
+                                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                            } else {
+                                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                            }
+                                        };
+                                        let (ncre, ncim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let v = vrtspec.unwrap()[[start + tk, nm]];
+                                            (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                        };
+                                        v_rhs[row_off + 2 * tk] = bre;
+                                        v_rhs[row_off + 2 * tk + 1] = bim;
+                                        v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
+                                        v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
+                                        w_rhs[row_off + 2 * tk] = ncim;
+                                        w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                        w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
+                                        w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
+                                    }
+                                }
+                                if imm1 > 0 {
+                                    let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm(
+                                        vwo_active, imm1, cols, Accum::Replace, v_blk, imm1, ne, false,
+                                        v_rhs, ne, cols,
+                                    );
+                                }
+                                if m > 0 && imid > 0 {
+                                    let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm(
+                                        vwe_active, imid, cols, Accum::Replace, w_blk, imid, ne, false,
+                                        w_rhs, ne, cols,
+                                    );
+                                } else {
+                                    vwe_active.fill(T::ZERO);
+                                }
+                            }
+
+                            if no > 0 {
+                                for r in 0..no {
+                                    let n = m + 1 + 2 * r;
+                                    let nm = m_base + 1 + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == nlat - 1 && m % 2 == 0;
+                                    let row_off = r * cols;
+                                    for tk in 0..tile {
+                                        let (bre, bim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let d = divspec.unwrap()[[start + tk, nm]];
+                                            if is_grad {
+                                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                            } else {
+                                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                            }
+                                        };
+                                        let (ncre, ncim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let v = vrtspec.unwrap()[[start + tk, nm]];
+                                            (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                        };
+                                        v_rhs[row_off + 2 * tk] = bre;
+                                        v_rhs[row_off + 2 * tk + 1] = bim;
+                                        v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
+                                        v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
+                                        w_rhs[row_off + 2 * tk] = ncim;
+                                        w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                        w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
+                                        w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
+                                    }
+                                }
+                                if imid > 0 {
+                                    let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm(
+                                        vwe_active, imid, cols, Accum::Add, v_blk, imid, no, false,
+                                        v_rhs, no, cols,
+                                    );
+                                }
+                                if m > 0 && imm1 > 0 {
+                                    let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm(
+                                        vwo_active, imm1, cols, Accum::Add, w_blk, imm1, no, false,
+                                        w_rhs, no, cols,
+                                    );
+                                }
+                            }
+                        }
+                        (true, false) => {
                             vwe_active.fill(T::ZERO);
                             vwo_active.fill(T::ZERO);
-                        } else {
-                            for r in 0..ne {
-                                let n = m + 2 * r;
-                                let nm = m_base + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
-                                let row_off = r * cols;
-                                for tk in 0..tile {
-                                    let (bre, bim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let d = divspec.unwrap()[[start + tk, nm]];
-                                        if is_grad {
-                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
-                                        } else {
-                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                                        }
-                                    };
-                                    let (ncre, ncim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let v = vrtspec.unwrap()[[start + tk, nm]];
-                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
-                                    };
-                                    v_rhs[row_off + 2 * tk] = bre;
-                                    v_rhs[row_off + 2 * tk + 1] = bim;
-                                    v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
-                                    v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
-                                    w_rhs[row_off + 2 * tk] = ncim;
-                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
-                                    w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
-                                    w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
-                                }
-                            }
-                            if imm1 > 0 {
-                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
-                                T::faer_gemm(
-                                    vwo_active, imm1, cols, Accum::Replace, v_blk, imm1, ne, false,
-                                    v_rhs, ne, cols,
-                                );
-                            }
-                            if m > 0 && imid > 0 {
-                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
-                                T::faer_gemm(
-                                    vwe_active, imid, cols, Accum::Replace, w_blk, imid, ne, false,
-                                    w_rhs, ne, cols,
-                                );
-                            } else {
-                                vwe_active.fill(T::ZERO);
-                            }
-                        }
-
-                        if no > 0 {
-                            for r in 0..no {
-                                let n = m + 1 + 2 * r;
-                                let nm = m_base + 1 + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == nlat - 1 && m % 2 == 0;
-                                let row_off = r * cols;
-                                for tk in 0..tile {
-                                    let (bre, bim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let d = divspec.unwrap()[[start + tk, nm]];
-                                        if is_grad {
-                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
-                                        } else {
-                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                                        }
-                                    };
-                                    let (ncre, ncim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let v = vrtspec.unwrap()[[start + tk, nm]];
-                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
-                                    };
-                                    v_rhs[row_off + 2 * tk] = bre;
-                                    v_rhs[row_off + 2 * tk + 1] = bim;
-                                    v_rhs[row_off + rhs_half_cols + 2 * tk] = ncre;
-                                    v_rhs[row_off + rhs_half_cols + 2 * tk + 1] = ncim;
-                                    w_rhs[row_off + 2 * tk] = ncim;
-                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
-                                    w_rhs[row_off + rhs_half_cols + 2 * tk] = -bim;
-                                    w_rhs[row_off + rhs_half_cols + 2 * tk + 1] = bre;
-                                }
-                            }
-                            if imid > 0 {
-                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm(
-                                    vwe_active, imid, cols, Accum::Add, v_blk, imid, no, false,
-                                    v_rhs, no, cols,
-                                );
-                            }
-                            if m > 0 && imm1 > 0 {
-                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm(
-                                    vwo_active, imm1, cols, Accum::Add, w_blk, imm1, no, false,
-                                    w_rhs, no, cols,
-                                );
-                            }
-                        }
-                    }
-                    (true, false) => {
-                        vwe_active.fill(T::ZERO);
-                        vwo_active.fill(T::ZERO);
-                        let div = divspec.unwrap();
-                        if ne > 0 {
-                            for r in 0..ne {
-                                let n = m + 2 * r;
-                                let nm = m_base + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
-                                let row_off = r * rhs_half_cols;
-                                for tk in 0..tile {
-                                    let (bre, bim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let d = div[[start + tk, nm]];
-                                        if is_grad {
-                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
-                                        } else {
-                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                                        }
-                                    };
-                                    v_rhs[row_off + 2 * tk] = bre;
-                                    v_rhs[row_off + 2 * tk + 1] = bim;
-                                    w_rhs[row_off + 2 * tk] = -bim;
-                                    w_rhs[row_off + 2 * tk + 1] = bre;
-                                    if let Some(sb) = divspec_b {
-                                        let (bre_b, bim_b) = if skip {
+                            let div = divspec.unwrap();
+                            if ne > 0 {
+                                for r in 0..ne {
+                                    let n = m + 2 * r;
+                                    let nm = m_base + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                    let row_off = r * rhs_half_cols;
+                                    for tk in 0..tile {
+                                        let (bre, bim) = if skip {
                                             (T::ZERO, T::ZERO)
                                         } else {
-                                            let db = sb[[start + tk, nm]];
-                                            (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                            let d = div[[start + tk, nm]];
+                                            if is_grad {
+                                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                            } else {
+                                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                            }
                                         };
-                                        let idx = tile + tk;
-                                        v_rhs[row_off + 2 * idx] = bre_b;
-                                        v_rhs[row_off + 2 * idx + 1] = bim_b;
-                                        w_rhs[row_off + 2 * idx] = -bim_b;
-                                        w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                        v_rhs[row_off + 2 * tk] = bre;
+                                        v_rhs[row_off + 2 * tk + 1] = bim;
+                                        w_rhs[row_off + 2 * tk] = -bim;
+                                        w_rhs[row_off + 2 * tk + 1] = bre;
+                                        if let Some(sb) = divspec_b {
+                                            let (bre_b, bim_b) = if skip {
+                                                (T::ZERO, T::ZERO)
+                                            } else {
+                                                let db = sb[[start + tk, nm]];
+                                                (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                            };
+                                            let idx = tile + tk;
+                                            v_rhs[row_off + 2 * idx] = bre_b;
+                                            v_rhs[row_off + 2 * idx + 1] = bim_b;
+                                            w_rhs[row_off + 2 * idx] = -bim_b;
+                                            w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                        }
                                     }
                                 }
+                                if imm1 > 0 {
+                                    let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwo_active, imm1, cols, 0, Accum::Replace, v_blk, ne, v_rhs,
+                                        rhs_half_cols,
+                                    );
+                                }
+                                if m > 0 && imid > 0 {
+                                    let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwe_active, imid, cols, rhs_half_cols, Accum::Replace, w_blk,
+                                        ne, w_rhs, rhs_half_cols,
+                                    );
+                                }
                             }
-                            if imm1 > 0 {
-                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwo_active, imm1, cols, 0, Accum::Replace, v_blk, ne, v_rhs,
-                                    rhs_half_cols,
-                                );
-                            }
-                            if m > 0 && imid > 0 {
-                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwe_active, imid, cols, rhs_half_cols, Accum::Replace, w_blk,
-                                    ne, w_rhs, rhs_half_cols,
-                                );
-                            }
-                        }
-                        if no > 0 {
-                            for r in 0..no {
-                                let n = m + 1 + 2 * r;
-                                let nm = m_base + 1 + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == nlat - 1 && m % 2 == 0;
-                                let row_off = r * rhs_half_cols;
-                                for tk in 0..tile {
-                                    let (bre, bim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let d = div[[start + tk, nm]];
-                                        if is_grad {
-                                            (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
-                                        } else {
-                                            (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
-                                        }
-                                    };
-                                    v_rhs[row_off + 2 * tk] = bre;
-                                    v_rhs[row_off + 2 * tk + 1] = bim;
-                                    w_rhs[row_off + 2 * tk] = -bim;
-                                    w_rhs[row_off + 2 * tk + 1] = bre;
-                                    if let Some(sb) = divspec_b {
-                                        let (bre_b, bim_b) = if skip {
+                            if no > 0 {
+                                for r in 0..no {
+                                    let n = m + 1 + 2 * r;
+                                    let nm = m_base + 1 + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == nlat - 1 && m % 2 == 0;
+                                    let row_off = r * rhs_half_cols;
+                                    for tk in 0..tile {
+                                        let (bre, bim) = if skip {
                                             (T::ZERO, T::ZERO)
                                         } else {
-                                            let db = sb[[start + tk, nm]];
-                                            (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                            let d = div[[start + tk, nm]];
+                                            if is_grad {
+                                                (nf * d.re, if m == 0 { T::ZERO } else { nf * d.im })
+                                            } else {
+                                                (-nf * d.re, if m == 0 { T::ZERO } else { -nf * d.im })
+                                            }
                                         };
-                                        let idx = tile + tk;
-                                        v_rhs[row_off + 2 * idx] = bre_b;
-                                        v_rhs[row_off + 2 * idx + 1] = bim_b;
-                                        w_rhs[row_off + 2 * idx] = -bim_b;
-                                        w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                        v_rhs[row_off + 2 * tk] = bre;
+                                        v_rhs[row_off + 2 * tk + 1] = bim;
+                                        w_rhs[row_off + 2 * tk] = -bim;
+                                        w_rhs[row_off + 2 * tk + 1] = bre;
+                                        if let Some(sb) = divspec_b {
+                                            let (bre_b, bim_b) = if skip {
+                                                (T::ZERO, T::ZERO)
+                                            } else {
+                                                let db = sb[[start + tk, nm]];
+                                                (nf * db.re, if m == 0 { T::ZERO } else { nf * db.im })
+                                            };
+                                            let idx = tile + tk;
+                                            v_rhs[row_off + 2 * idx] = bre_b;
+                                            v_rhs[row_off + 2 * idx + 1] = bim_b;
+                                            w_rhs[row_off + 2 * idx] = -bim_b;
+                                            w_rhs[row_off + 2 * idx + 1] = bre_b;
+                                        }
                                     }
                                 }
-                            }
-                            if imid > 0 {
-                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwe_active, imid, cols, 0, Accum::Replace, v_blk, no, v_rhs,
-                                    rhs_half_cols,
-                                );
-                            }
-                            if m > 0 && imm1 > 0 {
-                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, w_blk,
-                                    no, w_rhs, rhs_half_cols,
-                                );
-                            }
-                        }
-                    }
-                    (false, true) => {
-                        vwe_active.fill(T::ZERO);
-                        vwo_active.fill(T::ZERO);
-                        let vrt = vrtspec.unwrap();
-                        if ne > 0 {
-                            for r in 0..ne {
-                                let n = m + 2 * r;
-                                let nm = m_base + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
-                                let row_off = r * rhs_half_cols;
-                                for tk in 0..tile {
-                                    let (ncre, ncim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let v = vrt[[start + tk, nm]];
-                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
-                                    };
-                                    v_rhs[row_off + 2 * tk] = ncre;
-                                    v_rhs[row_off + 2 * tk + 1] = ncim;
-                                    w_rhs[row_off + 2 * tk] = ncim;
-                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                if imid > 0 {
+                                    let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwe_active, imid, cols, 0, Accum::Replace, v_blk, no, v_rhs,
+                                        rhs_half_cols,
+                                    );
+                                }
+                                if m > 0 && imm1 > 0 {
+                                    let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, w_blk,
+                                        no, w_rhs, rhs_half_cols,
+                                    );
                                 }
                             }
-                            if imm1 > 0 {
-                                let v_blk = vt.v_even.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, v_blk,
-                                    ne, v_rhs, rhs_half_cols,
-                                );
-                            }
-                            if m > 0 && imid > 0 {
-                                let w_blk = vt.w_even.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwe_active, imid, cols, 0, Accum::Replace, w_blk, ne, w_rhs,
-                                    rhs_half_cols,
-                                );
-                            }
                         }
-                        if no > 0 {
-                            for r in 0..no {
-                                let n = m + 1 + 2 * r;
-                                let nm = m_base + 1 + 2 * r;
-                                let nf = n_factors[n];
-                                let skip = n == nlat - 1 && m % 2 == 0;
-                                let row_off = r * rhs_half_cols;
-                                for tk in 0..tile {
-                                    let (ncre, ncim) = if skip {
-                                        (T::ZERO, T::ZERO)
-                                    } else {
-                                        let v = vrt[[start + tk, nm]];
-                                        (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
-                                    };
-                                    v_rhs[row_off + 2 * tk] = ncre;
-                                    v_rhs[row_off + 2 * tk + 1] = ncim;
-                                    w_rhs[row_off + 2 * tk] = ncim;
-                                    w_rhs[row_off + 2 * tk + 1] = -ncre;
+                        (false, true) => {
+                            vwe_active.fill(T::ZERO);
+                            vwo_active.fill(T::ZERO);
+                            let vrt = vrtspec.unwrap();
+                            if ne > 0 {
+                                for r in 0..ne {
+                                    let n = m + 2 * r;
+                                    let nm = m_base + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == 0 || (n == nlat - 1 && m % 2 == 0);
+                                    let row_off = r * rhs_half_cols;
+                                    for tk in 0..tile {
+                                        let (ncre, ncim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let v = vrt[[start + tk, nm]];
+                                            (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                        };
+                                        v_rhs[row_off + 2 * tk] = ncre;
+                                        v_rhs[row_off + 2 * tk + 1] = ncim;
+                                        w_rhs[row_off + 2 * tk] = ncim;
+                                        w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                    }
+                                }
+                                if imm1 > 0 {
+                                    let v_blk = vt.v_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwo_active, imm1, cols, rhs_half_cols, Accum::Replace, v_blk,
+                                        ne, v_rhs, rhs_half_cols,
+                                    );
+                                }
+                                if m > 0 && imid > 0 {
+                                    let w_blk = vt.w_even.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwe_active, imid, cols, 0, Accum::Replace, w_blk, ne, w_rhs,
+                                        rhs_half_cols,
+                                    );
                                 }
                             }
-                            if imid > 0 {
-                                let v_blk = vt.v_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwe_active, imid, cols, rhs_half_cols, Accum::Replace, v_blk,
-                                    no, v_rhs, rhs_half_cols,
-                                );
-                            }
-                            if m > 0 && imm1 > 0 {
-                                let w_blk = vt.w_odd.block_for_m(m, ntrunc);
-                                T::faer_gemm_dst_subcols(
-                                    vwo_active, imm1, cols, 0, Accum::Replace, w_blk, no, w_rhs,
-                                    rhs_half_cols,
-                                );
+                            if no > 0 {
+                                for r in 0..no {
+                                    let n = m + 1 + 2 * r;
+                                    let nm = m_base + 1 + 2 * r;
+                                    let nf = n_factors[n];
+                                    let skip = n == nlat - 1 && m % 2 == 0;
+                                    let row_off = r * rhs_half_cols;
+                                    for tk in 0..tile {
+                                        let (ncre, ncim) = if skip {
+                                            (T::ZERO, T::ZERO)
+                                        } else {
+                                            let v = vrt[[start + tk, nm]];
+                                            (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
+                                        };
+                                        v_rhs[row_off + 2 * tk] = ncre;
+                                        v_rhs[row_off + 2 * tk + 1] = ncim;
+                                        w_rhs[row_off + 2 * tk] = ncim;
+                                        w_rhs[row_off + 2 * tk + 1] = -ncre;
+                                    }
+                                }
+                                if imid > 0 {
+                                    let v_blk = vt.v_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwe_active, imid, cols, rhs_half_cols, Accum::Replace, v_blk,
+                                        no, v_rhs, rhs_half_cols,
+                                    );
+                                }
+                                if m > 0 && imm1 > 0 {
+                                    let w_blk = vt.w_odd.block_for_m(m, ntrunc);
+                                    T::faer_gemm_dst_subcols(
+                                        vwo_active, imm1, cols, 0, Accum::Replace, w_blk, no, w_rhs,
+                                        rhs_half_cols,
+                                    );
+                                }
                             }
                         }
+                        (false, false) => unreachable!(),
                     }
-                    (false, false) => unreachable!(),
-                }
-            };
+                };
 
-            if par_m {
-                vw_e_buf[..mmax * imid_stride]
-                    .par_chunks_mut(imid_stride)
-                    .zip(vw_o_buf[..mmax * imm1_stride].par_chunks_mut(imm1_stride))
-                    .enumerate()
-                    .for_each_init(
-                        || (vec![T::ZERO; max_rows * cols], vec![T::ZERO; max_rows * cols]),
-                        do_uv_m,
-                    );
+                exec_eo_m(
+                    par_m,
+                    &mut vw_e_buf,
+                    &mut vw_o_buf,
+                    imid_stride,
+                    imm1_stride,
+                    mmax,
+                    &|| (vec![T::ZERO; max_rows * cols], vec![T::ZERO; max_rows * cols]),
+                    &do_uv_m,
+                );
             } else {
-                let mut scratch_rhs = (vec![T::ZERO; max_rows * cols], vec![T::ZERO; max_rows * cols]);
-                for (m, pair) in vw_e_buf[..mmax * imid_stride]
-                    .chunks_mut(imid_stride)
-                    .zip(vw_o_buf[..mmax * imm1_stride].chunks_mut(imm1_stride))
-                    .enumerate()
-                {
-                    do_uv_m(&mut scratch_rhs, (m, pair));
-                }
+                let ctx = UvSpecCtx {
+                    vrtspec,
+                    divspec,
+                    divspec_b,
+                    has_vrt,
+                    has_div,
+                    is_grad,
+                    ntrunc,
+                    start,
+                    tile,
+                    eff_tile,
+                    cols,
+                    rhs_half_cols,
+                    mmax,
+                    imid_stride,
+                    imm1_stride,
+                    par_m,
+                };
+                self.getuv_computed(tables, &ctx, &n_factors, &mut vw_e_buf, &mut vw_o_buf);
             }
 
             // Step 3: c2r + unfold (u_geo = w, v_geo = -v_theta)
@@ -2749,8 +2832,13 @@ impl TypedTables for f32 {
     #[inline]
     fn get_tables(engine: &FullGridEngine) -> &ParityHarmonicTables<Self> {
         engine.tables_f32.get_or_init(|| {
-            ParityHarmonicTables::<f32>::new(engine.nlat, engine.nlon, engine.gridtype)
-                .expect("validated geometry")
+            ParityHarmonicTables::<f32>::new_with_max_ntrunc(
+                engine.nlat,
+                engine.nlon,
+                engine.gridtype,
+                engine.max_ntrunc,
+            )
+            .expect("validated geometry")
         })
     }
 
@@ -2760,13 +2848,18 @@ impl TypedTables for f32 {
     }
 }
 
-/// Double-precision tables (built on first use from `nlat`, `nlon` and `gridtype`) and FFT cache.
+/// Double-precision tables (built on first use from `nlat`, `nlon`, `gridtype` and `max_ntrunc`) and FFT cache.
 impl TypedTables for f64 {
     #[inline]
     fn get_tables(engine: &FullGridEngine) -> &ParityHarmonicTables<Self> {
         engine.tables_f64.get_or_init(|| {
-            ParityHarmonicTables::<f64>::new(engine.nlat, engine.nlon, engine.gridtype)
-                .expect("validated geometry")
+            ParityHarmonicTables::<f64>::new_with_max_ntrunc(
+                engine.nlat,
+                engine.nlon,
+                engine.gridtype,
+                engine.max_ntrunc,
+            )
+            .expect("validated geometry")
         })
     }
 
