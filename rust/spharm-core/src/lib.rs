@@ -18,6 +18,7 @@
 //! Derived from NCAR SPHEREPACK 3.2 (J. Adams and P. Swarztrauber), see LICENSE.spherepack.
 pub mod engine;
 pub mod fft;
+pub(crate) mod otf_engine;
 pub mod precision;
 pub mod reduced;
 pub mod spectral;
@@ -947,7 +948,7 @@ fn multsmoothfact<'py>(
 
 /// Spherical-harmonic transform engine for a full latitude-longitude grid (regular or Gaussian).
 ///
-/// Created with `RustSpharmCore(nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored")`. Grid fields are `(nt, nlat, nlon)` arrays (float32 or float64), spectral fields are `(nt, nmdim)` complex arrays in the triangular packing described in the module docs. Methods: `grdtospec`, `spectogrd`, `getvrtdivspec`, `getvrtspec`, `getdivspec`, `getuv`, `getpsichi`, `getpsi`, `getchi`, `getgrad`, `getgrad_pair`; read-only attributes `nlon`, `nlat`, `rsphere`, `gridtype`, `legfunc`.
+/// Created with `RustSpharmCore(nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored", max_ntrunc=None)`. Grid fields are `(nt, nlat, nlon)` arrays (float32 or float64), spectral fields are `(nt, nmdim)` complex arrays in the triangular packing described in the module docs. Methods: `grdtospec`, `spectogrd`, `getvrtdivspec`, `getvrtspec`, `getdivspec`, `getuv`, `getpsichi`, `getpsi`, `getchi`, `getgrad`, `getgrad_pair`; read-only attributes `nlon`, `nlat`, `rsphere`, `gridtype`, `legfunc`, `max_ntrunc`.
 ///
 /// Fortran: scalar analysis/synthesis `shaec`/`shaes`/`shagc`/`shags` and `shsec`/`shses`/`shsgc`/`shsgs`; vector analysis/synthesis `vhaec`/`vhaes`/`vhagc`/`vhags` and `vhsec`/`vhses`/`vhsgc`/`vhsgs`; spectral packing `onedtotwod*.f`, `twodtooned*.f`.
 ///
@@ -1217,7 +1218,7 @@ impl RustSpharmCore {
         mode: VectorMode,
         op_name: &str,
     ) -> PyResult<Py<PyAny>> {
-        let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
+        let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
         let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let u64 = if u32.is_none() {
@@ -1329,7 +1330,7 @@ impl RustSpharmCore {
         mode: VectorMode,
         op_name: &str,
     ) -> PyResult<Py<PyAny>> {
-        let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
+        let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
         let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let u64 = if u32.is_none() {
@@ -1400,25 +1401,43 @@ impl RustSpharmCore {
 impl RustSpharmCore {
     /// Create a full-grid transform engine.
     ///
-    /// Parameters: `nlon` (int, >= 4) number of longitudes; `nlat` (int, >= 3) number of latitudes; `rsphere` (float, > 0, default 6371200.0) sphere radius in metres, used by the vorticity/divergence/gradient scalings and by the Laplacian-type operators; `gridtype` (`"regular"` for equally spaced latitudes or `"gaussian"`); `legfunc` (`"stored"` or `"computed"`).
+    /// Parameters: `nlon` (int, >= 4) number of longitudes; `nlat` (int, >= 3) number of latitudes; `rsphere` (float, > 0, default 6371200.0) sphere radius in metres, used by the vorticity/divergence/gradient scalings and by the Laplacian-type operators; `gridtype` (`"regular"` for equally spaced latitudes or `"gaussian"`); `legfunc` (`"stored"` for lazily cached parity tables or `"computed"` for on-the-fly transforms with zero persistent table storage); `max_ntrunc` (int or None, default `nlat - 1`) upper truncation bound for validation and stored tables.
     ///
-    /// Raises `ValueError` for an invalid size, radius, `gridtype` or `legfunc`.
+    /// Raises `ValueError` for an invalid size, radius, `gridtype`, `legfunc`, or `max_ntrunc`.
     ///
-    /// Fortran: the `*i` initialisation routines (`shaeci`, `shaesi`, `shagci`, `shagsi`, `shseci`, ..., `vhaeci`, ...), which fill `wsave` for a given `nlat`, `nlon`. Here nothing is precomputed at construction: tables are built lazily on first use.
+    /// Fortran: the `*i` initialisation routines (`shaeci`, `shaesi`, `shagci`, `shagsi`, `shseci`, ..., `vhaeci`, ...), which fill `wsave` for a given `nlat`, `nlon`. Here nothing is precomputed at construction: tables are built lazily on first use in `"stored"` mode and omitted in `"computed"` mode.
     ///
-    /// Difference from Fortran: `legfunc` mirrors the SPHEREPACK choice between recomputing ("c" variants, e.g. `shaec`) and storing ("s" variants, e.g. `shaes`) the associated Legendre functions; in this module the value is validated and exposed through the `legfunc` getter, but it does not select a different code path.
+    /// Difference from Fortran: `legfunc` selects `"stored"` (cached parity tables) versus `"computed"` (on-the-fly polar-safe recurrence and windowed regular Clenshaw-Curtis weights).
     #[new]
-    #[pyo3(signature = (nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored"))]
+    #[pyo3(signature = (nlon, nlat, rsphere=6371200.0, gridtype="regular", legfunc="stored", max_ntrunc=None))]
     fn new(
         nlon: usize,
         nlat: usize,
         rsphere: f64,
         gridtype: &str,
         legfunc: &str,
+        max_ntrunc: Option<isize>,
     ) -> PyResult<Self> {
+        let max_ntrunc = match max_ntrunc {
+            None => None,
+            Some(t) if t < 0 => {
+                return Err(PyValueError::new_err(format!(
+                    "max_ntrunc must be between 0 and {}, got {t}",
+                    nlat.saturating_sub(1)
+                )));
+            }
+            Some(t) if nlat >= 3 && (t as usize) >= nlat => {
+                return Err(PyValueError::new_err(format!(
+                    "max_ntrunc must be between 0 and {}, got {t}",
+                    nlat - 1
+                )));
+            }
+            Some(t) => Some(t as usize),
+        };
         let gt = GridType::parse(gridtype).map_err(to_py_err)?;
-        let engine = FullGridEngine::new(nlon, nlat, rsphere, gt, legfunc.to_string())
-            .map_err(to_py_err)?;
+        let engine =
+            FullGridEngine::new(nlon, nlat, rsphere, gt, legfunc.to_string(), max_ntrunc)
+                .map_err(to_py_err)?;
         Ok(Self { engine })
     }
 
@@ -1455,6 +1474,17 @@ impl RustSpharmCore {
         &self.engine.legfunc
     }
 
+    /// Maximum spherical harmonic degree permitted by this engine (`<= nlat - 1`).
+    #[getter]
+    fn max_ntrunc(&self) -> usize {
+        self.engine.max_ntrunc
+    }
+
+    /// Total heap bytes currently allocated by cached scalar and vector parity tables.
+    fn _cached_table_bytes(&self) -> usize {
+        self.engine.cached_table_bytes()
+    }
+
     /// Spectral analysis of scalar grids: grid values to packed spherical-harmonic coefficients.
     ///
     /// Parameters: `datagrid` (float32 or float64 array of shape `(nt, nlat, nlon)`), latitude rows north to south unless `south_to_north=True`; `ntrunc` (int or None, default None meaning `nlat - 1`) triangular truncation, `0 <= ntrunc <= nlat - 1`; `south_to_north` (bool, default False) set True when the latitude rows run from south to north.
@@ -1476,7 +1506,7 @@ impl RustSpharmCore {
         ntrunc: Option<isize>,
         south_to_north: bool,
     ) -> PyResult<Py<PyAny>> {
-        let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
+        let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
         if let Ok(a32) = datagrid.extract::<PyReadonlyArray3<'py, f32>>() {
             return self.run_grdtospec(py, a32, ntrunc, south_to_north);
         }
@@ -1508,7 +1538,7 @@ impl RustSpharmCore {
     ) -> PyResult<Py<PyAny>> {
         if let Ok(s32) = dataspec.extract::<PyReadonlyArray2<'py, Complex32>>() {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(s32.shape(), self.engine.nlat - 1, "spectogrd")?;
+                validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "spectogrd")?;
             let mut own = Vec::new();
             let vc = view2_c32(&s32, &mut own);
             let mut out = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
@@ -1521,7 +1551,7 @@ impl RustSpharmCore {
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(s64.shape(), self.engine.nlat - 1, "spectogrd")?;
+                validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "spectogrd")?;
             let mut own = Vec::new();
             let vc = view2_c64(&s64, &mut own);
             let mut out = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
@@ -1650,7 +1680,7 @@ impl RustSpharmCore {
 
         if let (Some(v), Some(d)) = (&v32, &d32) {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(v.shape(), self.engine.nlat - 1, "getuv")?;
+                validate_spec2_shape(v.shape(), self.engine.max_ntrunc, "getuv")?;
             if v.shape() != d.shape() {
                 return Err(PyValueError::new_err(
                     "vrtspec and divspec must have the same shape",
@@ -1685,7 +1715,7 @@ impl RustSpharmCore {
 
         if let (Some(v), Some(d)) = (&v64, &d64) {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(v.shape(), self.engine.nlat - 1, "getuv")?;
+                validate_spec2_shape(v.shape(), self.engine.max_ntrunc, "getuv")?;
             if v.shape() != d.shape() {
                 return Err(PyValueError::new_err(
                     "vrtspec and divspec must have the same shape",
@@ -1741,7 +1771,7 @@ impl RustSpharmCore {
         ntrunc: Option<isize>,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
+        let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
         let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
         let u64 = if u32.is_none() {
@@ -1840,7 +1870,7 @@ impl RustSpharmCore {
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         if let Ok(s32) = dataspec.extract::<PyReadonlyArray2<'py, Complex32>>() {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(s32.shape(), self.engine.nlat - 1, "getgrad")?;
+                validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "getgrad")?;
             let mut own = Vec::new();
             let vc = view2_c32(&s32, &mut own);
             let mut out_u = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
@@ -1868,7 +1898,7 @@ impl RustSpharmCore {
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(s64.shape(), self.engine.nlat - 1, "getgrad")?;
+                validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "getgrad")?;
             let mut own = Vec::new();
             let vc = view2_c64(&s64, &mut own);
             let mut out_u = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
@@ -1917,7 +1947,7 @@ impl RustSpharmCore {
             spec_b.extract::<PyReadonlyArray2<'py, Complex32>>(),
         ) {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(a32.shape(), self.engine.nlat - 1, "getgrad_pair")?;
+                validate_spec2_shape(a32.shape(), self.engine.max_ntrunc, "getgrad_pair")?;
             if a32.shape() != b32.shape() {
                 return Err(PyValueError::new_err(
                     "spec_a and spec_b must have the same shape",
@@ -1933,7 +1963,7 @@ impl RustSpharmCore {
             spec_b.extract::<PyReadonlyArray2<'py, Complex64>>(),
         ) {
             let (nt, _nmdim, ntrunc) =
-                validate_spec2_shape(a64.shape(), self.engine.nlat - 1, "getgrad_pair")?;
+                validate_spec2_shape(a64.shape(), self.engine.max_ntrunc, "getgrad_pair")?;
             if a64.shape() != b64.shape() {
                 return Err(PyValueError::new_err(
                     "spec_a and spec_b must have the same shape",

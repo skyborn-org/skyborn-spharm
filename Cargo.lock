@@ -1170,7 +1170,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "spharm-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "faer",
  "num-complex",
@@ -1184,7 +1184,10 @@ dependencies = [
 
 [[package]]
 name = "spharm-math"
-version = "0.2.2"
+version = "0.2.3"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "spindle"

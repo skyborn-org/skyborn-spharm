@@ -31,14 +31,17 @@
 //! - Tables are stored per `m` as parity-split row blocks (`ParityTable`), not as the Fortran
 //!   `pmn(imid, ...)`/`zin(imid, nlat, 3)` work arrays packed in `wshaes`, `wvhaes`, ...
 //! - No workspace/`wsave` arrays and no `lsave`/`lwork` sizes or `ierror` returns: construction
-//!   returns `Result` and tables are initialised lazily and once (`OnceLock`).
+//!   returns `Result` and tables are initialised lazily (`RwLock` + growth) up to `max_ntrunc`.
 //! - `f64` is used internally; stored values are converted to the table scalar type `T`.
 
 use std::f64::consts::PI;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, RwLock};
+
+use rayon::prelude::*;
 
 use crate::gauss::gaussian_colats_wts;
-use crate::regular_weights::{compute_regular_scalar_z, compute_regular_vector_zw};
+use crate::otf::{FixedMState, GeometryTrig};
+use crate::regular_weights::{stream_regular_scalar_z_windowed, stream_regular_vector_zw_windowed};
 use crate::SpharmFloat;
 
 /// Grid type supported by `ParityHarmonicTables`.
@@ -93,7 +96,7 @@ pub struct ParityTable<T> {
     pub stride: usize,
     /// Number of zonal wavenumbers `m = 0..mmax` stored.
     pub mmax: usize,
-    /// Number of colatitudes of the full grid.
+    /// Number of colatitudes of the full grid (or `max_degree + 1` for bounded tables).
     pub nlat: usize,
     /// `true` if the rows hold `n - m` even, `false` for `n - m` odd.
     pub is_even_nm: bool,
@@ -197,29 +200,63 @@ impl<T> ParityTable<T> {
         let row_idx = self.row_offsets[m] + local_row;
         let dst = &mut self.data[row_idx * self.stride..(row_idx + 1) * self.stride];
         for (d, &v) in dst.iter_mut().zip(values.iter().take(self.stride)) {
-            *d = T::from_f64(v);
+            *d = T::from_basis_f64(v);
         }
+    }
+
+    /// Total heap bytes allocated by this table's value buffer and row offset index.
+    #[inline]
+    pub fn bytes_allocated(&self) -> usize {
+        self.data.len() * std::mem::size_of::<T>()
+            + self.row_offsets.len() * std::mem::size_of::<usize>()
+    }
+
+    /// Split `data` into disjoint per-`m` mutable slices `(m, nrows, slice)` for lock-free
+    /// parallel population across zonal wavenumbers `0..self.mmax`.
+    pub(crate) fn split_m_blocks_mut(&mut self) -> Vec<(usize, usize, &mut [T])> {
+        let mut out = Vec::with_capacity(self.mmax);
+        let mut rem = self.data.as_mut_slice();
+        for m in 0..self.mmax {
+            let rows = self.row_offsets[m + 1] - self.row_offsets[m];
+            let elems = rows * self.stride;
+            let (head, tail) = rem.split_at_mut(elems);
+            rem = tail;
+            out.push((m, rows, head));
+        }
+        out
     }
 }
 
-/// Parity-split scalar synthesis ($\bar{P}_n^m$) and analysis ($Z_n^m$) tables.
+/// Parity-split scalar synthesis ($\bar{P}_n^m$) and optional analysis ($Z_n^m$) tables.
 ///
-/// Analysis tables $Z_n^m$ come from Gaussian weights times $\bar P_n^m$ on Gaussian grids and
-/// from the Clenshaw-Curtis functions on regular grids.
+/// On regular grids, $Z_n^m$ are the Clenshaw-Curtis quadrature functions (`Some(...)`). On
+/// Gaussian grids, $Z_n^m = w_i \bar{P}_n^m$ is not materialized (`None`), saving half the memory.
 /// Fortran: shaes.f / shses.f / shags.f (scalar tables and `wshaes`, `wshses`, `wshags` packing).
 #[derive(Debug, Clone)]
 pub struct ScalarTables<T> {
+    /// Maximum spherical harmonic degree stored in this table set.
+    pub max_ntrunc: usize,
     /// Synthesis $\bar{P}_n^m(\theta_i)$ for $n - m$ even (`stride = imid`).
     pub p_even: ParityTable<T>,
     /// Synthesis $\bar{P}_n^m(\theta_i)$ for $n - m$ odd (`stride = imm1`).
     pub p_odd: ParityTable<T>,
-    /// Analysis quadrature kernel $Z_n^m(\theta_i)$ for $n - m$ even (`stride = imid`).
-    pub z_even: ParityTable<T>,
-    /// Analysis quadrature kernel $Z_n^m(\theta_i)$ for $n - m$ odd (`stride = imm1`).
-    pub z_odd: ParityTable<T>,
+    /// Analysis quadrature kernel $Z_n^m(\theta_i)$ for $n - m$ even (`stride = imid`), `None` on Gaussian grids.
+    pub z_even: Option<ParityTable<T>>,
+    /// Analysis quadrature kernel $Z_n^m(\theta_i)$ for $n - m$ odd (`stride = imm1`), `None` on Gaussian grids.
+    pub z_odd: Option<ParityTable<T>>,
 }
 
-/// Parity-split vector synthesis ($V_n^m, W_n^m$) and analysis ($Z_{v,n}^m, Z_{w,n}^m$) tables.
+impl<T> ScalarTables<T> {
+    /// Total heap bytes allocated by all populated tables in this set.
+    pub fn bytes_allocated(&self) -> usize {
+        self.p_even.bytes_allocated()
+            + self.p_odd.bytes_allocated()
+            + self.z_even.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self.z_odd.as_ref().map_or(0, ParityTable::bytes_allocated)
+    }
+}
+
+/// Parity-split vector synthesis ($V_n^m, W_n^m$) and optional analysis ($Z_{v,n}^m, Z_{w,n}^m$) tables.
 ///
 /// Tables are categorized by `(n - m)` parity:
 /// - `v_even`, `zv_even` (`n - m` even): equatorially ODD (`stride = imm1`).
@@ -227,14 +264,17 @@ pub struct ScalarTables<T> {
 /// - `w_even`, `zw_even` (`n - m` even): equatorially EVEN (`stride = imid`).
 /// - `w_odd`, `zw_odd` (`n - m` odd): equatorially ODD (`stride = imm1`).
 ///
+/// On Gaussian grids `zv_*` and `zw_*` are `None` (weighting uses `weights_nh` directly).
 /// SPHEREPACK `ndo1`/`ndo2` rule (`n = nlat - 1` with `m` even) and `n = 0` are pre-zeroed.
 ///
 /// Fortran: the `ndo1`/`ndo2` limits in vhaes.f / vhses.f (also vhags.f): with
 /// `mlat = nlat mod 2`, `ndo1 = nlat - 1` if `mlat != 0` (else `nlat`) and `ndo2 = nlat - 1` if
 /// `mlat == 0` (else `nlat`). The `zv_*`/`zw_*` tables are the vector analysis kernels
-/// (Clenshaw-Curtis on regular grids, Gaussian weights times $V$, $W$ on Gaussian grids).
+/// (Clenshaw-Curtis on regular grids).
 #[derive(Debug, Clone)]
 pub struct VectorTables<T> {
+    /// Maximum spherical harmonic degree stored in this table set.
+    pub max_ntrunc: usize,
     /// $\bar V_n^m$ for $n - m$ even: equatorially odd (`stride = imm1`).
     pub v_even: ParityTable<T>,
     /// $\bar V_n^m$ for $n - m$ odd: equatorially even (`stride = imid`).
@@ -243,14 +283,28 @@ pub struct VectorTables<T> {
     pub w_even: ParityTable<T>,
     /// $\bar W_n^m$ for $n - m$ odd: equatorially odd (`stride = imm1`).
     pub w_odd: ParityTable<T>,
-    /// Analysis kernel $Z_{v,n}^m$ for $n - m$ even (`stride = imm1`).
-    pub zv_even: ParityTable<T>,
-    /// Analysis kernel $Z_{v,n}^m$ for $n - m$ odd (`stride = imid`).
-    pub zv_odd: ParityTable<T>,
-    /// Analysis kernel $Z_{w,n}^m$ for $n - m$ even (`stride = imid`).
-    pub zw_even: ParityTable<T>,
-    /// Analysis kernel $Z_{w,n}^m$ for $n - m$ odd (`stride = imm1`).
-    pub zw_odd: ParityTable<T>,
+    /// Analysis kernel $Z_{v,n}^m$ for $n - m$ even (`stride = imm1`), `None` on Gaussian grids.
+    pub zv_even: Option<ParityTable<T>>,
+    /// Analysis kernel $Z_{v,n}^m$ for $n - m$ odd (`stride = imid`), `None` on Gaussian grids.
+    pub zv_odd: Option<ParityTable<T>>,
+    /// Analysis kernel $Z_{w,n}^m$ for $n - m$ even (`stride = imid`), `None` on Gaussian grids.
+    pub zw_even: Option<ParityTable<T>>,
+    /// Analysis kernel $Z_{w,n}^m$ for $n - m$ odd (`stride = imm1`), `None` on Gaussian grids.
+    pub zw_odd: Option<ParityTable<T>>,
+}
+
+impl<T> VectorTables<T> {
+    /// Total heap bytes allocated by all populated tables in this set.
+    pub fn bytes_allocated(&self) -> usize {
+        self.v_even.bytes_allocated()
+            + self.v_odd.bytes_allocated()
+            + self.w_even.bytes_allocated()
+            + self.w_odd.bytes_allocated()
+            + self.zv_even.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self.zv_odd.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self.zw_even.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self.zw_odd.as_ref().map_or(0, ParityTable::bytes_allocated)
+    }
 }
 
 /// Compute northern-hemisphere $\bar{P}_n^m(\theta_i)$ in `f64` via `dnlfk`/`dnlft` ($m=0,1$)
@@ -404,11 +458,22 @@ pub(crate) fn stream_pbar_nh<F>(
     }
 }
 
-/// Equatorial-parity-split spherical harmonic tables with lazy scalar/vector initialization.
+#[inline]
+fn store_row_slice<T: SpharmFloat>(blk: &mut [T], local_row: usize, stride: usize, src: &[f64]) {
+    if stride == 0 {
+        return;
+    }
+    let dst = &mut blk[local_row * stride..(local_row + 1) * stride];
+    for (d, &v) in dst.iter_mut().zip(src.iter().take(stride)) {
+        *d = T::from_basis_f64(v);
+    }
+}
+
+/// Equatorial-parity-split spherical harmonic tables with lazy, degree-bounded initialization.
 ///
 /// Fortran: the combined initialisation of SPHEREPACK `shaesi`/`shsesi` (scalar), `vhaesi`/`vhsesi`
 /// (vector) and `shagsi`/`vhagsi` (Gaussian), minus the FFT work arrays. Scalar and vector tables
-/// are built independently on first use.
+/// are built independently on first use and grow on demand up to `max_ntrunc`.
 #[derive(Debug)]
 pub struct ParityHarmonicTables<T: SpharmFloat> {
     /// Number of colatitudes (`nlat >= 3`).
@@ -423,34 +488,52 @@ pub struct ParityHarmonicTables<T: SpharmFloat> {
     pub mmax_scalar: usize,
     /// Vector zonal wavenumber count, `min(nlat, (nlon + 1)/2)` (Fortran `mmax` in vhaes/vhses).
     pub mmax_vector: usize,
+    /// Maximum spherical harmonic degree permitted by this table handle (`< nlat`).
+    pub max_ntrunc: usize,
     /// Regular (equally spaced, poles included) or Gaussian grid.
     pub gridtype: GridType,
     /// Northern-hemisphere colatitudes in radians (`len = imid`).
     pub colats_nh: Vec<f64>,
     /// Northern-hemisphere Gaussian weights (`len = imid`) for Gaussian grids, empty for Regular.
     pub weights_nh: Vec<f64>,
-    scalar: OnceLock<ScalarTables<T>>,
-    vector: OnceLock<VectorTables<T>>,
+    /// Precomputed `weights_nh[i] / nlon` cast to `T` (`len = imid`) for Gaussian grids, empty for Regular.
+    pub weights_div_nlon: Vec<T>,
+    /// Precomputed trigonometric geometry and sectorial constants $c_m$.
+    pub geom: GeometryTrig,
+    scalar: RwLock<Option<Arc<ScalarTables<T>>>>,
+    scalar_build_lock: Mutex<()>,
+    vector: RwLock<Option<Arc<VectorTables<T>>>>,
+    vector_build_lock: Mutex<()>,
 }
 
 impl<T: SpharmFloat> ParityHarmonicTables<T> {
-    /// Construct harmonic table metadata and grid geometry (`gaqd` for Gaussian, uniform colatitudes for Regular).
+    /// Construct harmonic table metadata and grid geometry (`gaqd` for Gaussian, uniform colatitudes
+    /// for Regular) with `max_ntrunc = nlat - 1`.
     ///
-    /// Errors: `nlat < 3` and `nlon < 1` return `Err` (the Fortran drivers report an invalid
-    /// `nlat` as `ierror = 1` and an invalid `nlon` as `ierror = 2`).
-    ///
-    /// Regular grid: `colats_nh[i] = i * pi/(nlat-1)` for `i = 0..imid` (Fortran
-    /// `dt = pi/(nlat-1)`, `th = (i-1)*dt`). Gaussian grid: the first `imid` colatitudes and weights
-    /// of the `gaqd` nodes. `imid = (nlat+1)/2`, `imm1 = nlat/2`, `mmax_scalar = min(nlat, nlon/2+1)`,
-    /// `mmax_vector = min(nlat, (nlon+1)/2)`.
+    /// Errors: `nlat < 3` and `nlon < 1` return `Err`.
     ///
     /// Fortran: shaes.f (`shaesi`), vhaes.f (`vhaesi`), gaqd.f (Gaussian nodes and weights)
     pub fn new(nlat: usize, nlon: usize, gridtype: GridType) -> Result<Self, String> {
+        Self::new_with_max_ntrunc(nlat, nlon, gridtype, nlat.saturating_sub(1))
+    }
+
+    /// Construct harmonic table metadata and grid geometry capped at `max_ntrunc` (`max_ntrunc < nlat`).
+    pub fn new_with_max_ntrunc(
+        nlat: usize,
+        nlon: usize,
+        gridtype: GridType,
+        max_ntrunc: usize,
+    ) -> Result<Self, String> {
         if nlat < 3 {
             return Err(format!("nlat must be >= 3, got {nlat}"));
         }
         if nlon < 1 {
             return Err(format!("nlon must be >= 1, got {nlon}"));
+        }
+        if max_ntrunc >= nlat {
+            return Err(format!(
+                "max_ntrunc must be < nlat ({nlat}), got {max_ntrunc}"
+            ));
         }
 
         let imid = (nlat + 1) / 2;
@@ -472,6 +555,18 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
             }
         };
 
+        let weights_div_nlon = if gridtype == GridType::Gaussian {
+            let inv_nlon = 1.0 / (nlon as f64);
+            weights_nh
+                .iter()
+                .map(|&w| T::from_f64(w * inv_nlon))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let geom = GeometryTrig::new(nlat, &colats_nh);
+
         Ok(Self {
             nlat,
             nlon,
@@ -479,116 +574,204 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
             imm1,
             mmax_scalar,
             mmax_vector,
+            max_ntrunc,
             gridtype,
             colats_nh,
             weights_nh,
-            scalar: OnceLock::new(),
-            vector: OnceLock::new(),
+            weights_div_nlon,
+            geom,
+            scalar: RwLock::new(None),
+            scalar_build_lock: Mutex::new(()),
+            vector: RwLock::new(None),
+            vector_build_lock: Mutex::new(()),
         })
     }
 
-    /// Return (lazily initializing if needed) the parity-split scalar tables.
-    ///
-    /// Difference from Fortran: tables are built once on first use (`OnceLock`), not eagerly in
-    /// `shaesi`/`shsesi`/`shagsi`.
-    pub fn ensure_scalar(&self) -> &ScalarTables<T> {
-        self.scalar.get_or_init(|| self.build_scalar())
+    /// Return (lazily initializing up to `self.max_ntrunc`) the parity-split scalar tables.
+    pub fn ensure_scalar(&self) -> Arc<ScalarTables<T>> {
+        self.ensure_scalar_for(self.max_ntrunc)
     }
 
-    /// Return (lazily initializing if needed) the parity-split vector tables.
-    ///
-    /// Difference from Fortran: built once on first use (`OnceLock`), not eagerly in
-    /// `vhaesi`/`vhsesi`/`vhagsi`.
-    pub fn ensure_vector(&self) -> &VectorTables<T> {
-        self.vector.get_or_init(|| self.build_vector())
+    /// Return (lazily initializing up to `self.max_ntrunc`) the parity-split vector tables.
+    pub fn ensure_vector(&self) -> Arc<VectorTables<T>> {
+        self.ensure_vector_for(self.max_ntrunc)
+    }
+
+    /// Return scalar tables covering at least `min(ntrunc, self.max_ntrunc)`, growing on demand.
+    pub fn ensure_scalar_for(&self, ntrunc: usize) -> Arc<ScalarTables<T>> {
+        let req = ntrunc.min(self.max_ntrunc);
+        {
+            let guard = self.scalar.read().unwrap();
+            if let Some(ref existing) = *guard {
+                if existing.max_ntrunc >= req {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let _build_guard = self.scalar_build_lock.lock().unwrap();
+        let target = {
+            let guard = self.scalar.read().unwrap();
+            match *guard {
+                Some(ref existing) if existing.max_ntrunc >= req => {
+                    return Arc::clone(existing);
+                }
+                Some(ref existing) => req
+                    .max(existing.max_ntrunc.saturating_mul(2))
+                    .min(self.max_ntrunc),
+                None => req,
+            }
+        };
+        let built = Arc::new(self.build_scalar(target));
+        let mut wguard = self.scalar.write().unwrap();
+        *wguard = Some(Arc::clone(&built));
+        built
+    }
+
+    /// Return vector tables covering at least `min(ntrunc, self.max_ntrunc)`, growing on demand.
+    pub fn ensure_vector_for(&self, ntrunc: usize) -> Arc<VectorTables<T>> {
+        let req = ntrunc.min(self.max_ntrunc);
+        {
+            let guard = self.vector.read().unwrap();
+            if let Some(ref existing) = *guard {
+                if existing.max_ntrunc >= req {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let _build_guard = self.vector_build_lock.lock().unwrap();
+        let target = {
+            let guard = self.vector.read().unwrap();
+            match *guard {
+                Some(ref existing) if existing.max_ntrunc >= req => {
+                    return Arc::clone(existing);
+                }
+                Some(ref existing) => req
+                    .max(existing.max_ntrunc.saturating_mul(2))
+                    .min(self.max_ntrunc),
+                None => req,
+            }
+        };
+        let built = Arc::new(self.build_vector(target));
+        let mut wguard = self.vector.write().unwrap();
+        *wguard = Some(Arc::clone(&built));
+        built
     }
 
     /// Return already-initialized scalar tables if present.
-    ///
-    /// No direct Fortran counterpart (non-initialising accessor).
-    pub fn scalar_if_init(&self) -> Option<&ScalarTables<T>> {
-        self.scalar.get()
+    pub fn scalar_if_init(&self) -> Option<Arc<ScalarTables<T>>> {
+        self.scalar.read().unwrap().as_ref().map(Arc::clone)
     }
 
     /// Return already-initialized vector tables if present.
-    ///
-    /// No direct Fortran counterpart (non-initialising accessor).
-    pub fn vector_if_init(&self) -> Option<&VectorTables<T>> {
-        self.vector.get()
+    pub fn vector_if_init(&self) -> Option<Arc<VectorTables<T>>> {
+        self.vector.read().unwrap().as_ref().map(Arc::clone)
     }
 
-    /// Build all scalar tables $\bar P_n^m$ and $Z_n^m$ for `m < mmax_scalar`.
-    ///
-    /// $\bar P_n^m$ is streamed with `stream_pbar_nh` and split by `n - m` parity. Gaussian grids
-    /// set $Z = w_i \bar P_n^m$ with the northern-hemisphere Gaussian weights; regular grids fill
-    /// $Z$ from `compute_regular_scalar_z`. Rows excluded by the regular-grid `ndo` rule stay zero.
-    ///
-    /// Fortran: shaes.f / shaesi (via `sea1`, `ses1` in sphcom.f), shags.f / shagsi
-    fn build_scalar(&self) -> ScalarTables<T> {
-        let mut p_even = ParityTable::allocate_zero(self.nlat, self.mmax_scalar, self.imid, true);
-        let mut p_odd = ParityTable::allocate_zero(self.nlat, self.mmax_scalar, self.imm1, false);
-        let mut z_even = ParityTable::allocate_zero(self.nlat, self.mmax_scalar, self.imid, true);
-        let mut z_odd = ParityTable::allocate_zero(self.nlat, self.mmax_scalar, self.imm1, false);
+    /// Total heap bytes currently allocated by cached scalar and vector parity tables.
+    pub fn cached_table_bytes(&self) -> usize {
+        let sb = self
+            .scalar
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |s| s.bytes_allocated());
+        let vb = self
+            .vector
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |v| v.bytes_allocated());
+        sb + vb
+    }
 
+    /// Build scalar tables $\bar P_n^m$ (and $Z_n^m$ on regular grids) up to `target_ntrunc`
+    /// in parallel across zonal wavenumbers `m`.
+    fn build_scalar(&self, target_ntrunc: usize) -> ScalarTables<T> {
+        let target = target_ntrunc.min(self.max_ntrunc);
+        let n_dim = target + 1;
+        let mmax = self.mmax_scalar.min(n_dim);
         let imid = self.imid;
+        let imm1 = self.imm1;
+        let n_max_grid = self.nlat - 1;
         let is_gaussian = self.gridtype == GridType::Gaussian;
-        let mut weighted_buf = vec![0.0_f64; imid];
 
-        stream_pbar_nh(
-            self.nlat,
-            self.nlat - 1,
-            self.mmax_scalar,
-            &self.colats_nh,
-            |n, m_lim, cur_p, _prev_p| {
-                for m in 0..=m_lim {
-                    // Parity split: n - m even rows go to the even tables (stride imid); n - m odd rows go to
-                    // the odd tables (stride imm1, the equator row is dropped).
-                    // SPHEREPACK regular-grid ndo rule (shaes/shses):
-                    // at n == nlat - 1 with m odd, sin((nlat-1)*theta) vanishes on all nodes.
-                    // Fortran shaes.f / shses.f: ndo = nlat for the first loop when nlat is odd (nlat - 1 when
-                    // even), and the opposite for the second loop. Both loops skip np1 = nlat (n = nlat - 1) for odd m.
-                    if !is_gaussian && n == self.nlat - 1 && m % 2 == 1 {
-                        continue;
-                    }
-                    let row = &cur_p[m * imid..(m + 1) * imid];
-                    if (n - m) % 2 == 0 {
-                        p_even.set_row_from_f64(m, n, row);
-                        // Gaussian analysis: Z = wts(i) * Pbar (weights multiply pbar in the Fortran analysis sums).
-                        if is_gaussian {
-                            for i in 0..imid {
-                                weighted_buf[i] = row[i] * self.weights_nh[i];
-                            }
-                            z_even.set_row_from_f64(m, n, &weighted_buf);
-                        }
-                    } else {
-                        p_odd.set_row_from_f64(m, n, row);
-                        if is_gaussian {
-                            for i in 0..self.imm1 {
-                                weighted_buf[i] = row[i] * self.weights_nh[i];
-                            }
-                            z_odd.set_row_from_f64(m, n, &weighted_buf[..self.imm1]);
-                        }
-                    }
-                }
-            },
-        );
+        let mut p_even = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+        let mut p_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
 
-        // Regular grid: Z comes from the Clenshaw-Curtis functions (Fortran zfin1/zfini1);
-        // the same ndo rule (n = nlat - 1 with odd m) is skipped.
-        if !is_gaussian {
-            compute_regular_scalar_z(self.nlat, self.mmax_scalar, &self.colats_nh, |m, n, row| {
-                if n == self.nlat - 1 && m % 2 == 1 {
-                    return;
-                }
-                if (n - m) % 2 == 0 {
-                    z_even.set_row_from_f64(m, n, row);
-                } else {
-                    z_odd.set_row_from_f64(m, n, row);
-                }
-            });
+        {
+            let even_blocks = p_even.split_m_blocks_mut();
+            let odd_blocks = p_odd.split_m_blocks_mut();
+            even_blocks
+                .into_par_iter()
+                .zip(odd_blocks.into_par_iter())
+                .for_each_init(
+                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                    |(state, p_row), ((m, _ne, pe_blk), (_m_o, _no, po_blk))| {
+                        state.init_strip(&self.geom, m, 0, imid);
+                        for n in m..=target {
+                            if n > m {
+                                state.step_to_next(&self.geom, m, n);
+                            }
+                            // SPHEREPACK regular-grid ndo rule: skip n == nlat - 1 for odd m.
+                            if !is_gaussian && n == n_max_grid && m % 2 == 1 {
+                                continue;
+                            }
+                            state.emit_p_into(p_row);
+                            let local_row = (n - m) / 2;
+                            if (n - m) % 2 == 0 {
+                                store_row_slice(pe_blk, local_row, imid, p_row);
+                            } else {
+                                store_row_slice(po_blk, local_row, imm1, p_row);
+                            }
+                        }
+                    },
+                );
         }
 
+        let (z_even, z_odd) = if is_gaussian {
+            (None, None)
+        } else {
+            let mut ze = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+            let mut zo = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
+            let mut ze_blocks = ze.split_m_blocks_mut();
+            let mut zo_blocks = zo.split_m_blocks_mut();
+
+            stream_regular_scalar_z_windowed(
+                self.nlat,
+                target,
+                mmax,
+                &self.colats_nh,
+                8,
+                |m_start, m_end, n_stride, win_buf| {
+                    let ze_win = &mut ze_blocks[m_start..m_end];
+                    let zo_win = &mut zo_blocks[m_start..m_end];
+                    ze_win
+                        .par_iter_mut()
+                        .zip(zo_win.par_iter_mut())
+                        .for_each(|((m, _ne, ze_blk), (_m_o, _no, zo_blk))| {
+                            let m = *m;
+                            let m_off = (m - m_start) * n_stride * imid;
+                            for n in m..=target {
+                                if n == n_max_grid && m % 2 == 1 {
+                                    continue;
+                                }
+                                let row = &win_buf[m_off + n * imid..m_off + (n + 1) * imid];
+                                let local_row = (n - m) / 2;
+                                if (n - m) % 2 == 0 {
+                                    store_row_slice(ze_blk, local_row, imid, row);
+                                } else {
+                                    store_row_slice(zo_blk, local_row, imm1, row);
+                                }
+                            }
+                        });
+                },
+            );
+
+            (Some(ze), Some(zo))
+        };
+
         ScalarTables {
+            max_ntrunc: target,
             p_even,
             p_odd,
             z_even,
@@ -596,218 +779,164 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
         }
     }
 
-    /// Build all vector tables $\bar V_n^m$, $\bar W_n^m$, $Z_{v,n}^m$, $Z_{w,n}^m$ for `m < mmax_vector`.
-    ///
-    /// From the streamed $\bar P_n^m$ (in `stream_pbar_nh`, requested up to `mmax + 1` orders):
-    /// - $\bar V_n^0 = -\bar P_n^1$;
-    /// - $\bar V_n^m = [\sqrt{(n+m)(n-m+1)}\,\bar P_n^{m-1} - \sqrt{(n-m)(n+m+1)}\,\bar P_n^{m+1}] / \sqrt{4n(n+1)}$ for `1 <= m < n`;
-    /// - $\bar V_n^n = \bar P_n^{n-1} / \sqrt{2(n+1)}$;
-    /// - $\bar W_n^m = d\,[\sqrt{(n+m)(n+m-1)}\,\bar P_{n-1}^{m-1} + \sqrt{(n-m)(n-m-1)}\,\bar P_{n-1}^{m+1}]$,
-    ///   $d = \sqrt{(2n+1)/(4n(n+1)(2n-1))}$, the second term absent for `m >= n - 1`.
-    ///
-    /// Rows `n = 0` and, on regular grids, `n = nlat - 1` with even `m` (the `ndo1`/`ndo2` rule) stay zero.
-    /// Gaussian grids weight each row by the Gaussian weights to get $Z_v$, $Z_w$; regular grids use
-    /// `compute_regular_vector_zw`.
-    ///
-    /// Fortran: sphcom.f / vbinit, wbinit, vbin, wbin (V, W), zvinit, zwinit (Z_v, Z_w); vhaes.f, vhses.f, vhags.f
-    ///
-    /// Difference from Fortran: V and W are formed directly from $\bar P$ here; the Fortran init
-    /// routines build them from their own trigonometric-series/recurrence tables.
-    fn build_vector(&self) -> VectorTables<T> {
-        let mmax = self.mmax_vector;
-        let mut v_even = ParityTable::allocate_zero(self.nlat, mmax, self.imm1, true);
-        let mut v_odd = ParityTable::allocate_zero(self.nlat, mmax, self.imid, false);
-        let mut w_even = ParityTable::allocate_zero(self.nlat, mmax, self.imid, true);
-        let mut w_odd = ParityTable::allocate_zero(self.nlat, mmax, self.imm1, false);
-
-        let mut zv_even = ParityTable::allocate_zero(self.nlat, mmax, self.imm1, true);
-        let mut zv_odd = ParityTable::allocate_zero(self.nlat, mmax, self.imid, false);
-        let mut zw_even = ParityTable::allocate_zero(self.nlat, mmax, self.imid, true);
-        let mut zw_odd = ParityTable::allocate_zero(self.nlat, mmax, self.imm1, false);
-
+    /// Build vector tables $\bar V_n^m$, $\bar W_n^m$ (and $Z_{v,n}^m$, $Z_{w,n}^m$ on regular grids)
+    /// up to `target_ntrunc` in parallel across zonal wavenumbers `m`.
+    fn build_vector(&self, target_ntrunc: usize) -> VectorTables<T> {
+        let target = target_ntrunc.min(self.max_ntrunc);
+        let n_dim = target + 1;
+        let mmax = self.mmax_vector.min(n_dim);
         let imid = self.imid;
         let imm1 = self.imm1;
-        let nlat = self.nlat;
+        let n_max_grid = self.nlat - 1;
         let is_gaussian = self.gridtype == GridType::Gaussian;
 
-        // Gaussian grids: Z_v = wts * V and Z_w = wts * W, row by row; regular grids use the
-        // Clenshaw-Curtis functions computed in compute_regular_vector_zw below.
-        // We need P_{n}^{m+1} for V_n^m (m < n) and P_{n-1}^{m+1} for W_n^m (m < n-1),
-        // so request up to mmax + 1 (clamped to nlat).
-        let p_m_cap = (mmax + 1).min(nlat);
-        let mut v_buf = vec![0.0_f64; imid];
-        let mut w_buf = vec![0.0_f64; imid];
-        let mut zv_buf = vec![0.0_f64; imid];
-        let mut zw_buf = vec![0.0_f64; imid];
+        let mut v_even = ParityTable::allocate_zero(n_dim, mmax, imm1, true);
+        let mut v_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
+        let mut w_even = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+        let mut w_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
 
-        stream_pbar_nh(
-            nlat,
-            nlat - 1,
-            p_m_cap,
-            &self.colats_nh,
-            |n, _m_lim, cur_p, prev_p| {
-                if n == 0 {
-                    return;
-                }
-                let nf = n as f64;
-                let max_m_vec = n.min(mmax - 1);
+        {
+            let ve_blocks = v_even.split_m_blocks_mut();
+            let vo_blocks = v_odd.split_m_blocks_mut();
+            let we_blocks = w_even.split_m_blocks_mut();
+            let wo_blocks = w_odd.split_m_blocks_mut();
 
-                // V_n^0 = -P_n^1 (always exists for n >= 1 since p_m_cap >= 2)
-                {
-                    let p1 = &cur_p[imid..2 * imid];
-                    for i in 0..imid {
-                        v_buf[i] = -p1[i];
-                    }
-                    // Fortran vhaes.f / vhses.f / vhags.f: with mlat = nlat mod 2, ndo1 = nlat - 1 if mlat != 0 and
-                    // ndo2 = nlat - 1 if mlat == 0 (else nlat); the np1 loops stop there, so degree n = nlat - 1 is skipped for even m.
-                    // SPHEREPACK ndo1/ndo2 rule: n == nlat - 1 with m even is zeroed
-                    if !(n == nlat - 1) {
-                        if n % 2 == 0 {
-                            v_even.set_row_from_f64(0, n, &v_buf[..imm1]);
-                            if is_gaussian {
-                                for i in 0..imm1 {
-                                    zv_buf[i] = v_buf[i] * self.weights_nh[i];
+            ve_blocks
+                .into_par_iter()
+                .zip(vo_blocks.into_par_iter())
+                .zip(we_blocks.into_par_iter())
+                .zip(wo_blocks.into_par_iter())
+                .for_each_init(
+                    || {
+                        (
+                            FixedMState::new(imid),
+                            vec![0.0_f64; imid],
+                            vec![0.0_f64; imid],
+                        )
+                    },
+                    |(state, v_buf, w_buf),
+                     ((((m, _, ve_blk), (_, _, vo_blk)), (_, _, we_blk)), (_, _, wo_blk))| {
+                        if m == 0 {
+                            if target < 1 {
+                                return;
+                            }
+                            // V_n^0 = -P_n^1 for n = 1..=target; W_n^0 = 0.
+                            state.init_strip(&self.geom, 1, 0, imid);
+                            for n in 1..=target {
+                                if n > 1 {
+                                    state.step_to_next(&self.geom, 1, n);
                                 }
-                                zv_even.set_row_from_f64(0, n, &zv_buf[..imm1]);
+                                if n == n_max_grid {
+                                    continue;
+                                }
+                                state.emit_neg_p_into(v_buf);
+                                let local_row = n / 2;
+                                if n % 2 == 0 {
+                                    store_row_slice(ve_blk, local_row, imm1, v_buf);
+                                } else {
+                                    store_row_slice(vo_blk, local_row, imid, v_buf);
+                                }
                             }
                         } else {
-                            v_odd.set_row_from_f64(0, n, &v_buf);
-                            if is_gaussian {
-                                for i in 0..imid {
-                                    zv_buf[i] = v_buf[i] * self.weights_nh[i];
+                            state.init_strip(&self.geom, m, 0, imid);
+                            for n in m..=target {
+                                if n > m {
+                                    state.step_to_next(&self.geom, m, n);
                                 }
-                                zv_odd.set_row_from_f64(0, n, &zv_buf);
+                                // SPHEREPACK ndo1/ndo2 rule: skip n == nlat - 1 for even m.
+                                if n == n_max_grid && m % 2 == 0 {
+                                    continue;
+                                }
+                                state.emit_vw_into(&self.geom, m, n, v_buf, w_buf);
+                                let local_row = (n - m) / 2;
+                                if (n - m) % 2 == 0 {
+                                    store_row_slice(ve_blk, local_row, imm1, v_buf);
+                                    store_row_slice(we_blk, local_row, imid, w_buf);
+                                } else {
+                                    store_row_slice(vo_blk, local_row, imid, v_buf);
+                                    store_row_slice(wo_blk, local_row, imm1, w_buf);
+                                }
                             }
                         }
-                    }
-                }
-
-                // 1 <= m <= min(n - 1, mmax - 1) for V_n^m
-                // V_n^m = (sqrt((n+m)(n-m+1)) P_n^{m-1} - sqrt((n-m)(n+m+1)) P_n^{m+1}) / sqrt(4 n (n+1)).
-                let dcf_v = (4.0 * nf * (nf + 1.0)).sqrt();
-                let m_hi_v = (n - 1).min(mmax - 1);
-                for m in 1..=m_hi_v {
-                    if n == nlat - 1 && m % 2 == 0 {
-                        continue;
-                    }
-                    let mf = m as f64;
-                    let abel = ((nf + mf) * (nf - mf + 1.0)).sqrt() / dcf_v;
-                    let bbel = ((nf - mf) * (nf + mf + 1.0)).sqrt() / dcf_v;
-                    let p_mm1 = &cur_p[(m - 1) * imid..m * imid];
-                    let p_mp1 = &cur_p[(m + 1) * imid..(m + 2) * imid];
-                    for i in 0..imid {
-                        v_buf[i] = abel * p_mm1[i] - bbel * p_mp1[i];
-                    }
-                    if (n - m) % 2 == 0 {
-                        v_even.set_row_from_f64(m, n, &v_buf[..imm1]);
-                        if is_gaussian {
-                            for i in 0..imm1 {
-                                zv_buf[i] = v_buf[i] * self.weights_nh[i];
-                            }
-                            zv_even.set_row_from_f64(m, n, &zv_buf[..imm1]);
-                        }
-                    } else {
-                        v_odd.set_row_from_f64(m, n, &v_buf);
-                        if is_gaussian {
-                            for i in 0..imid {
-                                zv_buf[i] = v_buf[i] * self.weights_nh[i];
-                            }
-                            zv_odd.set_row_from_f64(m, n, &zv_buf);
-                        }
-                    }
-                }
-
-                // m = n for V_n^n (n - m == 0, even): V_n^n = P_n^{n-1} / sqrt(2*(n+1))
-                if n <= mmax - 1 && !(n == nlat - 1 && n % 2 == 0) {
-                    let denom = (2.0 * (nf + 1.0)).sqrt();
-                    let p_nm1 = &cur_p[(n - 1) * imid..n * imid];
-                    for i in 0..imm1 {
-                        v_buf[i] = p_nm1[i] / denom;
-                    }
-                    v_even.set_row_from_f64(n, n, &v_buf[..imm1]);
-                    if is_gaussian {
-                        for i in 0..imm1 {
-                            zv_buf[i] = v_buf[i] * self.weights_nh[i];
-                        }
-                        zv_even.set_row_from_f64(n, n, &zv_buf[..imm1]);
-                    }
-                }
-
-                // 1 <= m <= min(n, mmax - 1) for W_n^m
-                // W_n^m = dcf_w (sqrt((n+m)(n+m-1)) P_{n-1}^{m-1} + sqrt((n-m)(n-m-1)) P_{n-1}^{m+1}); the second term is absent for m >= n-1.
-                let dcf_w = ((2.0 * nf + 1.0) / (4.0 * nf * (nf + 1.0) * (2.0 * nf - 1.0))).sqrt();
-                for m in 1..=max_m_vec {
-                    if n == nlat - 1 && m % 2 == 0 {
-                        continue;
-                    }
-                    let mf = m as f64;
-                    let abel = dcf_w * ((nf + mf) * (nf + mf - 1.0)).sqrt();
-                    let prev_mm1 = &prev_p[(m - 1) * imid..m * imid];
-                    if m < n - 1 {
-                        let bbel = dcf_w * ((nf - mf) * (nf - mf - 1.0)).sqrt();
-                        let prev_mp1 = &prev_p[(m + 1) * imid..(m + 2) * imid];
-                        for i in 0..imid {
-                            w_buf[i] = abel * prev_mm1[i] + bbel * prev_mp1[i];
-                        }
-                    } else {
-                        for i in 0..imid {
-                            w_buf[i] = abel * prev_mm1[i];
-                        }
-                    }
-
-                    if (n - m) % 2 == 0 {
-                        w_even.set_row_from_f64(m, n, &w_buf);
-                        if is_gaussian {
-                            for i in 0..imid {
-                                zw_buf[i] = w_buf[i] * self.weights_nh[i];
-                            }
-                            zw_even.set_row_from_f64(m, n, &zw_buf);
-                        }
-                    } else {
-                        w_odd.set_row_from_f64(m, n, &w_buf[..imm1]);
-                        if is_gaussian {
-                            for i in 0..imm1 {
-                                zw_buf[i] = w_buf[i] * self.weights_nh[i];
-                            }
-                            zw_odd.set_row_from_f64(m, n, &zw_buf[..imm1]);
-                        }
-                    }
-                }
-            },
-        );
-
-        // Regular grid: Z_v, Z_w from the Clenshaw-Curtis functions.
-        if !is_gaussian {
-            compute_regular_vector_zw(
-                nlat,
-                mmax,
-                &self.colats_nh,
-                |m, n, row| {
-                    // Zero rows: n = 0, and n = nlat - 1 with even m (ndo1/ndo2 rule).
-                    if n == 0 || (n == nlat - 1 && m % 2 == 0) {
-                        return;
-                    }
-                    if (n - m) % 2 == 0 {
-                        zv_even.set_row_from_f64(m, n, &row[..imm1]);
-                    } else {
-                        zv_odd.set_row_from_f64(m, n, row);
-                    }
-                },
-                |m, n, row| {
-                    // Zero rows: n = 0, m = 0 (W vanishes), and n = nlat - 1 with even m (ndo1/ndo2 rule).
-                    if n == 0 || m == 0 || (n == nlat - 1 && m % 2 == 0) {
-                        return;
-                    }
-                    if (n - m) % 2 == 0 {
-                        zw_even.set_row_from_f64(m, n, row);
-                    } else {
-                        zw_odd.set_row_from_f64(m, n, &row[..imm1]);
-                    }
-                },
-            );
+                    },
+                );
         }
 
+        let (zv_even, zv_odd, zw_even, zw_odd) = if is_gaussian {
+            (None, None, None, None)
+        } else {
+            let mut zve = ParityTable::allocate_zero(n_dim, mmax, imm1, true);
+            let mut zvo = ParityTable::allocate_zero(n_dim, mmax, imid, false);
+            let mut zwe = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+            let mut zwo = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
+
+            let mut zve_blocks = zve.split_m_blocks_mut();
+            let mut zvo_blocks = zvo.split_m_blocks_mut();
+            let mut zwe_blocks = zwe.split_m_blocks_mut();
+            let mut zwo_blocks = zwo.split_m_blocks_mut();
+
+            stream_regular_vector_zw_windowed(
+                self.nlat,
+                target,
+                mmax,
+                &self.colats_nh,
+                8,
+                |m_start, m_end, n_stride, win_buf| {
+                    let zve_win = &mut zve_blocks[m_start..m_end];
+                    let zvo_win = &mut zvo_blocks[m_start..m_end];
+                    zve_win
+                        .par_iter_mut()
+                        .zip(zvo_win.par_iter_mut())
+                        .for_each(|((m, _, zve_blk), (_, _, zvo_blk))| {
+                            let m = *m;
+                            let m_off = (m - m_start) * n_stride * imid;
+                            for n in m..=target {
+                                if n == 0 || (n == n_max_grid && m % 2 == 0) {
+                                    continue;
+                                }
+                                let row = &win_buf[m_off + n * imid..m_off + (n + 1) * imid];
+                                let local_row = (n - m) / 2;
+                                if (n - m) % 2 == 0 {
+                                    store_row_slice(zve_blk, local_row, imm1, row);
+                                } else {
+                                    store_row_slice(zvo_blk, local_row, imid, row);
+                                }
+                            }
+                        });
+                },
+                |m_start, m_end, n_stride, win_buf| {
+                    let zwe_win = &mut zwe_blocks[m_start..m_end];
+                    let zwo_win = &mut zwo_blocks[m_start..m_end];
+                    zwe_win
+                        .par_iter_mut()
+                        .zip(zwo_win.par_iter_mut())
+                        .for_each(|((m, _, zwe_blk), (_, _, zwo_blk))| {
+                            let m = *m;
+                            if m == 0 {
+                                return;
+                            }
+                            let m_off = (m - m_start) * n_stride * imid;
+                            for n in m..=target {
+                                if n == 0 || (n == n_max_grid && m % 2 == 0) {
+                                    continue;
+                                }
+                                let row = &win_buf[m_off + n * imid..m_off + (n + 1) * imid];
+                                let local_row = (n - m) / 2;
+                                if (n - m) % 2 == 0 {
+                                    store_row_slice(zwe_blk, local_row, imid, row);
+                                } else {
+                                    store_row_slice(zwo_blk, local_row, imm1, row);
+                                }
+                            }
+                        });
+                },
+            );
+
+            (Some(zve), Some(zvo), Some(zwe), Some(zwo))
+        };
+
         VectorTables {
+            max_ntrunc: target,
             v_even,
             v_odd,
             w_even,

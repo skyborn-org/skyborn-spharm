@@ -27,6 +27,7 @@
 pub mod gauss;
 pub mod geodesic;
 pub mod legendre;
+pub mod otf;
 pub mod reduced;
 pub mod regular_weights;
 pub mod tables;
@@ -36,6 +37,7 @@ use std::fmt::Debug;
 pub use gauss::{gaussian_colats_wts, gaussian_lats_wts};
 pub use geodesic::icosahedral_geodesic;
 pub use legendre::{get_legendre_pbar, legendre_pbar};
+pub use otf::{FixedMState, GeometryTrig};
 pub use reduced::{ReducedBasisData, ReducedRowBasis};
 pub use tables::{GridType, ParityHarmonicTables, ParityTable, ScalarTables, VectorTables};
 
@@ -52,6 +54,10 @@ pub trait SpharmFloat: Copy + Send + Sync + Debug + 'static {
     const ZERO: Self;
     /// Converts an `f64` result into the storage type (a rounding cast for `f32`).
     fn from_f64(v: f64) -> Self;
+    /// Converts a harmonic basis value (`P`, `V`, `W`, `Z`) into storage precision, flushing
+    /// subnormal / near-subnormal magnitudes (`< 1e-20` for `f32`, `< 1e-250` for `f64`) to `0.0`
+    /// so SIMD GEMM never hits x86_64 subnormal microcode traps.
+    fn from_basis_f64(v: f64) -> Self;
     /// Widens a stored value back to `f64` (exact for both implementations).
     fn to_f64(self) -> f64;
 }
@@ -62,6 +68,14 @@ impl SpharmFloat for f32 {
     #[inline]
     fn from_f64(v: f64) -> Self {
         v as f32
+    }
+    #[inline]
+    fn from_basis_f64(v: f64) -> Self {
+        if v.abs() < 1e-20 {
+            0.0
+        } else {
+            v as f32
+        }
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -75,6 +89,14 @@ impl SpharmFloat for f64 {
     #[inline]
     fn from_f64(v: f64) -> Self {
         v
+    }
+    #[inline]
+    fn from_basis_f64(v: f64) -> Self {
+        if v.abs() < 1e-250 {
+            0.0
+        } else {
+            v
+        }
     }
     #[inline]
     fn to_f64(self) -> f64 {
@@ -202,16 +224,29 @@ mod tests {
                 };
                 let ne = sc.p_even.rows_for_m(m, n_max);
                 let pe = sc.p_even.block_for_m(m, n_max);
-                let ze = sc.z_even.block_for_m(m, n_max);
+                let ze = sc.z_even.as_ref().map(|z| z.block_for_m(m, n_max));
+                if grid == GridType::Gaussian {
+                    assert!(sc.z_even.is_none() && sc.z_odd.is_none());
+                } else {
+                    assert!(sc.z_even.is_some() && sc.z_odd.is_some());
+                }
                 for r1 in 0..ne {
                     for r2 in 0..ne {
                         let mut dot = 0.0_f64;
                         for i in 0..tables.imm1 {
-                            dot += 2.0 * ze[r1 * tables.imid + i] * pe[r2 * tables.imid + i];
+                            let z_val = match ze {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * pe[r1 * tables.imid + i],
+                            };
+                            dot += 2.0 * z_val * pe[r2 * tables.imid + i];
                         }
                         if is_odd_nlat {
                             let i = tables.imid - 1;
-                            dot += ze[r1 * tables.imid + i] * pe[r2 * tables.imid + i];
+                            let z_val = match ze {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * pe[r1 * tables.imid + i],
+                            };
+                            dot += z_val * pe[r2 * tables.imid + i];
                         }
                         let expected = if r1 == r2 { 1.0 } else { 0.0 };
                         assert!(
@@ -223,12 +258,16 @@ mod tests {
 
                 let no = sc.p_odd.rows_for_m(m, n_max);
                 let po = sc.p_odd.block_for_m(m, n_max);
-                let zo = sc.z_odd.block_for_m(m, n_max);
+                let zo = sc.z_odd.as_ref().map(|z| z.block_for_m(m, n_max));
                 for r1 in 0..no {
                     for r2 in 0..no {
                         let mut dot = 0.0_f64;
                         for i in 0..tables.imm1 {
-                            dot += 2.0 * zo[r1 * tables.imm1 + i] * po[r2 * tables.imm1 + i];
+                            let z_val = match zo {
+                                Some(z) => z[r1 * tables.imm1 + i],
+                                None => tables.weights_nh[i] * po[r1 * tables.imm1 + i],
+                            };
+                            dot += 2.0 * z_val * po[r2 * tables.imm1 + i];
                         }
                         let expected = if r1 == r2 { 1.0 } else { 0.0 };
                         assert!(
@@ -258,10 +297,19 @@ mod tests {
             assert!(vec_t.v_odd.data.iter().all(|v| v.is_finite()));
             assert!(vec_t.w_even.data.iter().all(|v| v.is_finite()));
             assert!(vec_t.w_odd.data.iter().all(|v| v.is_finite()));
-            assert!(vec_t.zv_even.data.iter().all(|v| v.is_finite()));
-            assert!(vec_t.zv_odd.data.iter().all(|v| v.is_finite()));
-            assert!(vec_t.zw_even.data.iter().all(|v| v.is_finite()));
-            assert!(vec_t.zw_odd.data.iter().all(|v| v.is_finite()));
+            if grid == GridType::Gaussian {
+                assert!(vec_t.zv_even.is_none() && vec_t.zv_odd.is_none());
+                assert!(vec_t.zw_even.is_none() && vec_t.zw_odd.is_none());
+            } else {
+                let zve = vec_t.zv_even.as_ref().unwrap();
+                let zvo = vec_t.zv_odd.as_ref().unwrap();
+                let zwe = vec_t.zw_even.as_ref().unwrap();
+                let zwo = vec_t.zw_odd.as_ref().unwrap();
+                assert!(zve.data.iter().all(|v| v.is_finite()));
+                assert!(zvo.data.iter().all(|v| v.is_finite()));
+                assert!(zwe.data.iter().all(|v| v.is_finite()));
+                assert!(zwo.data.iter().all(|v| v.is_finite()));
+            }
 
             // Verify vector spherical harmonic biorthogonality:
             // integral (V_n^m * V_{n'}^m + W_n^m * W_{n'}^m) sin(theta) dtheta = delta_{n, n'}
@@ -273,9 +321,9 @@ mod tests {
                 // Even (n - m): V is odd across equator (imm1), W is even across equator (imid)
                 let ne = vec_t.v_even.rows_for_m(m, n_max);
                 let ve = vec_t.v_even.block_for_m(m, n_max);
-                let zve = vec_t.zv_even.block_for_m(m, n_max);
+                let zve = vec_t.zv_even.as_ref().map(|z| z.block_for_m(m, n_max));
                 let we = vec_t.w_even.block_for_m(m, n_max);
-                let zwe = vec_t.zw_even.block_for_m(m, n_max);
+                let zwe = vec_t.zw_even.as_ref().map(|z| z.block_for_m(m, n_max));
                 for r1 in 0..ne {
                     let n1 = m + 2 * r1;
                     if n1 == 0 {
@@ -288,13 +336,25 @@ mod tests {
                         }
                         let mut dot = 0.0_f64;
                         for i in 0..tables.imm1 {
+                            let zv_val = match zve {
+                                Some(z) => z[r1 * tables.imm1 + i],
+                                None => tables.weights_nh[i] * ve[r1 * tables.imm1 + i],
+                            };
+                            let zw_val = match zwe {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * we[r1 * tables.imid + i],
+                            };
                             dot += 2.0
-                                * (zve[r1 * tables.imm1 + i] * ve[r2 * tables.imm1 + i]
-                                    + zwe[r1 * tables.imid + i] * we[r2 * tables.imid + i]);
+                                * (zv_val * ve[r2 * tables.imm1 + i]
+                                    + zw_val * we[r2 * tables.imid + i]);
                         }
                         if is_odd_nlat {
                             let i = tables.imid - 1;
-                            dot += zwe[r1 * tables.imid + i] * we[r2 * tables.imid + i];
+                            let zw_val = match zwe {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * we[r1 * tables.imid + i],
+                            };
+                            dot += zw_val * we[r2 * tables.imid + i];
                         }
                         let expected = if r1 == r2 { 1.0 } else { 0.0 };
                         assert!(
@@ -307,20 +367,32 @@ mod tests {
                 // Odd (n - m): V is even across equator (imid), W is odd across equator (imm1)
                 let no = vec_t.v_odd.rows_for_m(m, n_max);
                 let vo = vec_t.v_odd.block_for_m(m, n_max);
-                let zvo = vec_t.zv_odd.block_for_m(m, n_max);
+                let zvo = vec_t.zv_odd.as_ref().map(|z| z.block_for_m(m, n_max));
                 let wo = vec_t.w_odd.block_for_m(m, n_max);
-                let zwo = vec_t.zw_odd.block_for_m(m, n_max);
+                let zwo = vec_t.zw_odd.as_ref().map(|z| z.block_for_m(m, n_max));
                 for r1 in 0..no {
                     for r2 in 0..no {
                         let mut dot = 0.0_f64;
                         for i in 0..tables.imm1 {
+                            let zv_val = match zvo {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * vo[r1 * tables.imid + i],
+                            };
+                            let zw_val = match zwo {
+                                Some(z) => z[r1 * tables.imm1 + i],
+                                None => tables.weights_nh[i] * wo[r1 * tables.imm1 + i],
+                            };
                             dot += 2.0
-                                * (zvo[r1 * tables.imid + i] * vo[r2 * tables.imid + i]
-                                    + zwo[r1 * tables.imm1 + i] * wo[r2 * tables.imm1 + i]);
+                                * (zv_val * vo[r2 * tables.imid + i]
+                                    + zw_val * wo[r2 * tables.imm1 + i]);
                         }
                         if is_odd_nlat {
                             let i = tables.imid - 1;
-                            dot += zvo[r1 * tables.imid + i] * vo[r2 * tables.imid + i];
+                            let zv_val = match zvo {
+                                Some(z) => z[r1 * tables.imid + i],
+                                None => tables.weights_nh[i] * vo[r1 * tables.imid + i],
+                            };
+                            dot += zv_val * vo[r2 * tables.imid + i];
                         }
                         let expected = if r1 == r2 { 1.0 } else { 0.0 };
                         assert!(
@@ -391,5 +463,466 @@ mod tests {
         assert!(p.iter().all(|v| v.is_finite()));
         assert!((p[0] - 0.5_f64.sqrt()).abs() < 1e-15);
         assert!((p[1] + 1.5_f64.sqrt()).abs() < 1e-15);
+    }
+
+    /// Compares `FixedMState` (`otf.rs`) against `stream_pbar_nh` for `nlat = 3, 16, 17, 64`
+    /// on both Gaussian and Regular grids, and verifies polar X-number accuracy at `nlat = 960`
+    /// (`m = 639, 959` near poles and the spherical harmonic addition theorem at `n = 959`).
+    #[test]
+    fn test_otf_fixed_m_pbar_parity_and_extreme_degree() {
+        use crate::tables::stream_pbar_nh;
+        use rayon::prelude::*;
+
+        for &(nlat, nlon, grid) in &[
+            (3usize, 6usize, GridType::Regular),
+            (3usize, 6usize, GridType::Gaussian),
+            (16usize, 32usize, GridType::Regular),
+            (17usize, 36usize, GridType::Gaussian),
+            (64usize, 128usize, GridType::Regular),
+            (64usize, 128usize, GridType::Gaussian),
+        ] {
+            let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, grid).unwrap();
+            let imid = tables.imid;
+            let mut ref_p = vec![vec![0.0_f64; nlat * imid]; nlat];
+            stream_pbar_nh(nlat, nlat - 1, nlat, &tables.colats_nh, |n, m_lim, cur_p, _| {
+                for m in 0..=m_lim {
+                    ref_p[m][n * imid..(n + 1) * imid]
+                        .copy_from_slice(&cur_p[m * imid..(m + 1) * imid]);
+                }
+            });
+
+            let mut state = FixedMState::new(imid);
+            let mut buf = vec![0.0_f64; imid];
+            for m in 0..nlat {
+                state.init_strip(&tables.geom, m, 0, imid);
+                for n in m..nlat {
+                    if n > m {
+                        state.step_to_next(&tables.geom, m, n);
+                    }
+                    state.emit_p_into(&mut buf);
+                    for i in 0..imid {
+                        let expected = ref_p[m][n * imid + i];
+                        let diff = (buf[i] - expected).abs();
+                        assert!(
+                            diff < 1e-12,
+                            "grid={grid:?} nlat={nlat} m={m} n={n} i={i} got={} ref={expected} diff={diff}",
+                            buf[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Extreme degree nlat = 960 (Gaussian): check X-number polar stability and Addition Theorem at n = 959
+        let nlat = 960usize;
+        let tables = ParityHarmonicTables::<f64>::new(nlat, 1920, GridType::Gaussian).unwrap();
+        let imid = tables.imid;
+        let target_n = nlat - 1;
+
+        // Compare m = 639, 959 near North Pole against get_legendre_pbar at i = 0, 1, 2
+        for i in 0..3 {
+            let p_ref = get_legendre_pbar(nlat, target_n, tables.colats_nh[i]).unwrap();
+            for &m in &[639usize, 959usize] {
+                let base = m * (2 * target_n - m + 3) / 2;
+                let mut state = FixedMState::new(1);
+                state.init_strip(&tables.geom, m, i, i + 1);
+                let mut out = [0.0_f64; 1];
+                for n in m..=target_n {
+                    if n > m {
+                        state.step_to_next(&tables.geom, m, n);
+                    }
+                    state.emit_p_into(&mut out);
+                    let ref_val = p_ref[base + n - m];
+                    assert!(out[0].is_finite());
+                    assert!(
+                        (out[0] - ref_val).abs() < 1e-11,
+                        "nlat=960 i={i} m={m} n={n} got={} ref={ref_val}",
+                        out[0]
+                    );
+                }
+            }
+        }
+
+        // Spherical harmonic addition theorem at n = 959 across all imid = 480 latitudes:
+        // sum_{m=0}^{n} eps_m * (P_n^m(theta_i))^2 == (2*n + 1) / 2
+        let partial_sums: Vec<Vec<f64>> = (0..=target_n)
+            .into_par_iter()
+            .map_init(
+                || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                |(state, out), m| {
+                    state.init_strip(&tables.geom, m, 0, imid);
+                    for n in (m + 1)..=target_n {
+                        state.step_to_next(&tables.geom, m, n);
+                    }
+                    state.emit_p_into(out);
+                    let eps = if m == 0 { 1.0 } else { 2.0 };
+                    out.iter().map(|&v| eps * v * v).collect()
+                },
+            )
+            .collect();
+
+        let expected = (2 * target_n + 1) as f64 * 0.5;
+        for i in 0..imid {
+            let sum_i: f64 = partial_sums.iter().map(|v| v[i]).sum();
+            let rel_err = (sum_i - expected).abs() / expected;
+            assert!(
+                rel_err < 1e-10,
+                "addition theorem n=959 i={i} sum={sum_i} expected={expected} rel_err={rel_err}"
+            );
+        }
+    }
+
+    /// Verifies `FixedMState::emit_vw_into` and `emit_neg_p_into` (`m = 0`) against the explicit
+    /// `stream_pbar_nh` vector harmonic formulas across `nlat = 16, 17, 64, 65` (including poles and equator).
+    #[test]
+    fn test_otf_vw_parity_and_poles() {
+        use crate::tables::stream_pbar_nh;
+
+        for &(nlat, nlon, grid) in &[
+            (16usize, 32usize, GridType::Regular),
+            (17usize, 36usize, GridType::Regular),
+            (64usize, 128usize, GridType::Gaussian),
+            (65usize, 130usize, GridType::Regular),
+        ] {
+            let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, grid).unwrap();
+            let imid = tables.imid;
+            let mmax = tables.mmax_vector;
+
+            // Collect reference P_{n}^{m} up to mmax + 1
+            let p_m_cap = (mmax + 1).min(nlat);
+            let mut ref_p = vec![vec![0.0_f64; p_m_cap * imid]; nlat];
+            stream_pbar_nh(nlat, nlat - 1, p_m_cap, &tables.colats_nh, |n, m_lim, cur_p, _| {
+                ref_p[n][..(m_lim + 1) * imid].copy_from_slice(&cur_p[..(m_lim + 1) * imid]);
+            });
+
+            let mut state = FixedMState::new(imid);
+            let mut v_buf = vec![0.0_f64; imid];
+            let mut w_buf = vec![0.0_f64; imid];
+
+            // m = 0: V_n^0 = -P_n^1
+            state.init_strip(&tables.geom, 1, 0, imid);
+            for n in 1..nlat {
+                if n > 1 {
+                    state.step_to_next(&tables.geom, 1, n);
+                }
+                state.emit_neg_p_into(&mut v_buf);
+                for i in 0..imid {
+                    let expected = -ref_p[n][imid + i];
+                    assert!(
+                        (v_buf[i] - expected).abs() < 1e-12,
+                        "grid={grid:?} nlat={nlat} m=0 n={n} i={i}"
+                    );
+                }
+            }
+
+            // m >= 1
+            for m in 1..mmax {
+                let mf = m as f64;
+                state.init_strip(&tables.geom, m, 0, imid);
+                for n in m..nlat {
+                    if n > m {
+                        state.step_to_next(&tables.geom, m, n);
+                    }
+                    state.emit_vw_into(&tables.geom, m, n, &mut v_buf, &mut w_buf);
+
+                    let nf = n as f64;
+                    let dcf_v = (4.0 * nf * (nf + 1.0)).sqrt();
+                    let dcf_w =
+                        ((2.0 * nf + 1.0) / (4.0 * nf * (nf + 1.0) * (2.0 * nf - 1.0))).sqrt();
+                    for i in 0..imid {
+                        let ref_v = if m == n {
+                            ref_p[n][(n - 1) * imid + i] / (2.0 * (nf + 1.0)).sqrt()
+                        } else {
+                            let abel = ((nf + mf) * (nf - mf + 1.0)).sqrt() / dcf_v;
+                            let bbel = ((nf - mf) * (nf + mf + 1.0)).sqrt() / dcf_v;
+                            abel * ref_p[n][(m - 1) * imid + i]
+                                - bbel * ref_p[n][(m + 1) * imid + i]
+                        };
+                        let ref_w = {
+                            let abel = dcf_w * ((nf + mf) * (nf + mf - 1.0)).sqrt();
+                            let prev_mm1 = ref_p[n - 1][(m - 1) * imid + i];
+                            if m < n - 1 {
+                                let bbel = dcf_w * ((nf - mf) * (nf - mf - 1.0)).sqrt();
+                                abel * prev_mm1 + bbel * ref_p[n - 1][(m + 1) * imid + i]
+                            } else {
+                                abel * prev_mm1
+                            }
+                        };
+                        assert!(
+                            (v_buf[i] - ref_v).abs() < 1e-11,
+                            "V mismatch grid={grid:?} nlat={nlat} m={m} n={n} i={i} got={} ref={ref_v}",
+                            v_buf[i]
+                        );
+                        assert!(
+                            (w_buf[i] - ref_w).abs() < 1e-11,
+                            "W mismatch grid={grid:?} nlat={nlat} m={m} n={n} i={i} got={} ref={ref_w}",
+                            w_buf[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compares parallel windowed `regular_weights` against the sequential reference and checks
+    /// bounded `max_n = 31` orthogonality on `nlat = 64`.
+    #[test]
+    fn test_regular_windowed_vs_reference_and_bounded_max_n() {
+        use crate::regular_weights::{
+            compute_regular_scalar_z, compute_regular_vector_zw, stream_regular_scalar_z_windowed,
+            stream_regular_vector_zw_windowed,
+        };
+
+        for &(nlat, nlon) in &[(16usize, 32usize), (17usize, 36usize), (64usize, 128usize), (65usize, 130usize)] {
+            let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, GridType::Regular).unwrap();
+            let imid = tables.imid;
+            let mmax_s = tables.mmax_scalar;
+            let mmax_v = tables.mmax_vector;
+
+            // Scalar Z differential check
+            let mut ref_z = vec![0.0_f64; mmax_s * nlat * imid];
+            compute_regular_scalar_z(nlat, mmax_s, &tables.colats_nh, |m, n, row| {
+                ref_z[(m * nlat + n) * imid..(m * nlat + n + 1) * imid].copy_from_slice(row);
+            });
+            let mut win_z = vec![0.0_f64; mmax_s * nlat * imid];
+            stream_regular_scalar_z_windowed(
+                nlat,
+                nlat - 1,
+                mmax_s,
+                &tables.colats_nh,
+                8,
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            let dst = &mut win_z[(m * nlat + n) * imid..][..imid];
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                },
+            );
+            for (idx, (&a, &b)) in win_z.iter().zip(ref_z.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "scalar Z diff nlat={nlat} idx={idx} win={a} ref={b}"
+                );
+            }
+
+            // Vector ZV / ZW differential check
+            let mut ref_zv = vec![0.0_f64; mmax_v * nlat * imid];
+            let mut ref_zw = vec![0.0_f64; mmax_v * nlat * imid];
+            compute_regular_vector_zw(
+                nlat,
+                mmax_v,
+                &tables.colats_nh,
+                |m, n, row| {
+                    ref_zv[(m * nlat + n) * imid..][..imid].copy_from_slice(row);
+                },
+                |m, n, row| {
+                    ref_zw[(m * nlat + n) * imid..][..imid].copy_from_slice(row);
+                },
+            );
+            let mut win_zv = vec![0.0_f64; mmax_v * nlat * imid];
+            let mut win_zw = vec![0.0_f64; mmax_v * nlat * imid];
+            stream_regular_vector_zw_windowed(
+                nlat,
+                nlat - 1,
+                mmax_v,
+                &tables.colats_nh,
+                8,
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            win_zv[(m * nlat + n) * imid..][..imid].copy_from_slice(src);
+                        }
+                    }
+                },
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            win_zw[(m * nlat + n) * imid..][..imid].copy_from_slice(src);
+                        }
+                    }
+                },
+            );
+            for (idx, (&a, &b)) in win_zv.iter().zip(ref_zv.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "vector ZV diff nlat={nlat} idx={idx} win={a} ref={b}"
+                );
+            }
+            for (idx, (&a, &b)) in win_zw.iter().zip(ref_zw.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "vector ZW diff nlat={nlat} idx={idx} win={a} ref={b}"
+                );
+            }
+        }
+
+        // Bounded max_ntrunc = 31 on Regular nlat = 64
+        let tables_31 =
+            ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Regular, 31)
+                .unwrap();
+        let sc = tables_31.ensure_scalar();
+        assert_eq!(sc.max_ntrunc, 31);
+        let ze = sc.z_even.as_ref().unwrap();
+        for m in 0..=31 {
+            let ne = sc.p_even.rows_for_m(m, 31);
+            let pe = sc.p_even.block_for_m(m, 31);
+            let zeb = ze.block_for_m(m, 31);
+            for r1 in 0..ne {
+                for r2 in 0..ne {
+                    let dot: f64 = (0..tables_31.imm1)
+                        .map(|i| 2.0 * zeb[r1 * tables_31.imid + i] * pe[r2 * tables_31.imid + i])
+                        .sum();
+                    let expected = if r1 == r2 { 1.0 } else { 0.0 };
+                    assert!((dot - expected).abs() < 1e-12, "bounded T31 m={m} r1={r1} r2={r2} dot={dot}");
+                }
+            }
+        }
+    }
+
+    /// Verifies `new_with_max_ntrunc`, `ensure_scalar_for` / `ensure_vector_for` lazy sizing,
+    /// exponential growth, `max_ntrunc` capping, and `cached_table_bytes`.
+    #[test]
+    fn test_lazy_bounded_tables_growth_and_memory() {
+        assert!(ParityHarmonicTables::<f64>::new_with_max_ntrunc(16, 32, GridType::Gaussian, 16).is_err());
+
+        let tables =
+            ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Gaussian, 55)
+                .unwrap();
+        assert!(tables.scalar_if_init().is_none());
+        assert!(tables.vector_if_init().is_none());
+        assert_eq!(tables.cached_table_bytes(), 0);
+
+        let s10 = tables.ensure_scalar_for(10);
+        assert_eq!(s10.max_ntrunc, 10);
+        assert!(s10.z_even.is_none() && s10.z_odd.is_none());
+        let bytes_s10 = tables.cached_table_bytes();
+        assert!(bytes_s10 > 0);
+
+        // Request <= 10 reuses cached table without rebuilding
+        let s8 = tables.ensure_scalar_for(8);
+        assert_eq!(s8.max_ntrunc, 10);
+        assert_eq!(tables.cached_table_bytes(), bytes_s10);
+
+        // Request 15 grows to min(max(15, 2*10), 55) = 20
+        let s15 = tables.ensure_scalar_for(15);
+        assert_eq!(s15.max_ntrunc, 20);
+        assert!(tables.cached_table_bytes() > bytes_s10);
+
+        // Request above max_ntrunc caps at 55
+        let s100 = tables.ensure_scalar_for(100);
+        assert_eq!(s100.max_ntrunc, 55);
+
+        // Vector lazy sizing & growth
+        let v7 = tables.ensure_vector_for(7);
+        assert_eq!(v7.max_ntrunc, 7);
+        assert!(v7.zv_even.is_none() && v7.zw_odd.is_none());
+
+        let v10 = tables.ensure_vector_for(10);
+        assert_eq!(v10.max_ntrunc, 14);
+
+        let v_full = tables.ensure_vector();
+        assert_eq!(v_full.max_ntrunc, 55);
+
+        // Regular grid allocates Z tables, so cached bytes are strictly larger than Gaussian at same size
+        let reg = ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Regular, 31)
+            .unwrap();
+        let gauss =
+            ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Gaussian, 31)
+                .unwrap();
+        assert!(reg.ensure_scalar().bytes_allocated() > gauss.ensure_scalar().bytes_allocated());
+        assert!(reg.ensure_vector().bytes_allocated() > gauss.ensure_vector().bytes_allocated());
+    }
+
+    /// Verifies that `ParityHarmonicTables::<f32>` on `nlat = 256, nlon = 512` (both Gaussian and
+    /// Regular, scalar and vector) contains zero `f32` subnormals or near-subnormals (`v == 0.0 ||
+    /// v.abs() >= 1e-20`), precomputes `weights_div_nlon`, and preserves orthogonality.
+    #[test]
+    fn test_f32_tables_zero_subnormals_and_weights_div_nlon() {
+        let assert_no_subnormals = |slice: &[f32], label: &str| {
+            for (idx, &v) in slice.iter().enumerate() {
+                assert!(v.is_finite(), "{label}[{idx}] not finite: {v}");
+                assert!(
+                    v == 0.0 || v.abs() >= 1e-20,
+                    "{label}[{idx}] subnormal/near-subnormal: {v:e}"
+                );
+            }
+        };
+
+        for &grid in &[GridType::Gaussian, GridType::Regular] {
+            let nlat = 256usize;
+            let nlon = 512usize;
+            let tables = ParityHarmonicTables::<f32>::new(nlat, nlon, grid).unwrap();
+            if grid == GridType::Gaussian {
+                assert_eq!(tables.weights_div_nlon.len(), tables.imid);
+                for i in 0..tables.imid {
+                    let expected = (tables.weights_nh[i] / (nlon as f64)) as f32;
+                    assert_eq!(tables.weights_div_nlon[i], expected);
+                }
+            } else {
+                assert!(tables.weights_div_nlon.is_empty());
+            }
+
+            let sc = tables.ensure_scalar();
+            assert_no_subnormals(&sc.p_even.data, "p_even");
+            assert_no_subnormals(&sc.p_odd.data, "p_odd");
+            if let Some(ref ze) = sc.z_even {
+                assert_no_subnormals(&ze.data, "z_even");
+            }
+            if let Some(ref zo) = sc.z_odd {
+                assert_no_subnormals(&zo.data, "z_odd");
+            }
+
+            // Spot-check scalar orthogonality at m = 0, 10, 100 in f32
+            for &m in &[0usize, 10usize, 100usize] {
+                let n_max = if grid == GridType::Regular && m % 2 == 1 {
+                    nlat - 2
+                } else {
+                    nlat - 1
+                };
+                let ne = sc.p_even.rows_for_m(m, n_max);
+                let pe = sc.p_even.block_for_m(m, n_max);
+                let ze = sc.z_even.as_ref().map(|z| z.block_for_m(m, n_max));
+                for r1 in [0usize, ne - 1] {
+                    for r2 in [0usize, ne - 1] {
+                        let mut dot = 0.0_f64;
+                        for i in 0..tables.imm1 {
+                            let z_val = match ze {
+                                Some(z) => z[r1 * tables.imid + i] as f64,
+                                None => tables.weights_nh[i] * (pe[r1 * tables.imid + i] as f64),
+                            };
+                            dot += 2.0 * z_val * (pe[r2 * tables.imid + i] as f64);
+                        }
+                        let expected = if r1 == r2 { 1.0 } else { 0.0 };
+                        assert!(
+                            (dot - expected).abs() < 1e-4,
+                            "f32 scalar ortho grid={grid:?} m={m} r1={r1} r2={r2} dot={dot}"
+                        );
+                    }
+                }
+            }
+
+            let vt = tables.ensure_vector();
+            assert_no_subnormals(&vt.v_even.data, "v_even");
+            assert_no_subnormals(&vt.v_odd.data, "v_odd");
+            assert_no_subnormals(&vt.w_even.data, "w_even");
+            assert_no_subnormals(&vt.w_odd.data, "w_odd");
+            if let Some(ref zve) = vt.zv_even {
+                assert_no_subnormals(&zve.data, "zv_even");
+            }
+            if let Some(ref zvo) = vt.zv_odd {
+                assert_no_subnormals(&zvo.data, "zv_odd");
+            }
+            if let Some(ref zwe) = vt.zw_even {
+                assert_no_subnormals(&zwe.data, "zw_even");
+            }
+            if let Some(ref zwo) = vt.zw_odd {
+                assert_no_subnormals(&zwo.data, "zw_odd");
+            }
+        }
     }
 }
