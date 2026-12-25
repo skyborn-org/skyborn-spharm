@@ -246,7 +246,8 @@ jobs:
           PY
           for py in 3.10 3.11 3.12 3.13 3.14 3.15; do
             tag="cp${py/./}"
-            whl="$(ls dist/*-${tag}-*.whl | head -n 1)"
+            whl="$(find dist -maxdepth 1 -name "*-${tag}-*.whl" -print -quit)"
+            test -n "$whl"
             uv run --python "$py" --no-project --with "$whl" --with numpy python -B - "$py" "$whl" <<'PY'
           import os
           import re
@@ -331,7 +332,8 @@ jobs:
           PY
           for py in 3.10 3.11 3.12 3.13 3.14 3.15; do
             tag="cp${py/./}"
-            whl="$(ls dist/*-${tag}-*.whl | head -n 1)"
+            whl="$(find dist -maxdepth 1 -name "*-${tag}-*.whl" -print -quit)"
+            test -n "$whl"
             uv run --python "$py" --no-project --with "$whl" --with numpy python -B - "$whl" <<'PY'
           import os
           import sys
@@ -447,7 +449,7 @@ jobs:
           print(f"Publish matrix parity verified ({len(wheels)} wheels across 5 platforms x cp310-cp315 + 1 sdist)")
           PY
           cd dist
-          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          sha256sum ./*.whl ./*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload assets & release notes to GitHub Release

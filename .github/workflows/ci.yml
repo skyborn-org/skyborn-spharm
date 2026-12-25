@@ -267,7 +267,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wheels"
           py_bin="$(command -v python || command -v python3)"
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$py_bin"
-          whl="$(ls "$RUNNER_TEMP/wheels"/*.whl | head -n 1)"
+          whl="$(find "$RUNNER_TEMP/wheels" -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$whl"
           python -B - "$whl" <<'PY'
           import pathlib
           import re
