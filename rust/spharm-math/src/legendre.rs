@@ -296,14 +296,14 @@ pub(crate) fn dnlft(m: usize, n: usize, theta: f64, cp: &[f64]) -> f64 {
 /// recurrences for $m=0,1$ and Schwarztrauber's 4-point recurrence for $m \ge 2$ in $O(n_{\text{trunc}}^2)$ time.
 ///
 /// Output ordering matches SPHEREPACK `getlegfunc` / `shaes` triangular packing:
-/// `m = 0..=ntrunc` outer, `n = m..=ntrunc` inner, index `m * (2 * ntrunc - m + 3) / 2 + (n - m)`.
+/// `m = 0..=ntrunc` outer, `n = m..=ntrunc` inner, index `m * (2 * ntrunc + 3 - m) / 2 + (n - m)`.
 ///
 /// Parameters:
 /// - `ntrunc`: spectral truncation; functions with `0 <= m <= n <= ntrunc` are produced.
 /// - `colat_rad`: colatitude in radians, in $[0, \pi]$ (values within $10^{-12}$ outside are clamped).
 ///
 /// Returns a vector of length `(ntrunc + 1) * (ntrunc + 2) / 2` holding $\bar{P}_n^m(\theta)$ in
-/// triangular packing, index `m * (2 * ntrunc - m + 3) / 2 + (n - m)`. In Fortran terms (1-based
+/// triangular packing, index `m * (2 * ntrunc + 3 - m) / 2 + (n - m)`. In Fortran terms (1-based
 /// `m, n` loops from `getlegfunc`) this is `nm = nmstrt + n - m + 1` with
 /// `nmstrt += ntrunc - m + 2` after each `m`.
 ///
@@ -417,7 +417,7 @@ pub fn legendre_pbar(ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> 
 
             ring[cur_idx + m] = val;
             // Triangular packing: m-major blocks of length ntrunc - m + 1, the same offset formula as `spectral_offset(m, ntrunc)` in the Fortran reduced Gaussian code (there 1-based, plus 1).
-            let nm = m * (2 * ntrunc - m + 3) / 2 + (n - m);
+            let nm = m * (2 * ntrunc + 3 - m) / 2 + (n - m);
             out[nm] = val;
         }
     }
@@ -434,7 +434,7 @@ pub fn legendre_pbar(ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> 
 /// - `colat_rad`: colatitude in radians.
 ///
 /// Returns the same array as [`legendre_pbar`] (triangular packing, index
-/// `m * (2 * ntrunc - m + 3) / 2 + (n - m)`). Errors: `nlat == 0`, `ntrunc >= nlat`, or any error of
+/// `m * (2 * ntrunc + 3 - m) / 2 + (n - m)`). Errors: `nlat == 0`, `ntrunc >= nlat`, or any error of
 /// [`legendre_pbar`]. The `ntrunc <= nlat - 1` bound mirrors the check `ntrunc > nlat - 1` (`ierror = 2`) in
 /// the Fortran reduced Gaussian routines.
 ///
@@ -475,7 +475,7 @@ mod tests {
             for m in [0usize, 1] {
                 dnlfk(m as isize, n, &mut cp);
                 let ref_val = dnlft(m, n, theta, &cp);
-                let idx = m * (2 * ntrunc - m + 3) / 2 + (n - m);
+                let idx = m * (2 * ntrunc + 3 - m) / 2 + (n - m);
                 assert!(
                     (pbar[idx] - ref_val).abs() < 1e-13,
                     "n={n} m={m}: got {} expected {ref_val}",
@@ -492,7 +492,7 @@ mod tests {
         ] {
             let mut sum = 0.0_f64;
             for m in 0..=deg {
-                let idx = m * (2 * nt_cap - m + 3) / 2 + (deg - m);
+                let idx = m * (2 * nt_cap + 3 - m) / 2 + (deg - m);
                 let w = if m == 0 { 1.0 } else { 2.0 };
                 sum += w * arr[idx] * arr[idx];
             }
