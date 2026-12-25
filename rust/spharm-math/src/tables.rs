@@ -67,7 +67,9 @@ impl GridType {
         match s.to_ascii_lowercase().as_str() {
             "regular" => Ok(Self::Regular),
             "gaussian" => Ok(Self::Gaussian),
-            _ => Err(format!("gridtype must be 'regular' or 'gaussian', got '{s}'")),
+            _ => Err(format!(
+                "gridtype must be 'regular' or 'gaussian', got '{s}'"
+            )),
         }
     }
 }
@@ -109,12 +111,7 @@ impl<T> ParityTable<T> {
     /// (or 0 when `n_max <= m`), with `n_max = nlat - 1`.
     ///
     /// No direct Fortran counterpart (replaces the packed SPHEREPACK work-array layout).
-    pub(crate) fn allocate_zero(
-        nlat: usize,
-        mmax: usize,
-        stride: usize,
-        is_even_nm: bool,
-    ) -> Self
+    pub(crate) fn allocate_zero(nlat: usize, mmax: usize, stride: usize, is_even_nm: bool) -> Self
     where
         T: SpharmFloat,
     {
@@ -300,9 +297,15 @@ impl<T> VectorTables<T> {
             + self.v_odd.bytes_allocated()
             + self.w_even.bytes_allocated()
             + self.w_odd.bytes_allocated()
-            + self.zv_even.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self
+                .zv_even
+                .as_ref()
+                .map_or(0, ParityTable::bytes_allocated)
             + self.zv_odd.as_ref().map_or(0, ParityTable::bytes_allocated)
-            + self.zw_even.as_ref().map_or(0, ParityTable::bytes_allocated)
+            + self
+                .zw_even
+                .as_ref()
+                .map_or(0, ParityTable::bytes_allocated)
             + self.zw_odd.as_ref().map_or(0, ParityTable::bytes_allocated)
     }
 }
@@ -601,16 +604,25 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
     pub fn ensure_scalar_for(&self, ntrunc: usize) -> Arc<ScalarTables<T>> {
         let req = ntrunc.min(self.max_ntrunc);
         {
-            let guard = self.scalar.read().unwrap();
+            let guard = self
+                .scalar
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(ref existing) = *guard {
                 if existing.max_ntrunc >= req {
                     return Arc::clone(existing);
                 }
             }
         }
-        let _build_guard = self.scalar_build_lock.lock().unwrap();
+        let _build_guard = self
+            .scalar_build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let target = {
-            let guard = self.scalar.read().unwrap();
+            let guard = self
+                .scalar
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *guard {
                 Some(ref existing) if existing.max_ntrunc >= req => {
                     return Arc::clone(existing);
@@ -622,7 +634,10 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
             }
         };
         let built = Arc::new(self.build_scalar(target));
-        let mut wguard = self.scalar.write().unwrap();
+        let mut wguard = self
+            .scalar
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *wguard = Some(Arc::clone(&built));
         built
     }
@@ -631,16 +646,25 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
     pub fn ensure_vector_for(&self, ntrunc: usize) -> Arc<VectorTables<T>> {
         let req = ntrunc.min(self.max_ntrunc);
         {
-            let guard = self.vector.read().unwrap();
+            let guard = self
+                .vector
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(ref existing) = *guard {
                 if existing.max_ntrunc >= req {
                     return Arc::clone(existing);
                 }
             }
         }
-        let _build_guard = self.vector_build_lock.lock().unwrap();
+        let _build_guard = self
+            .vector_build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let target = {
-            let guard = self.vector.read().unwrap();
+            let guard = self
+                .vector
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *guard {
                 Some(ref existing) if existing.max_ntrunc >= req => {
                     return Arc::clone(existing);
@@ -652,19 +676,30 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
             }
         };
         let built = Arc::new(self.build_vector(target));
-        let mut wguard = self.vector.write().unwrap();
+        let mut wguard = self
+            .vector
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *wguard = Some(Arc::clone(&built));
         built
     }
 
     /// Return already-initialized scalar tables if present.
     pub fn scalar_if_init(&self) -> Option<Arc<ScalarTables<T>>> {
-        self.scalar.read().unwrap().as_ref().map(Arc::clone)
+        self.scalar
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
     }
 
     /// Return already-initialized vector tables if present.
     pub fn vector_if_init(&self) -> Option<Arc<VectorTables<T>>> {
-        self.vector.read().unwrap().as_ref().map(Arc::clone)
+        self.vector
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
     }
 
     /// Total heap bytes currently allocated by cached scalar and vector parity tables.
@@ -672,13 +707,13 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
         let sb = self
             .scalar
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |s| s.bytes_allocated());
         let vb = self
             .vector
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |v| v.bytes_allocated());
         sb + vb
@@ -745,10 +780,8 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                 |m_start, m_end, n_stride, win_buf| {
                     let ze_win = &mut ze_blocks[m_start..m_end];
                     let zo_win = &mut zo_blocks[m_start..m_end];
-                    ze_win
-                        .par_iter_mut()
-                        .zip(zo_win.par_iter_mut())
-                        .for_each(|((m, _ne, ze_blk), (_m_o, _no, zo_blk))| {
+                    ze_win.par_iter_mut().zip(zo_win.par_iter_mut()).for_each(
+                        |((m, _ne, ze_blk), (_m_o, _no, zo_blk))| {
                             let m = *m;
                             let m_off = (m - m_start) * n_stride * imid;
                             for n in m..=target {
@@ -763,7 +796,8 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                                     store_row_slice(zo_blk, local_row, imm1, row);
                                 }
                             }
-                        });
+                        },
+                    );
                 },
             );
 
@@ -884,10 +918,8 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                 |m_start, m_end, n_stride, win_buf| {
                     let zve_win = &mut zve_blocks[m_start..m_end];
                     let zvo_win = &mut zvo_blocks[m_start..m_end];
-                    zve_win
-                        .par_iter_mut()
-                        .zip(zvo_win.par_iter_mut())
-                        .for_each(|((m, _, zve_blk), (_, _, zvo_blk))| {
+                    zve_win.par_iter_mut().zip(zvo_win.par_iter_mut()).for_each(
+                        |((m, _, zve_blk), (_, _, zvo_blk))| {
                             let m = *m;
                             let m_off = (m - m_start) * n_stride * imid;
                             for n in m..=target {
@@ -902,15 +934,14 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                                     store_row_slice(zvo_blk, local_row, imid, row);
                                 }
                             }
-                        });
+                        },
+                    );
                 },
                 |m_start, m_end, n_stride, win_buf| {
                     let zwe_win = &mut zwe_blocks[m_start..m_end];
                     let zwo_win = &mut zwo_blocks[m_start..m_end];
-                    zwe_win
-                        .par_iter_mut()
-                        .zip(zwo_win.par_iter_mut())
-                        .for_each(|((m, _, zwe_blk), (_, _, zwo_blk))| {
+                    zwe_win.par_iter_mut().zip(zwo_win.par_iter_mut()).for_each(
+                        |((m, _, zwe_blk), (_, _, zwo_blk))| {
                             let m = *m;
                             if m == 0 {
                                 return;
@@ -928,7 +959,8 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                                     store_row_slice(zwo_blk, local_row, imm1, row);
                                 }
                             }
-                        });
+                        },
+                    );
                 },
             );
 

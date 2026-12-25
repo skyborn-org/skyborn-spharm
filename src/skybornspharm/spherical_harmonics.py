@@ -45,7 +45,7 @@ from __future__ import annotations
 import math
 import sys
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 __all__ = [
     "Spharmt",
@@ -182,7 +182,7 @@ def _validate_lat_order(lat_order: str) -> str:
 _MISSING_POLICIES = ("ignore", "error", "fill")
 
 
-def _validate_missing_policy(missing_policy: str) -> str:
+def _validate_missing_policy(missing_policy: str) -> MissingPolicy:
     """Validate and normalize missing-value handling policy."""
     normalized = (
         missing_policy.lower()
@@ -193,7 +193,7 @@ def _validate_missing_policy(missing_policy: str) -> str:
         raise ValidationError(
             f'missing_policy must be "ignore", "error", or "fill", got "{missing_policy}"'
         )
-    return normalized
+    return cast(MissingPolicy, normalized)
 
 
 def _validate_gridfill_kwargs(
@@ -249,6 +249,102 @@ def _gridfill_module():
     import importlib
 
     return importlib.import_module(".gridfill", __package__)
+
+
+def _apply_lap_operator_shared(
+    obj: Any,
+    dataspec: ComplexArray,
+    backend_fn: Callable[..., Any],
+    backend_op_name: str,
+    operation_name: str,
+) -> ComplexArray:
+    """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
+    resolved_layout, nt, _, spec_2d, batch_shape = obj._prepare_spectral_input(
+        dataspec, operation_name
+    )
+    if nt == 0:
+        return obj._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
+    out_2d = _call_backend(
+        backend_fn,
+        spec_2d,
+        obj.rsphere,
+        operation_name=backend_op_name,
+    )
+    return obj._restore_spectral_output(out_2d, resolved_layout, batch_shape)
+
+
+def _preprocess_scalar_missing_shared(
+    obj: Any,
+    datagrid: FloatArray,
+    operation_name: str,
+    missing_policy: MissingPolicy | None = None,
+    gridfill_kwargs: Mapping[str, Any] | None = None,
+) -> FloatArray:
+    """Apply instance/per-call missing_policy to scalar grid data."""
+    policy = (
+        getattr(obj, "missing_policy", "ignore")
+        if missing_policy is None
+        else _validate_missing_policy(missing_policy)
+    )
+    if policy == "ignore":
+        return datagrid
+    if policy == "error":
+        if _has_missing_or_nonfinite(datagrid):
+            raise ValidationError(
+                f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
+                "pass missing_policy='fill' to auto-fill gaps"
+            )
+        return datagrid
+    merged = _merge_gridfill_kwargs(
+        getattr(obj, "gridfill_kwargs", None), gridfill_kwargs
+    )
+    if merged.get("mask") is None and not _has_missing_or_nonfinite(datagrid):
+        return datagrid
+    if "method" not in merged:
+        merged["_for_transform"] = True
+    return obj.fill_missing(datagrid, **merged)
+
+
+def _preprocess_uv_missing_shared(
+    obj: Any,
+    ugrid: FloatArray,
+    vgrid: FloatArray,
+    operation_name: str,
+    missing_policy: MissingPolicy | None = None,
+    gridfill_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[FloatArray, FloatArray]:
+    """Apply instance/per-call missing_policy to paired vector winds."""
+    policy = (
+        getattr(obj, "missing_policy", "ignore")
+        if missing_policy is None
+        else _validate_missing_policy(missing_policy)
+    )
+    if policy == "ignore":
+        return ugrid, vgrid
+    if policy == "error":
+        if _has_missing_or_nonfinite(ugrid) or _has_missing_or_nonfinite(vgrid):
+            raise ValidationError(
+                f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
+                "pass missing_policy='fill' to auto-fill gaps"
+            )
+        return ugrid, vgrid
+    merged = _merge_gridfill_kwargs(
+        getattr(obj, "gridfill_kwargs", None), gridfill_kwargs
+    )
+    has_explicit_mask = (
+        merged.get("mask") is not None
+        or merged.get("mask_u") is not None
+        or merged.get("mask_v") is not None
+    )
+    if (
+        not has_explicit_mask
+        and not _has_missing_or_nonfinite(ugrid)
+        and not _has_missing_or_nonfinite(vgrid)
+    ):
+        return ugrid, vgrid
+    if "method" not in merged:
+        merged["_for_transform"] = True
+    return obj.fill_missing_uv(ugrid, vgrid, **merged)
 
 
 def _resolve_lat_order(
@@ -948,18 +1044,9 @@ class Spharmt:
         operation_name: str,
     ) -> ComplexArray:
         """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            dataspec, operation_name
+        return _apply_lap_operator_shared(
+            self, dataspec, backend_fn, backend_op_name, operation_name
         )
-        if nt == 0:
-            return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
-        out_2d = _call_backend(
-            backend_fn,
-            spec_2d,
-            self.rsphere,
-            operation_name=backend_op_name,
-        )
-        return self._restore_spectral_output(out_2d, resolved_layout, batch_shape)
 
     def _invlapspec(
         self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
@@ -999,28 +1086,9 @@ class Spharmt:
         gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply instance/per-call missing_policy to scalar grid data."""
-        policy = (
-            getattr(self, "missing_policy", "ignore")
-            if missing_policy is None
-            else _validate_missing_policy(missing_policy)
+        return _preprocess_scalar_missing_shared(
+            self, datagrid, operation_name, missing_policy, gridfill_kwargs
         )
-        if policy == "ignore":
-            return datagrid
-        if policy == "error":
-            if _has_missing_or_nonfinite(datagrid):
-                raise ValidationError(
-                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
-                    "pass missing_policy='fill' to auto-fill gaps"
-                )
-            return datagrid
-        merged = _merge_gridfill_kwargs(
-            getattr(self, "gridfill_kwargs", None), gridfill_kwargs
-        )
-        if merged.get("mask") is None and not _has_missing_or_nonfinite(datagrid):
-            return datagrid
-        if "method" not in merged:
-            merged["_for_transform"] = True
-        return self.fill_missing(datagrid, **merged)
 
     def _preprocess_uv_missing(
         self,
@@ -1031,37 +1099,9 @@ class Spharmt:
         gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[FloatArray, FloatArray]:
         """Apply instance/per-call missing_policy to paired vector winds."""
-        policy = (
-            getattr(self, "missing_policy", "ignore")
-            if missing_policy is None
-            else _validate_missing_policy(missing_policy)
+        return _preprocess_uv_missing_shared(
+            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
         )
-        if policy == "ignore":
-            return ugrid, vgrid
-        if policy == "error":
-            if _has_missing_or_nonfinite(ugrid) or _has_missing_or_nonfinite(vgrid):
-                raise ValidationError(
-                    f"{operation_name} encountered masked or non-finite values with missing_policy='error'; "
-                    "pass missing_policy='fill' to auto-fill gaps"
-                )
-            return ugrid, vgrid
-        merged = _merge_gridfill_kwargs(
-            getattr(self, "gridfill_kwargs", None), gridfill_kwargs
-        )
-        has_explicit_mask = (
-            merged.get("mask") is not None
-            or merged.get("mask_u") is not None
-            or merged.get("mask_v") is not None
-        )
-        if (
-            not has_explicit_mask
-            and not _has_missing_or_nonfinite(ugrid)
-            and not _has_missing_or_nonfinite(vgrid)
-        ):
-            return ugrid, vgrid
-        if "method" not in merged:
-            merged["_for_transform"] = True
-        return self.fill_missing_uv(ugrid, vgrid, **merged)
 
     def fill_missing(
         self,
@@ -1264,43 +1304,6 @@ class Spharmt:
         return (
             self._restore_grid_output(u_3d, resolved_layout, batch_shape),
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
-        )
-
-    def getgrad_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-        """Compute vector gradients for two scalar spectra in one pass."""
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
-        )
-        if nt == 0:
-            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
-            empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
-            return (
-                self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-            )
-
-        au, av, bu, bv = _call_backend(
-            self._core.getgrad_pair,
-            a_2d,
-            b_2d,
-            south_to_north=self.south_to_north,
-            operation_name="getgrad_pair transform",
-        )
-        return (
-            self._restore_grid_output(au, resolved_layout, batch_shape),
-            self._restore_grid_output(av, resolved_layout, batch_shape),
-            self._restore_grid_output(bu, resolved_layout, batch_shape),
-            self._restore_grid_output(bv, resolved_layout, batch_shape),
         )
 
     def grdtospec(
@@ -1527,43 +1530,6 @@ class Spharmt:
             self._restore_grid_output(v_3d, resolved_layout, batch_shape),
         )
 
-    def getgrad_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-        """Compute vector gradients for two scalar spectra in one pass."""
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
-        )
-        if nt == 0:
-            rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
-            empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
-            return (
-                self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-            )
-
-        au, av, bu, bv = _call_backend(
-            self._core.getgrad_pair,
-            a_2d,
-            b_2d,
-            south_to_north=self.south_to_north,
-            operation_name="getgrad_pair transform",
-        )
-        return (
-            self._restore_grid_output(au, resolved_layout, batch_shape),
-            self._restore_grid_output(av, resolved_layout, batch_shape),
-            self._restore_grid_output(bu, resolved_layout, batch_shape),
-            self._restore_grid_output(bv, resolved_layout, batch_shape),
-        )
-
     def getpsichi_component(
         self,
         ugrid: FloatArray,
@@ -1616,8 +1582,8 @@ class Spharmt:
             raise ValidationError(
                 f'{operation_name} invalid component "{component}"; expected "psi" or "chi"'
             )
-        effective_policy = (
-            getattr(self, "missing_policy", "ignore")
+        effective_policy: MissingPolicy = (
+            cast(MissingPolicy, getattr(self, "missing_policy", "ignore"))
             if missing_policy is None
             else _validate_missing_policy(missing_policy)
         )

@@ -77,9 +77,11 @@ use crate::engine::{
     compute_tile_size, padded_stride, split_triangular_mut, FaerGemmFloat, VectorMode,
     PAR_WORK_THRESHOLD,
 };
-use crate::fft::{FftCache, FftPair};
+use crate::fft::{run_c2r, run_r2c, FftCache, FftPair};
 use crate::precision::ShtFloat;
-use crate::spectral::{apply_invlap_batch, build_invlap_factors, nmdim_from_ntrunc, spectral_offset};
+use crate::spectral::{
+    apply_invlap_batch, build_invlap_factors, nmdim_from_ntrunc, spectral_offset,
+};
 
 /// Cached per-row real FFT plans and maximum scratch lengths for [`ReducedEngine`].
 pub struct ReducedRowPlans<T: ShtFloat> {
@@ -129,8 +131,8 @@ pub struct ReducedEngine {
     first_pair_full: Vec<usize>,
     // Lazily built Legendre row bases (Gaussian weights, sin(theta), parity-split P and dP/dtheta)
     // for each storage precision, and FFT plan caches for each precision.
-    basis_f32: OnceLock<ReducedRowBasis<f32>>,
-    basis_f64: OnceLock<ReducedRowBasis<f64>>,
+    basis_f32: OnceLock<Result<ReducedRowBasis<f32>, String>>,
+    basis_f64: OnceLock<Result<ReducedRowBasis<f64>, String>>,
     plans_f32: OnceLock<ReducedRowPlans<f32>>,
     plans_f64: OnceLock<ReducedRowPlans<f64>>,
     fft_f32: FftCache<f32>,
@@ -293,18 +295,8 @@ impl ReducedEngine {
     /// `sin_theta` as arguments (see reduced_gaussian_legendre_basis and
     /// reduced_gaussian_legendre_derivative_basis).
     #[inline]
-    fn basis<T: TypedReducedBasis>(&self) -> &ReducedRowBasis<T> {
+    fn basis<T: TypedReducedBasis>(&self) -> Result<&ReducedRowBasis<T>, String> {
         T::get_basis(self)
-    }
-
-    /// Cached real-FFT plans for precision `T`, keyed by ring length.
-    ///
-    /// Fortran: reduced_gaussian_build_fft_wsave (`hrffti` tables for each ring).
-    /// Difference from Fortran: plans are cached in the engine, not rebuilt per call.
-    #[allow(dead_code)]
-    #[inline]
-    fn fft<T: TypedReducedBasis>(&self) -> &FftCache<T> {
-        T::get_fft(self)
     }
 
     /// Start offset and length of ring `j_n2s` inside a packed field.
@@ -380,7 +372,7 @@ impl ReducedEngine {
 
         // Gaussian weights, parity-split Legendre tables and the ring-pair counts
         // (`imid`, `imm1`, `pair_count`) for this `ntrunc`.
-        let rb = self.basis::<T>();
+        let rb = self.basis::<T>()?;
         let basis_data = rb.ensure_basis(ntrunc)?;
         let imid = rb.imid;
         let imm1 = rb.imm1;
@@ -442,8 +434,10 @@ impl ReducedEngine {
                     let (off_s, _) = self.row_range(self.nlat - 1 - j, south_to_north);
                     let scale = T::from_real(rb.weights_f64[j] / (row_nlon as f64));
                     if let Some(sl) = contiguous {
-                        let row_n = &sl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
-                        let row_s = &sl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
+                        let row_n =
+                            &sl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
+                        let row_s =
+                            &sl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
                         for i in 0..row_nlon {
                             let vn = row_n[i];
                             let vs = row_s[i];
@@ -462,27 +456,30 @@ impl ReducedEngine {
                     let mlimit = ntrunc.min(row_nlon / 2);
                     let r2c = &plans[j].r2c;
                     let slen = r2c.get_scratch_len();
-                    r2c.process_with_scratch(
+                    run_r2c(
+                        r2c.as_ref(),
                         &mut real_e[..row_nlon],
                         &mut cpx_buf[..nfreq],
                         &mut scratch[..slen],
-                    )
-                    .expect("reduced r2c even failed");
+                        "reduced r2c even failed",
+                    )?;
                     fe_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                     if mlimit + 1 < mmax {
                         fe_row[mlimit + 1..].fill(T::complex_zero());
                     }
 
-                    r2c.process_with_scratch(
+                    run_r2c(
+                        r2c.as_ref(),
                         &mut real_o[..row_nlon],
                         &mut cpx_buf[..nfreq],
                         &mut scratch[..slen],
-                    )
-                    .expect("reduced r2c odd failed");
+                        "reduced r2c odd failed",
+                    )?;
                     fo_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                     if mlimit + 1 < mmax {
                         fo_row[mlimit + 1..].fill(T::complex_zero());
                     }
+                    Ok::<(), String>(())
                 };
 
                 let fold_eq = |k: usize,
@@ -495,7 +492,8 @@ impl ReducedEngine {
                     let (off_eq, _) = self.row_range(j, south_to_north);
                     let scale = T::from_real(rb.weights_f64[j] / (row_nlon as f64));
                     if let Some(sl) = contiguous {
-                        let row_eq = &sl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
+                        let row_eq =
+                            &sl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
                         for i in 0..row_nlon {
                             real_e[i] = row_eq[i] * scale;
                         }
@@ -508,17 +506,19 @@ impl ReducedEngine {
                     let mlimit = ntrunc.min(row_nlon / 2);
                     let r2c = &plans[j].r2c;
                     let slen = r2c.get_scratch_len();
-                    r2c.process_with_scratch(
+                    run_r2c(
+                        r2c.as_ref(),
                         &mut real_e[..row_nlon],
                         &mut cpx_buf[..nfreq],
                         &mut scratch[..slen],
-                    )
-                    .expect("reduced r2c eq failed");
+                        "reduced r2c eq failed",
+                    )?;
                     let fe_row = &mut fe_k[j * mmax..(j + 1) * mmax];
                     fe_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                     if mlimit + 1 < mmax {
                         fe_row[mlimit + 1..].fill(T::complex_zero());
                     }
+                    Ok::<(), String>(())
                 };
 
                 // Step 1: Fold N/S ring pairs + r2c along lon
@@ -528,7 +528,7 @@ impl ReducedEngine {
                             .par_chunks_mut(imid * mmax)
                             .zip(fft_o_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
                             .enumerate()
-                            .for_each_init(init_r2c, |st, (tk, (fe_k, fo_k))| {
+                            .try_for_each_init(init_r2c, |st, (tk, (fe_k, fo_k))| {
                                 let k = start + tk;
                                 let (real_e, real_o, cpx_buf, scratch) = st;
                                 for j in 0..pair_count {
@@ -541,12 +541,13 @@ impl ReducedEngine {
                                         scratch,
                                         &mut fe_k[j * mmax..(j + 1) * mmax],
                                         &mut fo_k[j * mmax..(j + 1) * mmax],
-                                    );
+                                    )?;
                                 }
                                 if is_odd_nlat {
-                                    fold_eq(k, real_e, cpx_buf, scratch, fe_k);
+                                    fold_eq(k, real_e, cpx_buf, scratch, fe_k)?;
                                 }
-                            });
+                                Ok::<(), String>(())
+                            })?;
                     } else {
                         for tk in 0..tile {
                             let k = start + tk;
@@ -556,13 +557,15 @@ impl ReducedEngine {
                                 .par_chunks_mut(mmax)
                                 .zip(fo_k[..pair_count * mmax].par_chunks_mut(mmax))
                                 .enumerate()
-                                .for_each_init(init_r2c, |st, (j, (fe_row, fo_row))| {
+                                .try_for_each_init(init_r2c, |st, (j, (fe_row, fo_row))| {
                                     let (real_e, real_o, cpx_buf, scratch) = st;
-                                    fold_pair(k, j, real_e, real_o, cpx_buf, scratch, fe_row, fo_row);
-                                });
+                                    fold_pair(
+                                        k, j, real_e, real_o, cpx_buf, scratch, fe_row, fo_row,
+                                    )
+                                })?;
                             if is_odd_nlat {
                                 let (mut real_e, _, mut cpx_buf, mut scratch) = init_r2c();
-                                fold_eq(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k);
+                                fold_eq(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
                             }
                         }
                     }
@@ -582,41 +585,42 @@ impl ReducedEngine {
                                 &mut scratch,
                                 &mut fe_k[j * mmax..(j + 1) * mmax],
                                 &mut fo_k[j * mmax..(j + 1) * mmax],
-                            );
+                            )?;
                         }
                         if is_odd_nlat {
-                            fold_eq(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k);
+                            fold_eq(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
                         }
                     }
                 }
 
                 // Step 2: Strip pack (strips of 8 wavenumbers) into f_even / f_odd with padded strides
-                let pack_strip = |(strip_idx, (fe_strip, fo_strip)): (usize, (&mut [T], &mut [T]))| {
-                    let m0 = strip_idx * 8;
-                    let m_cnt = fe_strip.len() / fe_m_stride;
-                    for i in 0..imid {
-                        for tk in 0..tile {
-                            let src_base = (tk * imid + i) * mmax + m0;
-                            for dm in 0..m_cnt {
-                                let c = fft_e_ki[src_base + dm];
-                                let dst_idx = dm * fe_m_stride + i * cols + 2 * tk;
-                                fe_strip[dst_idx] = c.re;
-                                fe_strip[dst_idx + 1] = c.im;
+                let pack_strip =
+                    |(strip_idx, (fe_strip, fo_strip)): (usize, (&mut [T], &mut [T]))| {
+                        let m0 = strip_idx * 8;
+                        let m_cnt = fe_strip.len() / fe_m_stride;
+                        for i in 0..imid {
+                            for tk in 0..tile {
+                                let src_base = (tk * imid + i) * mmax + m0;
+                                for dm in 0..m_cnt {
+                                    let c = fft_e_ki[src_base + dm];
+                                    let dst_idx = dm * fe_m_stride + i * cols + 2 * tk;
+                                    fe_strip[dst_idx] = c.re;
+                                    fe_strip[dst_idx + 1] = c.im;
+                                }
                             }
                         }
-                    }
-                    for i in 0..imm1 {
-                        for tk in 0..tile {
-                            let src_base = (tk * imm1 + i) * mmax + m0;
-                            for dm in 0..m_cnt {
-                                let c = fft_o_ki[src_base + dm];
-                                let dst_idx = dm * fo_m_stride + i * cols + 2 * tk;
-                                fo_strip[dst_idx] = c.re;
-                                fo_strip[dst_idx + 1] = c.im;
+                        for i in 0..imm1 {
+                            for tk in 0..tile {
+                                let src_base = (tk * imm1 + i) * mmax + m0;
+                                for dm in 0..m_cnt {
+                                    let c = fft_o_ki[src_base + dm];
+                                    let dst_idx = dm * fo_m_stride + i * cols + 2 * tk;
+                                    fo_strip[dst_idx] = c.re;
+                                    fo_strip[dst_idx + 1] = c.im;
+                                }
                             }
                         }
-                    }
-                };
+                    };
                 if par_m {
                     f_even[..mmax * fe_m_stride]
                         .par_chunks_mut(8 * fe_m_stride)
@@ -642,7 +646,16 @@ impl ReducedEngine {
                             let j0 = first_pair[m].min(imid);
                             let p_blk = basis_data.p_even.block_for_m(m, ntrunc);
                             let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
-                            T::faer_gemm_subcols(tmp, ne, cols, Accum::Replace, p_blk, imid, fe_m, j0);
+                            T::faer_gemm_subcols(
+                                tmp,
+                                ne,
+                                cols,
+                                Accum::Replace,
+                                p_blk,
+                                imid,
+                                fe_m,
+                                j0,
+                            );
                             for r in 0..ne {
                                 tri_m[(2 * r) * cols..(2 * r + 1) * cols]
                                     .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
@@ -653,7 +666,16 @@ impl ReducedEngine {
                             let j0 = first_pair[m].min(imm1);
                             let p_blk = basis_data.p_odd.block_for_m(m, ntrunc);
                             let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
-                            T::faer_gemm_subcols(tmp, no, cols, Accum::Replace, p_blk, imm1, fo_m, j0);
+                            T::faer_gemm_subcols(
+                                tmp,
+                                no,
+                                cols,
+                                Accum::Replace,
+                                p_blk,
+                                imm1,
+                                fo_m,
+                                j0,
+                            );
                             for r in 0..no {
                                 tri_m[(2 * r + 1) * cols..(2 * r + 2) * cols]
                                     .copy_from_slice(&tmp[r * cols..(r + 1) * cols]);
@@ -682,9 +704,15 @@ impl ReducedEngine {
                 };
                 let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
                 if tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD {
-                    out_slice.par_chunks_mut(nmdim).enumerate().for_each(scatter_field);
+                    out_slice
+                        .par_chunks_mut(nmdim)
+                        .enumerate()
+                        .for_each(scatter_field);
                 } else {
-                    out_slice.chunks_mut(nmdim).enumerate().for_each(scatter_field);
+                    out_slice
+                        .chunks_mut(nmdim)
+                        .enumerate()
+                        .for_each(scatter_field);
                 }
 
                 start += tile;
@@ -696,7 +724,7 @@ impl ReducedEngine {
             out_spec[..nt * nmdim]
                 .par_chunks_mut(nmdim)
                 .enumerate()
-                .for_each(|(k, out_row)| {
+                .try_for_each(|(k, out_row)| -> Result<(), String> {
                     let mut real_row = vec![T::ZERO; rb.max_nlon];
                     let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                     let mut scratch = vec![T::complex_zero(); max_r2c_scratch];
@@ -707,7 +735,8 @@ impl ReducedEngine {
                         let (off, _) = self.row_range(j, south_to_north);
                         let inv_nlon = T::from_real(1.0 / (row_nlon as f64));
                         if let Some(sl) = contiguous {
-                            let row = &sl[k * self.npoints + off..k * self.npoints + off + row_nlon];
+                            let row =
+                                &sl[k * self.npoints + off..k * self.npoints + off + row_nlon];
                             for i in 0..row_nlon {
                                 real_row[i] = row[i] * inv_nlon;
                             }
@@ -720,12 +749,13 @@ impl ReducedEngine {
                         let mlimit = ntrunc.min(row_nlon / 2);
                         let r2c = &full_plans[j].r2c;
                         let slen = r2c.get_scratch_len();
-                        r2c.process_with_scratch(
+                        run_r2c(
+                            r2c.as_ref(),
                             &mut real_row[..row_nlon],
                             &mut cpx_buf[..nfreq],
                             &mut scratch[..slen],
-                        )
-                        .expect("reduced r2c asym failed");
+                            "reduced r2c asym failed",
+                        )?;
                         fft_rows[j * mmax..j * mmax + mlimit + 1]
                             .copy_from_slice(&cpx_buf[..mlimit + 1]);
                     }
@@ -749,19 +779,25 @@ impl ReducedEngine {
                             for r in 0..ne {
                                 let p = pe[r * imid + j_nh].to_f64();
                                 let nm = m_base + 2 * r;
-                                out_row[nm] = out_row[nm] + Complex::new(T::from_real(w_re * p), T::from_real(w_im * p));
+                                out_row[nm] = out_row[nm]
+                                    + Complex::new(T::from_real(w_re * p), T::from_real(w_im * p));
                             }
                             if j_nh < imm1 {
                                 for r in 0..no {
                                     let p = po[r * imm1 + j_nh].to_f64();
                                     let s = if is_south { -p } else { p };
                                     let nm = m_base + 1 + 2 * r;
-                                    out_row[nm] = out_row[nm] + Complex::new(T::from_real(w_re * s), T::from_real(w_im * s));
+                                    out_row[nm] = out_row[nm]
+                                        + Complex::new(
+                                            T::from_real(w_re * s),
+                                            T::from_real(w_im * s),
+                                        );
                                 }
                             }
                         }
                     }
-                });
+                    Ok(())
+                })?;
         }
 
         Ok(())
@@ -872,7 +908,7 @@ impl ReducedEngine {
         if nt == 0 {
             return Ok(());
         }
-        let rb = self.basis::<T>();
+        let rb = self.basis::<T>()?;
         let basis_data = rb.ensure_basis(ntrunc)?;
         let imid = rb.imid;
         let imm1 = rb.imm1;
@@ -1035,16 +1071,27 @@ impl ReducedEngine {
                     }
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut cpx_n[..nfreq], dst_n, &mut scratch[..slen])
-                        .expect("reduced c2r north failed");
-                    c2r.process_with_scratch(&mut cpx_s[..nfreq], dst_s, &mut scratch[..slen])
-                        .expect("reduced c2r south failed");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut cpx_n[..nfreq],
+                        dst_n,
+                        &mut scratch[..slen],
+                        "reduced c2r north failed",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut cpx_s[..nfreq],
+                        dst_s,
+                        &mut scratch[..slen],
+                        "reduced c2r south failed",
+                    )
                 };
 
                 let synth_eq_row = |ek: usize,
                                     cpx_n: &mut [Complex<T>],
                                     scratch: &mut [Complex<T>],
-                                    dst_eq: &mut [T]| {
+                                    dst_eq: &mut [T]|
+                 -> Result<(), String> {
                     let j = imid - 1;
                     let row_nlon = self.pl[j];
                     let nfreq = row_nlon / 2 + 1;
@@ -1062,22 +1109,30 @@ impl ReducedEngine {
                     }
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut cpx_n[..nfreq], dst_eq, &mut scratch[..slen])
-                        .expect("reduced c2r eq failed");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut cpx_n[..nfreq],
+                        dst_eq,
+                        &mut scratch[..slen],
+                        "reduced c2r eq failed",
+                    )
                 };
 
-                let run_field_seq = |ek: usize,
-                                     st: &mut (Vec<Complex<T>>, Vec<Complex<T>>, Vec<Complex<T>>),
-                                     field_out: &mut [T]| {
-                    let (cpx_n, cpx_s, scratch) = st;
-                    let (mut pairs, eq_opt) = self.split_field_pairs(field_out, south_to_north);
-                    for (j, (dst_n, dst_s)) in pairs.iter_mut().enumerate() {
-                        synth_pair_row(ek, j, cpx_n, cpx_s, scratch, dst_n, dst_s);
-                    }
-                    if let Some(dst_eq) = eq_opt {
-                        synth_eq_row(ek, cpx_n, scratch, dst_eq);
-                    }
-                };
+                let run_field_seq =
+                    |ek: usize,
+                     st: &mut (Vec<Complex<T>>, Vec<Complex<T>>, Vec<Complex<T>>),
+                     field_out: &mut [T]|
+                     -> Result<(), String> {
+                        let (cpx_n, cpx_s, scratch) = st;
+                        let (mut pairs, eq_opt) = self.split_field_pairs(field_out, south_to_north);
+                        for (j, (dst_n, dst_s)) in pairs.iter_mut().enumerate() {
+                            synth_pair_row(ek, j, cpx_n, cpx_s, scratch, dst_n, dst_s)?;
+                        }
+                        if let Some(dst_eq) = eq_opt {
+                            synth_eq_row(ek, cpx_n, scratch, dst_eq)?;
+                        }
+                        Ok(())
+                    };
 
                 let out_a_tile = &mut out_a[start * self.npoints..(start + tile) * self.npoints];
                 let out_b_tile = out_b
@@ -1096,50 +1151,52 @@ impl ReducedEngine {
                                         .enumerate()
                                         .map(|(tk, s)| (tile + tk, s)),
                                 )
-                                .for_each_init(init_syn_c2r, |st, (ek, field_out)| {
-                                    run_field_seq(ek, st, field_out);
-                                });
+                                .try_for_each_init(init_syn_c2r, |st, (ek, field_out)| {
+                                    run_field_seq(ek, st, field_out)
+                                })?;
                         } else {
                             out_a_tile
                                 .par_chunks_mut(self.npoints)
                                 .enumerate()
-                                .for_each_init(init_syn_c2r, |st, (ek, field_out)| {
-                                    run_field_seq(ek, st, field_out);
-                                });
+                                .try_for_each_init(init_syn_c2r, |st, (ek, field_out)| {
+                                    run_field_seq(ek, st, field_out)
+                                })?;
                         }
                     } else {
-                        let run_one_par_rows = |ek: usize, field_out: &mut [T]| {
-                            let (mut pairs, eq_opt) =
-                                self.split_field_pairs(field_out, south_to_north);
-                            pairs
-                                .par_iter_mut()
-                                .enumerate()
-                                .for_each_init(init_syn_c2r, |st, (j, (dst_n, dst_s))| {
-                                    let (cpx_n, cpx_s, scratch) = st;
-                                    synth_pair_row(ek, j, cpx_n, cpx_s, scratch, dst_n, dst_s);
-                                });
-                            if let Some(dst_eq) = eq_opt {
-                                let (mut cpx_n, _, mut scratch) = init_syn_c2r();
-                                synth_eq_row(ek, &mut cpx_n, &mut scratch, dst_eq);
-                            }
-                        };
+                        let run_one_par_rows =
+                            |ek: usize, field_out: &mut [T]| -> Result<(), String> {
+                                let (mut pairs, eq_opt) =
+                                    self.split_field_pairs(field_out, south_to_north);
+                                pairs.par_iter_mut().enumerate().try_for_each_init(
+                                    init_syn_c2r,
+                                    |st, (j, (dst_n, dst_s))| {
+                                        let (cpx_n, cpx_s, scratch) = st;
+                                        synth_pair_row(ek, j, cpx_n, cpx_s, scratch, dst_n, dst_s)
+                                    },
+                                )?;
+                                if let Some(dst_eq) = eq_opt {
+                                    let (mut cpx_n, _, mut scratch) = init_syn_c2r();
+                                    synth_eq_row(ek, &mut cpx_n, &mut scratch, dst_eq)?;
+                                }
+                                Ok(())
+                            };
                         for (tk, field_out) in out_a_tile.chunks_mut(self.npoints).enumerate() {
-                            run_one_par_rows(tk, field_out);
+                            run_one_par_rows(tk, field_out)?;
                         }
                         if let Some(ob_tile) = out_b_tile {
                             for (tk, field_out) in ob_tile.chunks_mut(self.npoints).enumerate() {
-                                run_one_par_rows(tile + tk, field_out);
+                                run_one_par_rows(tile + tk, field_out)?;
                             }
                         }
                     }
                 } else {
                     let mut st = init_syn_c2r();
                     for (tk, field_out) in out_a_tile.chunks_mut(self.npoints).enumerate() {
-                        run_field_seq(tk, &mut st, field_out);
+                        run_field_seq(tk, &mut st, field_out)?;
                     }
                     if let Some(ob_tile) = out_b_tile {
                         for (tk, field_out) in ob_tile.chunks_mut(self.npoints).enumerate() {
-                            run_field_seq(tile + tk, &mut st, field_out);
+                            run_field_seq(tile + tk, &mut st, field_out)?;
                         }
                     }
                 }
@@ -1150,64 +1207,67 @@ impl ReducedEngine {
             // Non-symmetric pl fallback
             let full_plans = plans;
             let nlat = self.nlat;
-            let synth_one = |spec: &ndarray::ArrayView2<'_, Complex<T>>, out: &mut [T]| {
-                out[..nt * self.npoints]
-                    .par_chunks_mut(self.npoints)
-                    .enumerate()
-                    .for_each(|(k, field_out)| {
-                        let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
-                        let mut scratch = vec![T::complex_zero(); max_c2r_scratch];
-                        for j in 0..nlat {
-                            let row_nlon = self.pl[j];
-                            let nfreq = row_nlon / 2 + 1;
-                            let mlimit = ntrunc.min(row_nlon / 2);
-                            cpx_buf[..nfreq].fill(T::complex_zero());
-                            let is_south = j >= imid;
-                            let j_nh = if is_south { nlat - 1 - j } else { j };
-                            for m in 0..=mlimit {
-                                let m_base = spectral_offset(m, ntrunc);
-                                let ne = basis_data.p_even.rows_for_m(m, ntrunc);
-                                let no = basis_data.p_odd.rows_for_m(m, ntrunc);
-                                let pe = basis_data.p_even.block_for_m(m, ntrunc);
-                                let po = basis_data.p_odd.block_for_m(m, ntrunc);
-                                let mut sre = 0.0_f64;
-                                let mut sim = 0.0_f64;
-                                for r in 0..ne {
-                                    let p = pe[r * imid + j_nh].to_f64();
-                                    let c = spec[[k, m_base + 2 * r]];
-                                    sre += c.re.to_f64() * p;
-                                    sim += c.im.to_f64() * p;
-                                }
-                                if j_nh < imm1 {
-                                    for r in 0..no {
-                                        let p = po[r * imm1 + j_nh].to_f64();
-                                        let s = if is_south { -p } else { p };
-                                        let c = spec[[k, m_base + 1 + 2 * r]];
-                                        sre += c.re.to_f64() * s;
-                                        sim += c.im.to_f64() * s;
+            let synth_one =
+                |spec: &ndarray::ArrayView2<'_, Complex<T>>, out: &mut [T]| -> Result<(), String> {
+                    out[..nt * self.npoints]
+                        .par_chunks_mut(self.npoints)
+                        .enumerate()
+                        .try_for_each(|(k, field_out)| {
+                            let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
+                            let mut scratch = vec![T::complex_zero(); max_c2r_scratch];
+                            for j in 0..nlat {
+                                let row_nlon = self.pl[j];
+                                let nfreq = row_nlon / 2 + 1;
+                                let mlimit = ntrunc.min(row_nlon / 2);
+                                cpx_buf[..nfreq].fill(T::complex_zero());
+                                let is_south = j >= imid;
+                                let j_nh = if is_south { nlat - 1 - j } else { j };
+                                for m in 0..=mlimit {
+                                    let m_base = spectral_offset(m, ntrunc);
+                                    let ne = basis_data.p_even.rows_for_m(m, ntrunc);
+                                    let no = basis_data.p_odd.rows_for_m(m, ntrunc);
+                                    let pe = basis_data.p_even.block_for_m(m, ntrunc);
+                                    let po = basis_data.p_odd.block_for_m(m, ntrunc);
+                                    let mut sre = 0.0_f64;
+                                    let mut sim = 0.0_f64;
+                                    for r in 0..ne {
+                                        let p = pe[r * imid + j_nh].to_f64();
+                                        let c = spec[[k, m_base + 2 * r]];
+                                        sre += c.re.to_f64() * p;
+                                        sim += c.im.to_f64() * p;
                                     }
+                                    if j_nh < imm1 {
+                                        for r in 0..no {
+                                            let p = po[r * imm1 + j_nh].to_f64();
+                                            let s = if is_south { -p } else { p };
+                                            let c = spec[[k, m_base + 1 + 2 * r]];
+                                            sre += c.re.to_f64() * s;
+                                            sim += c.im.to_f64() * s;
+                                        }
+                                    }
+                                    cpx_buf[m] = Complex::new(T::from_real(sre), T::from_real(sim));
                                 }
-                                cpx_buf[m] = Complex::new(T::from_real(sre), T::from_real(sim));
+                                cpx_buf[0].im = T::ZERO;
+                                if row_nlon % 2 == 0 {
+                                    cpx_buf[row_nlon / 2].im = T::ZERO;
+                                }
+                                let c2r = &full_plans[j].c2r;
+                                let slen = c2r.get_scratch_len();
+                                let (off, _) = self.row_range(j, south_to_north);
+                                run_c2r(
+                                    c2r.as_ref(),
+                                    &mut cpx_buf[..nfreq],
+                                    &mut field_out[off..off + row_nlon],
+                                    &mut scratch[..slen],
+                                    "reduced c2r asym failed",
+                                )?;
                             }
-                            cpx_buf[0].im = T::ZERO;
-                            if row_nlon % 2 == 0 {
-                                cpx_buf[row_nlon / 2].im = T::ZERO;
-                            }
-                            let c2r = &full_plans[j].c2r;
-                            let slen = c2r.get_scratch_len();
-                            let (off, _) = self.row_range(j, south_to_north);
-                            c2r.process_with_scratch(
-                                &mut cpx_buf[..nfreq],
-                                &mut field_out[off..off + row_nlon],
-                                &mut scratch[..slen],
-                            )
-                            .expect("reduced c2r asym failed");
-                        }
-                    });
-            };
-            synth_one(spec_a, out_a);
+                            Ok::<(), String>(())
+                        })
+                };
+            synth_one(spec_a, out_a)?;
             if let (Some(sb), Some(ob)) = (spec_b, out_b.as_deref_mut()) {
-                synth_one(sb, ob);
+                synth_one(sb, ob)?;
             }
         }
 
@@ -1274,10 +1334,16 @@ impl ReducedEngine {
             d[..nt * nmdim].fill(T::complex_zero());
         }
 
-        let rb = self.basis::<T>();
+        let rb = self.basis::<T>()?;
         let basis_data = rb.ensure_dbasis(ntrunc)?;
-        let dp_even = basis_data.dp_even.as_ref().expect("dp_even initialized");
-        let dp_odd = basis_data.dp_odd.as_ref().expect("dp_odd initialized");
+        let dp_even = basis_data
+            .dp_even
+            .as_ref()
+            .ok_or_else(|| "dp_even not initialized".to_string())?;
+        let dp_odd = basis_data
+            .dp_odd
+            .as_ref()
+            .ok_or_else(|| "dp_odd not initialized".to_string())?;
         let imid = rb.imid;
         let imm1 = rb.imm1;
         let pair_count = rb.pair_count;
@@ -1348,74 +1414,100 @@ impl ReducedEngine {
                     )
                 };
 
-                let fold_vec_pair = |k: usize,
-                                     j: usize,
-                                     r_us: &mut [T],
-                                     r_ud: &mut [T],
-                                     r_vs: &mut [T],
-                                     r_vd: &mut [T],
-                                     cpx_buf: &mut [Complex<T>],
-                                     scratch: &mut [Complex<T>],
-                                     us_row: &mut [Complex<T>],
-                                     ud_row: &mut [Complex<T>],
-                                     vs_row: &mut [Complex<T>],
-                                     vd_row: &mut [Complex<T>]| {
-                    let row_nlon = self.pl[j];
-                    let (off_n, _) = self.row_range(j, south_to_north);
-                    let (off_s, _) = self.row_range(self.nlat - 1 - j, south_to_north);
-                    let inv_nlon = T::from_real(1.0 / (row_nlon as f64));
-                    if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                        let un = &usl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
-                        let us = &usl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
-                        let vn = &vsl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
-                        let vs = &vsl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
-                        for i in 0..row_nlon {
-                            r_us[i] = (un[i] + us[i]) * inv_nlon;
-                            r_ud[i] = (un[i] - us[i]) * inv_nlon;
-                            r_vs[i] = (vn[i] + vs[i]) * inv_nlon;
-                            r_vd[i] = (vn[i] - vs[i]) * inv_nlon;
+                let fold_vec_pair =
+                    |k: usize,
+                     j: usize,
+                     r_us: &mut [T],
+                     r_ud: &mut [T],
+                     r_vs: &mut [T],
+                     r_vd: &mut [T],
+                     cpx_buf: &mut [Complex<T>],
+                     scratch: &mut [Complex<T>],
+                     us_row: &mut [Complex<T>],
+                     ud_row: &mut [Complex<T>],
+                     vs_row: &mut [Complex<T>],
+                     vd_row: &mut [Complex<T>]| {
+                        let row_nlon = self.pl[j];
+                        let (off_n, _) = self.row_range(j, south_to_north);
+                        let (off_s, _) = self.row_range(self.nlat - 1 - j, south_to_north);
+                        let inv_nlon = T::from_real(1.0 / (row_nlon as f64));
+                        if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
+                            let un =
+                                &usl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
+                            let us =
+                                &usl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
+                            let vn =
+                                &vsl[k * self.npoints + off_n..k * self.npoints + off_n + row_nlon];
+                            let vs =
+                                &vsl[k * self.npoints + off_s..k * self.npoints + off_s + row_nlon];
+                            for i in 0..row_nlon {
+                                r_us[i] = (un[i] + us[i]) * inv_nlon;
+                                r_ud[i] = (un[i] - us[i]) * inv_nlon;
+                                r_vs[i] = (vn[i] + vs[i]) * inv_nlon;
+                                r_vd[i] = (vn[i] - vs[i]) * inv_nlon;
+                            }
+                        } else {
+                            for i in 0..row_nlon {
+                                let un = ugrid[[k, off_n + i]];
+                                let us = ugrid[[k, off_s + i]];
+                                let vn = vgrid[[k, off_n + i]];
+                                let vs = vgrid[[k, off_s + i]];
+                                r_us[i] = (un + us) * inv_nlon;
+                                r_ud[i] = (un - us) * inv_nlon;
+                                r_vs[i] = (vn + vs) * inv_nlon;
+                                r_vd[i] = (vn - vs) * inv_nlon;
+                            }
                         }
-                    } else {
-                        for i in 0..row_nlon {
-                            let un = ugrid[[k, off_n + i]];
-                            let us = ugrid[[k, off_s + i]];
-                            let vn = vgrid[[k, off_n + i]];
-                            let vs = vgrid[[k, off_s + i]];
-                            r_us[i] = (un + us) * inv_nlon;
-                            r_ud[i] = (un - us) * inv_nlon;
-                            r_vs[i] = (vn + vs) * inv_nlon;
-                            r_vd[i] = (vn - vs) * inv_nlon;
+                        let nfreq = row_nlon / 2 + 1;
+                        let mlimit = ntrunc.min(row_nlon / 2);
+                        let r2c = &plans[j].r2c;
+                        let slen = r2c.get_scratch_len();
+                        run_r2c(
+                            r2c.as_ref(),
+                            &mut r_us[..row_nlon],
+                            &mut cpx_buf[..nfreq],
+                            &mut scratch[..slen],
+                            "r2c us",
+                        )?;
+                        us_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
+                        if mlimit + 1 < mmax {
+                            us_row[mlimit + 1..].fill(T::complex_zero());
                         }
-                    }
-                    let nfreq = row_nlon / 2 + 1;
-                    let mlimit = ntrunc.min(row_nlon / 2);
-                    let r2c = &plans[j].r2c;
-                    let slen = r2c.get_scratch_len();
-                    r2c.process_with_scratch(&mut r_us[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c us");
-                    us_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
-                    if mlimit + 1 < mmax {
-                        us_row[mlimit + 1..].fill(T::complex_zero());
-                    }
-                    r2c.process_with_scratch(&mut r_ud[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c ud");
-                    ud_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
-                    if mlimit + 1 < mmax {
-                        ud_row[mlimit + 1..].fill(T::complex_zero());
-                    }
-                    r2c.process_with_scratch(&mut r_vs[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c vs");
-                    vs_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
-                    if mlimit + 1 < mmax {
-                        vs_row[mlimit + 1..].fill(T::complex_zero());
-                    }
-                    r2c.process_with_scratch(&mut r_vd[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c vd");
-                    vd_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
-                    if mlimit + 1 < mmax {
-                        vd_row[mlimit + 1..].fill(T::complex_zero());
-                    }
-                };
+                        run_r2c(
+                            r2c.as_ref(),
+                            &mut r_ud[..row_nlon],
+                            &mut cpx_buf[..nfreq],
+                            &mut scratch[..slen],
+                            "r2c ud",
+                        )?;
+                        ud_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
+                        if mlimit + 1 < mmax {
+                            ud_row[mlimit + 1..].fill(T::complex_zero());
+                        }
+                        run_r2c(
+                            r2c.as_ref(),
+                            &mut r_vs[..row_nlon],
+                            &mut cpx_buf[..nfreq],
+                            &mut scratch[..slen],
+                            "r2c vs",
+                        )?;
+                        vs_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
+                        if mlimit + 1 < mmax {
+                            vs_row[mlimit + 1..].fill(T::complex_zero());
+                        }
+                        run_r2c(
+                            r2c.as_ref(),
+                            &mut r_vd[..row_nlon],
+                            &mut cpx_buf[..nfreq],
+                            &mut scratch[..slen],
+                            "r2c vd",
+                        )?;
+                        vd_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
+                        if mlimit + 1 < mmax {
+                            vd_row[mlimit + 1..].fill(T::complex_zero());
+                        }
+                        Ok::<(), String>(())
+                    };
 
                 let fold_vec_eq = |k: usize,
                                    r_us: &mut [T],
@@ -1429,8 +1521,10 @@ impl ReducedEngine {
                     let (off_eq, _) = self.row_range(j, south_to_north);
                     let inv_nlon = T::from_real(1.0 / (row_nlon as f64));
                     if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                        let ueq = &usl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
-                        let veq = &vsl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
+                        let ueq =
+                            &usl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
+                        let veq =
+                            &vsl[k * self.npoints + off_eq..k * self.npoints + off_eq + row_nlon];
                         for i in 0..row_nlon {
                             r_us[i] = ueq[i] * inv_nlon;
                             r_vs[i] = veq[i] * inv_nlon;
@@ -1445,20 +1539,31 @@ impl ReducedEngine {
                     let mlimit = ntrunc.min(row_nlon / 2);
                     let r2c = &plans[j].r2c;
                     let slen = r2c.get_scratch_len();
-                    r2c.process_with_scratch(&mut r_us[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c ueq");
+                    run_r2c(
+                        r2c.as_ref(),
+                        &mut r_us[..row_nlon],
+                        &mut cpx_buf[..nfreq],
+                        &mut scratch[..slen],
+                        "r2c ueq",
+                    )?;
                     let us_row = &mut us_k[j * mmax..(j + 1) * mmax];
                     us_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                     if mlimit + 1 < mmax {
                         us_row[mlimit + 1..].fill(T::complex_zero());
                     }
-                    r2c.process_with_scratch(&mut r_vs[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c veq");
+                    run_r2c(
+                        r2c.as_ref(),
+                        &mut r_vs[..row_nlon],
+                        &mut cpx_buf[..nfreq],
+                        &mut scratch[..slen],
+                        "r2c veq",
+                    )?;
                     let vs_row = &mut vs_k[j * mmax..(j + 1) * mmax];
                     vs_row[..mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                     if mlimit + 1 < mmax {
                         vs_row[mlimit + 1..].fill(T::complex_zero());
                     }
+                    Ok::<(), String>(())
                 };
 
                 // Step 1: fold N/S u,v and run r2c
@@ -1470,29 +1575,33 @@ impl ReducedEngine {
                             .zip(v_sum_ki[..tile * imid * mmax].par_chunks_mut(imid * mmax))
                             .zip(v_diff_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
                             .enumerate()
-                            .for_each_init(init_vec_r2c, |st, (tk, (((us_k, ud_k), vs_k), vd_k))| {
-                                let k = start + tk;
-                                let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
-                                for j in 0..pair_count {
-                                    fold_vec_pair(
-                                        k,
-                                        j,
-                                        r_us,
-                                        r_ud,
-                                        r_vs,
-                                        r_vd,
-                                        cpx_buf,
-                                        scratch,
-                                        &mut us_k[j * mmax..(j + 1) * mmax],
-                                        &mut ud_k[j * mmax..(j + 1) * mmax],
-                                        &mut vs_k[j * mmax..(j + 1) * mmax],
-                                        &mut vd_k[j * mmax..(j + 1) * mmax],
-                                    );
-                                }
-                                if is_odd_nlat {
-                                    fold_vec_eq(k, r_us, r_vs, cpx_buf, scratch, us_k, vs_k);
-                                }
-                            });
+                            .try_for_each_init(
+                                init_vec_r2c,
+                                |st, (tk, (((us_k, ud_k), vs_k), vd_k))| {
+                                    let k = start + tk;
+                                    let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
+                                    for j in 0..pair_count {
+                                        fold_vec_pair(
+                                            k,
+                                            j,
+                                            r_us,
+                                            r_ud,
+                                            r_vs,
+                                            r_vd,
+                                            cpx_buf,
+                                            scratch,
+                                            &mut us_k[j * mmax..(j + 1) * mmax],
+                                            &mut ud_k[j * mmax..(j + 1) * mmax],
+                                            &mut vs_k[j * mmax..(j + 1) * mmax],
+                                            &mut vd_k[j * mmax..(j + 1) * mmax],
+                                        )?;
+                                    }
+                                    if is_odd_nlat {
+                                        fold_vec_eq(k, r_us, r_vs, cpx_buf, scratch, us_k, vs_k)?;
+                                    }
+                                    Ok::<(), String>(())
+                                },
+                            )?;
                     } else {
                         for tk in 0..tile {
                             let k = start + tk;
@@ -1506,15 +1615,28 @@ impl ReducedEngine {
                                 .zip(vs_k[..pair_count * mmax].par_chunks_mut(mmax))
                                 .zip(vd_k[..pair_count * mmax].par_chunks_mut(mmax))
                                 .enumerate()
-                                .for_each_init(init_vec_r2c, |st, (j, (((us_r, ud_r), vs_r), vd_r))| {
-                                    let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
-                                    fold_vec_pair(
-                                        k, j, r_us, r_ud, r_vs, r_vd, cpx_buf, scratch, us_r, ud_r, vs_r, vd_r,
-                                    );
-                                });
+                                .try_for_each_init(
+                                    init_vec_r2c,
+                                    |st, (j, (((us_r, ud_r), vs_r), vd_r))| {
+                                        let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
+                                        fold_vec_pair(
+                                            k, j, r_us, r_ud, r_vs, r_vd, cpx_buf, scratch, us_r,
+                                            ud_r, vs_r, vd_r,
+                                        )
+                                    },
+                                )?;
                             if is_odd_nlat {
-                                let (mut r_us, _, mut r_vs, _, mut cpx_buf, mut scratch) = init_vec_r2c();
-                                fold_vec_eq(k, &mut r_us, &mut r_vs, &mut cpx_buf, &mut scratch, us_k, vs_k);
+                                let (mut r_us, _, mut r_vs, _, mut cpx_buf, mut scratch) =
+                                    init_vec_r2c();
+                                fold_vec_eq(
+                                    k,
+                                    &mut r_us,
+                                    &mut r_vs,
+                                    &mut cpx_buf,
+                                    &mut scratch,
+                                    us_k,
+                                    vs_k,
+                                )?;
                             }
                         }
                     }
@@ -1541,7 +1663,7 @@ impl ReducedEngine {
                                 &mut ud_k[j * mmax..(j + 1) * mmax],
                                 &mut vs_k[j * mmax..(j + 1) * mmax],
                                 &mut vd_k[j * mmax..(j + 1) * mmax],
-                            );
+                            )?;
                         }
                         if is_odd_nlat {
                             fold_vec_eq(
@@ -1552,7 +1674,7 @@ impl ReducedEngine {
                                 &mut scratch,
                                 us_k,
                                 vs_k,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -1678,7 +1800,8 @@ impl ReducedEngine {
                             if imm1 > 0 {
                                 let j0_o = first_pair[m].min(imm1);
                                 let dp_blk = dp_even.block_for_m(m, ntrunc);
-                                let dpe_m = &rhs_dpe[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                                let dpe_m =
+                                    &rhs_dpe[m * imm1_stride..m * imm1_stride + imm1 * cols];
                                 gemm_subcols(tmp, ne, cols, Accum::Add, dp_blk, imm1, dpe_m, j0_o);
                             }
                             for r in 0..ne {
@@ -1773,7 +1896,10 @@ impl ReducedEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    d_tile.par_chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                                    d_tile
+                                        .par_chunks_mut(nmdim)
+                                        .enumerate()
+                                        .for_each(scatter_one);
                                 } else {
                                     d_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                                 }
@@ -1791,7 +1917,10 @@ impl ReducedEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    v_tile.par_chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                                    v_tile
+                                        .par_chunks_mut(nmdim)
+                                        .enumerate()
+                                        .for_each(scatter_one);
                                 } else {
                                     v_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                                 }
@@ -1826,11 +1955,21 @@ impl ReducedEngine {
                     let mlimit = ntrunc.min(row_nlon / 2);
                     let r2c = &full_plans[j].r2c;
                     let slen = r2c.get_scratch_len();
-                    r2c.process_with_scratch(&mut r_u[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c u asym");
+                    run_r2c(
+                        r2c.as_ref(),
+                        &mut r_u[..row_nlon],
+                        &mut cpx_buf[..nfreq],
+                        &mut scratch[..slen],
+                        "r2c u asym",
+                    )?;
                     u_fft[j * mmax..j * mmax + mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
-                    r2c.process_with_scratch(&mut r_v[..row_nlon], &mut cpx_buf[..nfreq], &mut scratch[..slen])
-                        .expect("r2c v asym");
+                    run_r2c(
+                        r2c.as_ref(),
+                        &mut r_v[..row_nlon],
+                        &mut cpx_buf[..nfreq],
+                        &mut scratch[..slen],
+                        "r2c v asym",
+                    )?;
                     v_fft[j * mmax..j * mmax + mlimit + 1].copy_from_slice(&cpx_buf[..mlimit + 1]);
                 }
 
@@ -1862,7 +2001,11 @@ impl ReducedEngine {
                             let p = pe[r * imid + j_nh].to_f64();
                             let dp = if j_nh < imm1 {
                                 let v = dpe[r * imm1 + j_nh].to_f64();
-                                if is_south { -v } else { v }
+                                if is_south {
+                                    -v
+                                } else {
+                                    v
+                                }
                             } else {
                                 0.0
                             };
@@ -1871,19 +2014,25 @@ impl ReducedEngine {
                                 let dre = -p_sc * p * uim + dp_sc * dp * vre;
                                 let dim = p_sc * p * ure + dp_sc * dp * vim;
                                 let idx = k * nmdim + nm;
-                                div[idx] = div[idx] + Complex::new(T::from_real(dre), T::from_real(dim));
+                                div[idx] =
+                                    div[idx] + Complex::new(T::from_real(dre), T::from_real(dim));
                             }
                             if let Some(ref mut vrt) = out_vrt {
                                 let vre_out = -dp_sc * dp * ure - p_sc * p * vim;
                                 let vim_out = -dp_sc * dp * uim + p_sc * p * vre;
                                 let idx = k * nmdim + nm;
-                                vrt[idx] = vrt[idx] + Complex::new(T::from_real(vre_out), T::from_real(vim_out));
+                                vrt[idx] = vrt[idx]
+                                    + Complex::new(T::from_real(vre_out), T::from_real(vim_out));
                             }
                         }
                         for r in 0..no {
                             let p = if j_nh < imm1 {
                                 let v = po[r * imm1 + j_nh].to_f64();
-                                if is_south { -v } else { v }
+                                if is_south {
+                                    -v
+                                } else {
+                                    v
+                                }
                             } else {
                                 0.0
                             };
@@ -1893,13 +2042,15 @@ impl ReducedEngine {
                                 let dre = -p_sc * p * uim + dp_sc * dp * vre;
                                 let dim = p_sc * p * ure + dp_sc * dp * vim;
                                 let idx = k * nmdim + nm;
-                                div[idx] = div[idx] + Complex::new(T::from_real(dre), T::from_real(dim));
+                                div[idx] =
+                                    div[idx] + Complex::new(T::from_real(dre), T::from_real(dim));
                             }
                             if let Some(ref mut vrt) = out_vrt {
                                 let vre_out = -dp_sc * dp * ure - p_sc * p * vim;
                                 let vim_out = -dp_sc * dp * uim + p_sc * p * vre;
                                 let idx = k * nmdim + nm;
-                                vrt[idx] = vrt[idx] + Complex::new(T::from_real(vre_out), T::from_real(vim_out));
+                                vrt[idx] = vrt[idx]
+                                    + Complex::new(T::from_real(vre_out), T::from_real(vim_out));
                             }
                         }
                     }
@@ -2027,10 +2178,16 @@ impl ReducedEngine {
             return Ok(());
         }
         if self.symmetric_pl {
-            let rb = self.basis::<T>();
+            let rb = self.basis::<T>()?;
             let basis_data = rb.ensure_dbasis(ntrunc)?;
-            let dp_even = basis_data.dp_even.as_ref().expect("dp_even initialized");
-            let dp_odd = basis_data.dp_odd.as_ref().expect("dp_odd initialized");
+            let dp_even = basis_data
+                .dp_even
+                .as_ref()
+                .ok_or_else(|| "dp_even not initialized".to_string())?;
+            let dp_odd = basis_data
+                .dp_odd
+                .as_ref()
+                .ok_or_else(|| "dp_odd not initialized".to_string())?;
             let imid = rb.imid;
             let imm1 = rb.imm1;
             let is_odd_nlat = self.nlat % 2 == 1;
@@ -2077,7 +2234,7 @@ impl ReducedEngine {
                     &mut sp_o[..mmax * imm1_stride],
                     &mut sdp_e[..mmax * imm1_stride],
                     &mut sdp_o[..mmax * imid_stride],
-                );
+                )?;
 
                 let init_uv_c2r = || {
                     (
@@ -2194,14 +2351,34 @@ impl ReducedEngine {
 
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut u_n[..nfreq], dun, &mut scratch[..slen])
-                        .expect("c2r uv un");
-                    c2r.process_with_scratch(&mut v_n[..nfreq], dvn, &mut scratch[..slen])
-                        .expect("c2r uv vn");
-                    c2r.process_with_scratch(&mut u_s[..nfreq], dus, &mut scratch[..slen])
-                        .expect("c2r uv us");
-                    c2r.process_with_scratch(&mut v_s[..nfreq], dvs, &mut scratch[..slen])
-                        .expect("c2r uv vs");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_n[..nfreq],
+                        dun,
+                        &mut scratch[..slen],
+                        "c2r uv un",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_n[..nfreq],
+                        dvn,
+                        &mut scratch[..slen],
+                        "c2r uv vn",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_s[..nfreq],
+                        dus,
+                        &mut scratch[..slen],
+                        "c2r uv us",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_s[..nfreq],
+                        dvs,
+                        &mut scratch[..slen],
+                        "c2r uv vs",
+                    )
                 };
 
                 let synth_uv_eq = |tk: usize,
@@ -2209,7 +2386,8 @@ impl ReducedEngine {
                                    v_n: &mut [Complex<T>],
                                    scratch: &mut [Complex<T>],
                                    dueq: &mut [T],
-                                   dveq: &mut [T]| {
+                                   dveq: &mut [T]|
+                 -> Result<(), String> {
                     let j = imid - 1;
                     let row_nlon = self.pl[j];
                     let nfreq = row_nlon / 2 + 1;
@@ -2254,10 +2432,20 @@ impl ReducedEngine {
                     }
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut u_n[..nfreq], dueq, &mut scratch[..slen])
-                        .expect("c2r uv ueq");
-                    c2r.process_with_scratch(&mut v_n[..nfreq], dveq, &mut scratch[..slen])
-                        .expect("c2r uv veq");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_n[..nfreq],
+                        dueq,
+                        &mut scratch[..slen],
+                        "c2r uv ueq",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_n[..nfreq],
+                        dveq,
+                        &mut scratch[..slen],
+                        "c2r uv veq",
+                    )
                 };
 
                 let out_u_tile = &mut out_u[start * self.npoints..(start + tile) * self.npoints];
@@ -2270,7 +2458,7 @@ impl ReducedEngine {
                             .par_chunks_mut(self.npoints)
                             .zip(out_v_tile.par_chunks_mut(self.npoints))
                             .enumerate()
-                            .for_each_init(init_uv_c2r, |st, (tk, (u_field, v_field))| {
+                            .try_for_each_init(init_uv_c2r, |st, (tk, (u_field, v_field))| {
                                 let (u_n, v_n, u_s, v_s, scratch) = st;
                                 let (mut u_pairs, u_eq) =
                                     self.split_field_pairs(u_field, south_to_north);
@@ -2281,14 +2469,15 @@ impl ReducedEngine {
                                 {
                                     synth_uv_pair(
                                         tk, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
-                                    );
+                                    )?;
                                 }
                                 if is_odd_nlat {
                                     if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
-                                        synth_uv_eq(tk, u_n, v_n, scratch, dueq, dveq);
+                                        synth_uv_eq(tk, u_n, v_n, scratch, dueq, dveq)?;
                                     }
                                 }
-                            });
+                                Ok::<(), String>(())
+                            })?;
                     } else {
                         for (tk, (u_field, v_field)) in out_u_tile
                             .chunks_mut(self.npoints)
@@ -2303,16 +2492,19 @@ impl ReducedEngine {
                                 .par_iter_mut()
                                 .zip(v_pairs.par_iter_mut())
                                 .enumerate()
-                                .for_each_init(init_uv_c2r, |st, (j, ((dun, dus), (dvn, dvs)))| {
-                                    let (u_n, v_n, u_s, v_s, scratch) = st;
-                                    synth_uv_pair(
-                                        tk, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
-                                    );
-                                });
+                                .try_for_each_init(
+                                    init_uv_c2r,
+                                    |st, (j, ((dun, dus), (dvn, dvs)))| {
+                                        let (u_n, v_n, u_s, v_s, scratch) = st;
+                                        synth_uv_pair(
+                                            tk, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
+                                        )
+                                    },
+                                )?;
                             if is_odd_nlat {
                                 if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
                                     let (mut u_n, mut v_n, _, _, mut scratch) = init_uv_c2r();
-                                    synth_uv_eq(tk, &mut u_n, &mut v_n, &mut scratch, dueq, dveq);
+                                    synth_uv_eq(tk, &mut u_n, &mut v_n, &mut scratch, dueq, dveq)?;
                                 }
                             }
                         }
@@ -2341,18 +2533,11 @@ impl ReducedEngine {
                                 dvn,
                                 dus,
                                 dvs,
-                            );
+                            )?;
                         }
                         if is_odd_nlat {
                             if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
-                                synth_uv_eq(
-                                    tk,
-                                    &mut u_n,
-                                    &mut v_n,
-                                    &mut scratch,
-                                    dueq,
-                                    dveq,
-                                );
+                                synth_uv_eq(tk, &mut u_n, &mut v_n, &mut scratch, dueq, dveq)?;
                             }
                         }
                     }
@@ -2389,8 +2574,10 @@ impl ReducedEngine {
             apply_invlap_batch(&div_c, &mut chispec, nt, nmdim, ntrunc, self.rsphere);
         }
 
-        let psi_view = ndarray::ArrayView2::from_shape((nt, nmdim), &psispec).unwrap();
-        let chi_view = ndarray::ArrayView2::from_shape((nt, nmdim), &chispec).unwrap();
+        let psi_view =
+            ndarray::ArrayView2::from_shape((nt, nmdim), &psispec).map_err(|e| e.to_string())?;
+        let chi_view =
+            ndarray::ArrayView2::from_shape((nt, nmdim), &chispec).map_err(|e| e.to_string())?;
 
         let mut u_psi = vec![T::ZERO; nt * self.npoints];
         let mut v_psi = vec![T::ZERO; nt * self.npoints];
@@ -2445,8 +2632,8 @@ impl ReducedEngine {
         sp_o: &mut [T],
         sdp_e: &mut [T],
         sdp_o: &mut [T],
-    ) {
-        let rb = self.basis::<T>();
+    ) -> Result<(), String> {
+        let rb = self.basis::<T>()?;
         let imid = rb.imid;
         let imm1 = rb.imm1;
         let mmax = ntrunc + 1;
@@ -2592,6 +2779,7 @@ impl ReducedEngine {
                 do_m(&mut spec_m, (m, pair));
             }
         }
+        Ok(())
     }
 
     /// Shared implementation of `getgrad` and `getgrad_pair`; `spec_b`, `out_bu` and `out_bv` are `None`
@@ -2629,10 +2817,16 @@ impl ReducedEngine {
         if nt == 0 {
             return Ok(());
         }
-        let rb = self.basis::<T>();
+        let rb = self.basis::<T>()?;
         let basis_data = rb.ensure_dbasis(ntrunc)?;
-        let dp_even = basis_data.dp_even.as_ref().expect("dp_even initialized");
-        let dp_odd = basis_data.dp_odd.as_ref().expect("dp_odd initialized");
+        let dp_even = basis_data
+            .dp_even
+            .as_ref()
+            .ok_or_else(|| "dp_even not initialized".to_string())?;
+        let dp_odd = basis_data
+            .dp_odd
+            .as_ref()
+            .ok_or_else(|| "dp_odd not initialized".to_string())?;
         let imid = rb.imid;
         let imm1 = rb.imm1;
         let pair_count = rb.pair_count;
@@ -2649,7 +2843,8 @@ impl ReducedEngine {
         let nthreads = rayon::current_num_threads().max(1);
 
         if self.symmetric_pl {
-            let per_field_bytes = (2 * self.npoints + 4 * mmax * imid * 2) * T::BYTES * nfields_per_k;
+            let per_field_bytes =
+                (2 * self.npoints + 4 * mmax * imid * 2) * T::BYTES * nfields_per_k;
             let max_tile = compute_tile_size(per_field_bytes, nt);
             let max_cols = 2 * max_tile * nfields_per_k;
             let max_imid_stride = padded_stride(imid * max_cols);
@@ -2684,7 +2879,7 @@ impl ReducedEngine {
                     &mut sp_o[..mmax * imm1_stride],
                     &mut sdp_e[..mmax * imm1_stride],
                     &mut sdp_o[..mmax * imid_stride],
-                );
+                )?;
 
                 let init_grad_c2r = || {
                     (
@@ -2769,14 +2964,34 @@ impl ReducedEngine {
 
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut u_n[..nfreq], dun, &mut scratch[..slen])
-                        .expect("c2r un");
-                    c2r.process_with_scratch(&mut v_n[..nfreq], dvn, &mut scratch[..slen])
-                        .expect("c2r vn");
-                    c2r.process_with_scratch(&mut u_s[..nfreq], dus, &mut scratch[..slen])
-                        .expect("c2r us");
-                    c2r.process_with_scratch(&mut v_s[..nfreq], dvs, &mut scratch[..slen])
-                        .expect("c2r vs");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_n[..nfreq],
+                        dun,
+                        &mut scratch[..slen],
+                        "c2r un",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_n[..nfreq],
+                        dvn,
+                        &mut scratch[..slen],
+                        "c2r vn",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_s[..nfreq],
+                        dus,
+                        &mut scratch[..slen],
+                        "c2r us",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_s[..nfreq],
+                        dvs,
+                        &mut scratch[..slen],
+                        "c2r vs",
+                    )
                 };
 
                 let synth_grad_eq = |ek: usize,
@@ -2784,7 +2999,8 @@ impl ReducedEngine {
                                      v_n: &mut [Complex<T>],
                                      scratch: &mut [Complex<T>],
                                      dueq: &mut [T],
-                                     dveq: &mut [T]| {
+                                     dveq: &mut [T]|
+                 -> Result<(), String> {
                     let j = imid - 1;
                     let row_nlon = self.pl[j];
                     let nfreq = row_nlon / 2 + 1;
@@ -2815,35 +3031,47 @@ impl ReducedEngine {
                     }
                     let c2r = &plans[j].c2r;
                     let slen = c2r.get_scratch_len();
-                    c2r.process_with_scratch(&mut u_n[..nfreq], dueq, &mut scratch[..slen])
-                        .expect("c2r ueq");
-                    c2r.process_with_scratch(&mut v_n[..nfreq], dveq, &mut scratch[..slen])
-                        .expect("c2r veq");
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut u_n[..nfreq],
+                        dueq,
+                        &mut scratch[..slen],
+                        "c2r ueq",
+                    )?;
+                    run_c2r(
+                        c2r.as_ref(),
+                        &mut v_n[..nfreq],
+                        dveq,
+                        &mut scratch[..slen],
+                        "c2r veq",
+                    )
                 };
 
                 let run_field_seq = |ek: usize,
                                      st: &mut (
-                                         Vec<Complex<T>>,
-                                         Vec<Complex<T>>,
-                                         Vec<Complex<T>>,
-                                         Vec<Complex<T>>,
-                                         Vec<Complex<T>>,
-                                     ),
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                    Vec<Complex<T>>,
+                ),
                                      u_field: &mut [T],
-                                     v_field: &mut [T]| {
+                                     v_field: &mut [T]|
+                 -> Result<(), String> {
                     let (u_n, v_n, u_s, v_s, scratch) = st;
                     let (mut u_pairs, u_eq) = self.split_field_pairs(u_field, south_to_north);
                     let (mut v_pairs, v_eq) = self.split_field_pairs(v_field, south_to_north);
                     for j in 0..pair_count {
                         let (dun, dus) = &mut u_pairs[j];
                         let (dvn, dvs) = &mut v_pairs[j];
-                        synth_grad_pair(ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs);
+                        synth_grad_pair(ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs)?;
                     }
                     if is_odd_nlat {
                         if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
-                            synth_grad_eq(ek, u_n, v_n, scratch, dueq, dveq);
+                            synth_grad_eq(ek, u_n, v_n, scratch, dueq, dveq)?;
                         }
                     }
+                    Ok(())
                 };
 
                 let au_tile = &mut out_au[start * self.npoints..(start + tile) * self.npoints];
@@ -2868,20 +3096,23 @@ impl ReducedEngine {
                                         .enumerate()
                                         .map(|(tk, uv)| (tile + tk, uv)),
                                 )
-                                .for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
-                                    run_field_seq(ek, st, u_f, v_f);
-                                });
+                                .try_for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
+                                    run_field_seq(ek, st, u_f, v_f)
+                                })?;
                         } else {
                             au_tile
                                 .par_chunks_mut(self.npoints)
                                 .zip(av_tile.par_chunks_mut(self.npoints))
                                 .enumerate()
-                                .for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
-                                    run_field_seq(ek, st, u_f, v_f);
-                                });
+                                .try_for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
+                                    run_field_seq(ek, st, u_f, v_f)
+                                })?;
                         }
                     } else {
-                        let run_one_par_rows = |ek: usize, u_field: &mut [T], v_field: &mut [T]| {
+                        let run_one_par_rows = |ek: usize,
+                                                u_field: &mut [T],
+                                                v_field: &mut [T]|
+                         -> Result<(), String> {
                             let (mut u_pairs, u_eq) =
                                 self.split_field_pairs(u_field, south_to_north);
                             let (mut v_pairs, v_eq) =
@@ -2890,25 +3121,36 @@ impl ReducedEngine {
                                 .par_iter_mut()
                                 .zip(v_pairs.par_iter_mut())
                                 .enumerate()
-                                .for_each_init(init_grad_c2r, |st, (j, ((dun, dus), (dvn, dvs)))| {
-                                    let (u_n, v_n, u_s, v_s, scratch) = st;
-                                    synth_grad_pair(
-                                        ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
-                                    );
-                                });
+                                .try_for_each_init(
+                                    init_grad_c2r,
+                                    |st, (j, ((dun, dus), (dvn, dvs)))| {
+                                        let (u_n, v_n, u_s, v_s, scratch) = st;
+                                        synth_grad_pair(
+                                            ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
+                                        )
+                                    },
+                                )?;
                             if is_odd_nlat {
                                 if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
                                     let (mut u_n, mut v_n, _, _, mut scratch) = init_grad_c2r();
-                                    synth_grad_eq(ek, &mut u_n, &mut v_n, &mut scratch, dueq, dveq);
+                                    synth_grad_eq(
+                                        ek,
+                                        &mut u_n,
+                                        &mut v_n,
+                                        &mut scratch,
+                                        dueq,
+                                        dveq,
+                                    )?;
                                 }
                             }
+                            Ok(())
                         };
                         for (tk, (u_f, v_f)) in au_tile
                             .chunks_mut(self.npoints)
                             .zip(av_tile.chunks_mut(self.npoints))
                             .enumerate()
                         {
-                            run_one_par_rows(tk, u_f, v_f);
+                            run_one_par_rows(tk, u_f, v_f)?;
                         }
                         if let (Some(but), Some(bvt)) = (bu_tile, bv_tile) {
                             for (tk, (u_f, v_f)) in but
@@ -2916,7 +3158,7 @@ impl ReducedEngine {
                                 .zip(bvt.chunks_mut(self.npoints))
                                 .enumerate()
                             {
-                                run_one_par_rows(tile + tk, u_f, v_f);
+                                run_one_par_rows(tile + tk, u_f, v_f)?;
                             }
                         }
                     }
@@ -2927,7 +3169,7 @@ impl ReducedEngine {
                         .zip(av_tile.chunks_mut(self.npoints))
                         .enumerate()
                     {
-                        run_field_seq(tk, &mut st, u_f, v_f);
+                        run_field_seq(tk, &mut st, u_f, v_f)?;
                     }
                     if let (Some(but), Some(bvt)) = (bu_tile, bv_tile) {
                         for (tk, (u_f, v_f)) in but
@@ -2935,7 +3177,7 @@ impl ReducedEngine {
                             .zip(bvt.chunks_mut(self.npoints))
                             .enumerate()
                         {
-                            run_field_seq(tile + tk, &mut st, u_f, v_f);
+                            run_field_seq(tile + tk, &mut st, u_f, v_f)?;
                         }
                     }
                 }
@@ -2948,12 +3190,15 @@ impl ReducedEngine {
             // ring and `m` (with `2 * m <= pl(j)`), then one inverse FFT per ring.
             let full_plans = plans;
             let nlat = self.nlat;
-            let run_one = |spec: &ndarray::ArrayView2<'_, Complex<T>>, u_out: &mut [T], v_out: &mut [T]| {
+            let run_one = |spec: &ndarray::ArrayView2<'_, Complex<T>>,
+                           u_out: &mut [T],
+                           v_out: &mut [T]|
+             -> Result<(), String> {
                 u_out[..nt * self.npoints]
                     .par_chunks_mut(self.npoints)
                     .zip(v_out[..nt * self.npoints].par_chunks_mut(self.npoints))
                     .enumerate()
-                    .for_each(|(k, (uo, vo))| {
+                    .try_for_each(|(k, (uo, vo))| {
                         let mut u_c = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                         let mut v_c = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                         let mut scratch = vec![T::complex_zero(); max_c2r_scratch];
@@ -2983,7 +3228,11 @@ impl ReducedEngine {
                                     let p = pe[r * imid + j_nh].to_f64();
                                     let dp = if j_nh < imm1 {
                                         let v = dpe[r * imm1 + j_nh].to_f64();
-                                        if is_south { -v } else { v }
+                                        if is_south {
+                                            -v
+                                        } else {
+                                            v
+                                        }
                                     } else {
                                         0.0
                                     };
@@ -2996,7 +3245,11 @@ impl ReducedEngine {
                                 for r in 0..no {
                                     let p = if j_nh < imm1 {
                                         let v = po[r * imm1 + j_nh].to_f64();
-                                        if is_south { -v } else { v }
+                                        if is_south {
+                                            -v
+                                        } else {
+                                            v
+                                        }
                                     } else {
                                         0.0
                                     };
@@ -3013,8 +3266,14 @@ impl ReducedEngine {
                                     v_c[0] = Complex::new(T::from_real(-inv_r * dp_re), T::ZERO);
                                 } else {
                                     let m_sc = (m as f64) * inv_r_sin;
-                                    u_c[m] = Complex::new(T::from_real(-m_sc * p_im), T::from_real(m_sc * p_re));
-                                    v_c[m] = Complex::new(T::from_real(-inv_r * dp_re), T::from_real(-inv_r * dp_im));
+                                    u_c[m] = Complex::new(
+                                        T::from_real(-m_sc * p_im),
+                                        T::from_real(m_sc * p_re),
+                                    );
+                                    v_c[m] = Complex::new(
+                                        T::from_real(-inv_r * dp_re),
+                                        T::from_real(-inv_r * dp_im),
+                                    );
                                 }
                             }
                             if row_nlon % 2 == 0 {
@@ -3025,16 +3284,29 @@ impl ReducedEngine {
                             let c2r = &full_plans[j].c2r;
                             let slen = c2r.get_scratch_len();
                             let (off, _) = self.row_range(j, south_to_north);
-                            c2r.process_with_scratch(&mut u_c[..nfreq], &mut uo[off..off + row_nlon], &mut scratch[..slen])
-                                .expect("c2r u asym");
-                            c2r.process_with_scratch(&mut v_c[..nfreq], &mut vo[off..off + row_nlon], &mut scratch[..slen])
-                                .expect("c2r v asym");
+                            run_c2r(
+                                c2r.as_ref(),
+                                &mut u_c[..nfreq],
+                                &mut uo[off..off + row_nlon],
+                                &mut scratch[..slen],
+                                "c2r u asym",
+                            )?;
+                            run_c2r(
+                                c2r.as_ref(),
+                                &mut v_c[..nfreq],
+                                &mut vo[off..off + row_nlon],
+                                &mut scratch[..slen],
+                                "c2r v asym",
+                            )?;
                         }
-                    });
+                        Ok::<(), String>(())
+                    })
             };
-            run_one(spec_a, out_au, out_av);
-            if let (Some(sb), Some(bu), Some(bv)) = (spec_b, out_bu.as_deref_mut(), out_bv.as_deref_mut()) {
-                run_one(sb, bu, bv);
+            run_one(spec_a, out_au, out_av)?;
+            if let (Some(sb), Some(bu), Some(bv)) =
+                (spec_b, out_bu.as_deref_mut(), out_bv.as_deref_mut())
+            {
+                run_one(sb, bu, bv)?;
             }
         }
 
@@ -3069,8 +3341,7 @@ fn gemm_subcols<T: FaerGemmFloat>(
 /// counterpart (the Fortran code uses single precision `real` arrays with `double precision`
 /// accumulators).
 pub trait TypedReducedBasis: FaerGemmFloat {
-    fn get_basis(engine: &ReducedEngine) -> &ReducedRowBasis<Self>;
-    fn get_fft(engine: &ReducedEngine) -> &FftCache<Self>;
+    fn get_basis(engine: &ReducedEngine) -> Result<&ReducedRowBasis<Self>, String>;
     fn get_row_plans(engine: &ReducedEngine) -> &ReducedRowPlans<Self>;
 }
 
@@ -3103,15 +3374,12 @@ fn build_row_plans<T: ShtFloat>(
 /// Single-precision basis and FFT plans (built lazily from `pl`).
 impl TypedReducedBasis for f32 {
     #[inline]
-    fn get_basis(engine: &ReducedEngine) -> &ReducedRowBasis<Self> {
+    fn get_basis(engine: &ReducedEngine) -> Result<&ReducedRowBasis<Self>, String> {
         engine
             .basis_f32
-            .get_or_init(|| ReducedRowBasis::<f32>::new(&engine.pl).expect("validated pl"))
-    }
-
-    #[inline]
-    fn get_fft(engine: &ReducedEngine) -> &FftCache<Self> {
-        &engine.fft_f32
+            .get_or_init(|| ReducedRowBasis::<f32>::new(&engine.pl))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     #[inline]
@@ -3125,15 +3393,12 @@ impl TypedReducedBasis for f32 {
 /// Double-precision basis and FFT plans (built lazily from `pl`).
 impl TypedReducedBasis for f64 {
     #[inline]
-    fn get_basis(engine: &ReducedEngine) -> &ReducedRowBasis<Self> {
+    fn get_basis(engine: &ReducedEngine) -> Result<&ReducedRowBasis<Self>, String> {
         engine
             .basis_f64
-            .get_or_init(|| ReducedRowBasis::<f64>::new(&engine.pl).expect("validated pl"))
-    }
-
-    #[inline]
-    fn get_fft(engine: &ReducedEngine) -> &FftCache<Self> {
-        &engine.fft_f64
+            .get_or_init(|| ReducedRowBasis::<f64>::new(&engine.pl))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     #[inline]

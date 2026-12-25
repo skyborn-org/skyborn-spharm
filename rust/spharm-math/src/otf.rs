@@ -290,11 +290,7 @@ impl FixedMState {
                 let pn = a * cos_th[k] * self.p_cur[k];
                 self.p_prev[k] = self.p_cur[k];
                 self.p_cur[k] = pn;
-                Self::normalize_pair(
-                    &mut self.p_prev[k],
-                    &mut self.p_cur[k],
-                    &mut self.exp[k],
-                );
+                Self::normalize_pair(&mut self.p_prev[k], &mut self.p_cur[k], &mut self.exp[k]);
             }
             for k in polar_end..len {
                 let pn = a * cos_th[k] * self.p_cur[k];
@@ -314,11 +310,7 @@ impl FixedMState {
                 let pn = (a * cos_th[k]).mul_add(self.p_cur[k], -b * self.p_prev[k]);
                 self.p_prev[k] = self.p_cur[k];
                 self.p_cur[k] = pn;
-                Self::normalize_pair(
-                    &mut self.p_prev[k],
-                    &mut self.p_cur[k],
-                    &mut self.exp[k],
-                );
+                Self::normalize_pair(&mut self.p_prev[k], &mut self.p_cur[k], &mut self.exp[k]);
             }
             for k in polar_end..len {
                 let pn = (a * cos_th[k]).mul_add(self.p_cur[k], -b * self.p_prev[k]);
@@ -423,16 +415,14 @@ impl FixedMState {
                 let e = self.exp[k];
                 let pc = xnum_to_f64(self.p_cur[k], e);
                 let pp = xnum_to_f64(self.p_prev[k], e);
-                v_out[k] =
-                    ((v_c1 * geom.cos_th[i]).mul_add(pc, -v_c2 * pp)) * geom.inv_sin_th[i];
+                v_out[k] = ((v_c1 * geom.cos_th[i]).mul_add(pc, -v_c2 * pp)) * geom.inv_sin_th[i];
                 w_out[k] = (w_c * geom.inv_sin_th[i]) * pc;
             }
             for k in self.polar_end..len {
                 let i = i_start + k;
                 let pc = self.p_cur[k];
                 let pp = self.p_prev[k];
-                v_out[k] =
-                    ((v_c1 * geom.cos_th[i]).mul_add(pc, -v_c2 * pp)) * geom.inv_sin_th[i];
+                v_out[k] = ((v_c1 * geom.cos_th[i]).mul_add(pc, -v_c2 * pp)) * geom.inv_sin_th[i];
                 w_out[k] = (w_c * geom.inv_sin_th[i]) * pc;
             }
         }

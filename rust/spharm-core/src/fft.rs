@@ -78,3 +78,29 @@ impl<T: ShtFloat> FftCache<T> {
         pair
     }
 }
+
+/// Run a forward real-to-complex FFT and convert any length-mismatch error into a `String`.
+#[inline]
+pub(crate) fn run_r2c<T: ShtFloat>(
+    r2c: &dyn RealToComplex<T>,
+    input: &mut [T],
+    output: &mut [num_complex::Complex<T>],
+    scratch: &mut [num_complex::Complex<T>],
+    label: &str,
+) -> Result<(), String> {
+    r2c.process_with_scratch(input, output, scratch)
+        .map_err(|e| format!("{label}: {e}"))
+}
+
+/// Run an inverse complex-to-real FFT and convert any length-mismatch error into a `String`.
+#[inline]
+pub(crate) fn run_c2r<T: ShtFloat>(
+    c2r: &dyn ComplexToReal<T>,
+    input: &mut [num_complex::Complex<T>],
+    output: &mut [T],
+    scratch: &mut [num_complex::Complex<T>],
+    label: &str,
+) -> Result<(), String> {
+    c2r.process_with_scratch(input, output, scratch)
+        .map_err(|e| format!("{label}: {e}"))
+}

@@ -9,9 +9,71 @@ resolver = "2"
 version = "0.2.3"
 edition = "2021"
 license = "BSD-3-Clause"
+authors = ["Qianye Su"]
+repository = "https://github.com/skyborn-org/skyborn-spharm"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.fast-test]
+inherits = "dev"
+opt-level = 0
+debug = 0
+incremental = true
+lto = false
+codegen-units = 256
+
+[profile.fast-test.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+
+# Cold FFI, glue, and threading-plumbing crates tuned for binary size while
+# compute kernels (spharm-math, spharm-core, faer, gemm, realfft, rustfft,
+# ndarray, libm) stay at opt-level = 3. Inherited by [profile.dist].
+[profile.release.package.pyo3]
+opt-level = "s"
+
+[profile.release.package.pyo3-ffi]
+opt-level = "s"
+
+[profile.release.package.numpy]
+opt-level = "s"
+
+[profile.release.package.rayon]
+opt-level = "s"
+
+[profile.release.package.rayon-core]
+opt-level = "s"
+
+[profile.release.package.crossbeam-deque]
+opt-level = "s"
+
+[profile.release.package.crossbeam-epoch]
+opt-level = "s"
+
+[profile.release.package.crossbeam-utils]
+opt-level = "s"
+
+[profile.release.package.once_cell]
+opt-level = "s"
+
+[profile.release.package.libc]
+opt-level = "s"
+
+[profile.release.package.memchr]
+opt-level = "s"
+
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
+incremental = false
 strip = "symbols"

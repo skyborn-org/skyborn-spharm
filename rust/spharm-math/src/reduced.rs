@@ -208,7 +208,11 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
     pub fn center_active(&self, ntrunc: usize) -> Result<Vec<bool>, String> {
         self.validate_ntrunc(ntrunc)?;
         let has_equator = self.imid > self.pair_count;
-        let eq_nlon = if has_equator { self.pl[self.imid - 1] } else { 0 };
+        let eq_nlon = if has_equator {
+            self.pl[self.imid - 1]
+        } else {
+            0
+        };
         Ok((0..=ntrunc)
             .map(|m| has_equator && 2 * m <= eq_nlon)
             .collect())
@@ -238,12 +242,20 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
     /// documentation).
     pub fn ensure_basis(&self, ntrunc: usize) -> Result<Arc<ReducedBasisData<T>>, String> {
         self.validate_ntrunc(ntrunc)?;
-        if let Some(existing) = self.cache.read().unwrap().get(&ntrunc) {
+        if let Some(existing) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ntrunc)
+        {
             return Ok(Arc::clone(existing));
         }
 
         let built = Arc::new(self.build_basis(ntrunc, false));
-        let mut guard = self.cache.write().unwrap();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.entry(ntrunc).or_insert_with(|| Arc::clone(&built));
         Ok(Arc::clone(entry))
     }
@@ -258,14 +270,22 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
     /// then calls `reduced_gaussian_legendre_derivative_from_basis`).
     pub fn ensure_dbasis(&self, ntrunc: usize) -> Result<Arc<ReducedBasisData<T>>, String> {
         self.validate_ntrunc(ntrunc)?;
-        if let Some(existing) = self.cache.read().unwrap().get(&ntrunc) {
+        if let Some(existing) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ntrunc)
+        {
             if existing.dp_even.is_some() && existing.dp_odd.is_some() {
                 return Ok(Arc::clone(existing));
             }
         }
 
         let built = Arc::new(self.build_basis(ntrunc, true));
-        let mut guard = self.cache.write().unwrap();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.get(&ntrunc) {
             if existing.dp_even.is_some() && existing.dp_odd.is_some() {
                 return Ok(Arc::clone(existing));
@@ -299,7 +319,9 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
             None
         };
         let mut dp_odd = if with_deriv {
-            Some(ParityTable::allocate_zero(max_n_dim, mmax, self.imid, false))
+            Some(ParityTable::allocate_zero(
+                max_n_dim, mmax, self.imid, false,
+            ))
         } else {
             None
         };
@@ -307,7 +329,11 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let imid = self.imid;
         let imm1 = self.imm1;
         let colats_nh = &self.colats_rad[..imid];
-        let mut dp_buf = if with_deriv { vec![0.0_f64; imid] } else { Vec::new() };
+        let mut dp_buf = if with_deriv {
+            vec![0.0_f64; imid]
+        } else {
+            Vec::new()
+        };
         let cos_nh: Vec<f64> = if with_deriv {
             colats_nh.iter().map(|&th| th.cos()).collect()
         } else {
@@ -316,48 +342,55 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let sin_nh = &self.sin_theta_f64[..imid];
 
         // Stream the northern-hemisphere P_n^m rows degree by degree: for each n the callback receives the orders 0..=m_lim in `cur_p` (m-major blocks of imid rows) and the degree n-1 rows in `prev_p`, which the derivative recurrence needs.
-        stream_pbar_nh(self.nlat, ntrunc, mmax, colats_nh, |n, m_lim, cur_p, prev_p| {
-            for m in 0..=m_lim {
-                let row = &cur_p[m * imid..(m + 1) * imid];
-                // Southern rows follow from basis(js, nm) = (-1)^(n-m) * basis(i, nm) in Fortran, so only the northern rows are stored, in the table selected by the parity of n - m.
-                if (n - m) % 2 == 0 {
-                    p_even.set_row_from_f64(m, n, row);
-                } else {
-                    p_odd.set_row_from_f64(m, n, row);
-                }
-
-                // dP/dtheta; the n = 0 function is constant, so its derivative is zero (Fortran starts at n = max(1, m)).
-                if with_deriv && n >= 1 {
-                    let nf = n as f64;
-                    if n > m {
-                        let mf = m as f64;
-                        // coeff = sqrt((2n+1)(n^2 - m^2)/(2n-1)), Fortran `coeff`.
-                        let coeff = (((2.0 * nf + 1.0) * (nf * nf - mf * mf))
-                            / (2.0 * nf - 1.0))
-                            .sqrt();
-                        let prev_row = &prev_p[m * imid..(m + 1) * imid];
-                        for i in 0..imid {
-                            // Fortran: deriv = n*cos(theta)*basis(j,nm) - coeff*basis(j,prev_nm); dbasis(j,nm) = deriv/sin(theta).
-                            dp_buf[i] = (nf * cos_nh[i] * row[i] - coeff * prev_row[i]) / sin_nh[i];
-                        }
-                    } else {
-                        for i in 0..imid {
-                            // n == m: Fortran `prev_nm = 0`, so only the first term remains.
-                            dp_buf[i] = (nf * cos_nh[i] * row[i]) / sin_nh[i];
-                        }
-                    }
-
-                    // Even n - m: dP/dtheta is odd about the equator, keep the imm1 rows north of it. Odd n - m: keep all imid rows.
+        stream_pbar_nh(
+            self.nlat,
+            ntrunc,
+            mmax,
+            colats_nh,
+            |n, m_lim, cur_p, prev_p| {
+                for m in 0..=m_lim {
+                    let row = &cur_p[m * imid..(m + 1) * imid];
+                    // Southern rows follow from basis(js, nm) = (-1)^(n-m) * basis(i, nm) in Fortran, so only the northern rows are stored, in the table selected by the parity of n - m.
                     if (n - m) % 2 == 0 {
-                        if let Some(ref mut dpe) = dp_even {
-                            dpe.set_row_from_f64(m, n, &dp_buf[..imm1]);
+                        p_even.set_row_from_f64(m, n, row);
+                    } else {
+                        p_odd.set_row_from_f64(m, n, row);
+                    }
+
+                    // dP/dtheta; the n = 0 function is constant, so its derivative is zero (Fortran starts at n = max(1, m)).
+                    if with_deriv && n >= 1 {
+                        let nf = n as f64;
+                        if n > m {
+                            let mf = m as f64;
+                            // coeff = sqrt((2n+1)(n^2 - m^2)/(2n-1)), Fortran `coeff`.
+                            let coeff = (((2.0 * nf + 1.0) * (nf * nf - mf * mf))
+                                / (2.0 * nf - 1.0))
+                                .sqrt();
+                            let prev_row = &prev_p[m * imid..(m + 1) * imid];
+                            for i in 0..imid {
+                                // Fortran: deriv = n*cos(theta)*basis(j,nm) - coeff*basis(j,prev_nm); dbasis(j,nm) = deriv/sin(theta).
+                                dp_buf[i] =
+                                    (nf * cos_nh[i] * row[i] - coeff * prev_row[i]) / sin_nh[i];
+                            }
+                        } else {
+                            for i in 0..imid {
+                                // n == m: Fortran `prev_nm = 0`, so only the first term remains.
+                                dp_buf[i] = (nf * cos_nh[i] * row[i]) / sin_nh[i];
+                            }
                         }
-                    } else if let Some(ref mut dpo) = dp_odd {
-                        dpo.set_row_from_f64(m, n, &dp_buf);
+
+                        // Even n - m: dP/dtheta is odd about the equator, keep the imm1 rows north of it. Odd n - m: keep all imid rows.
+                        if (n - m) % 2 == 0 {
+                            if let Some(ref mut dpe) = dp_even {
+                                dpe.set_row_from_f64(m, n, &dp_buf[..imm1]);
+                            }
+                        } else if let Some(ref mut dpo) = dp_odd {
+                            dpo.set_row_from_f64(m, n, &dp_buf);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
 
         ReducedBasisData {
             ntrunc,

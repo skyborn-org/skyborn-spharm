@@ -195,8 +195,12 @@ mod tests {
             assert_eq!(lons.len(), expected);
             assert!((lats[0] - 90.0).abs() < 1e-6);
             assert!((lats[1] + 90.0).abs() < 1e-6);
-            assert!(lats.iter().all(|v| v.is_finite() && *v >= -90.01 && *v <= 90.01));
-            assert!(lons.iter().all(|v| v.is_finite() && *v >= -0.01 && *v <= 360.01));
+            assert!(lats
+                .iter()
+                .all(|v| v.is_finite() && *v >= -90.01 && *v <= 90.01));
+            assert!(lons
+                .iter()
+                .all(|v| v.is_finite() && *v >= -0.01 && *v <= 360.01));
         }
     }
 
@@ -484,12 +488,18 @@ mod tests {
             let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, grid).unwrap();
             let imid = tables.imid;
             let mut ref_p = vec![vec![0.0_f64; nlat * imid]; nlat];
-            stream_pbar_nh(nlat, nlat - 1, nlat, &tables.colats_nh, |n, m_lim, cur_p, _| {
-                for m in 0..=m_lim {
-                    ref_p[m][n * imid..(n + 1) * imid]
-                        .copy_from_slice(&cur_p[m * imid..(m + 1) * imid]);
-                }
-            });
+            stream_pbar_nh(
+                nlat,
+                nlat - 1,
+                nlat,
+                &tables.colats_nh,
+                |n, m_lim, cur_p, _| {
+                    for m in 0..=m_lim {
+                        ref_p[m][n * imid..(n + 1) * imid]
+                            .copy_from_slice(&cur_p[m * imid..(m + 1) * imid]);
+                    }
+                },
+            );
 
             let mut state = FixedMState::new(imid);
             let mut buf = vec![0.0_f64; imid];
@@ -591,9 +601,15 @@ mod tests {
             // Collect reference P_{n}^{m} up to mmax + 1
             let p_m_cap = (mmax + 1).min(nlat);
             let mut ref_p = vec![vec![0.0_f64; p_m_cap * imid]; nlat];
-            stream_pbar_nh(nlat, nlat - 1, p_m_cap, &tables.colats_nh, |n, m_lim, cur_p, _| {
-                ref_p[n][..(m_lim + 1) * imid].copy_from_slice(&cur_p[..(m_lim + 1) * imid]);
-            });
+            stream_pbar_nh(
+                nlat,
+                nlat - 1,
+                p_m_cap,
+                &tables.colats_nh,
+                |n, m_lim, cur_p, _| {
+                    ref_p[n][..(m_lim + 1) * imid].copy_from_slice(&cur_p[..(m_lim + 1) * imid]);
+                },
+            );
 
             let mut state = FixedMState::new(imid);
             let mut v_buf = vec![0.0_f64; imid];
@@ -673,7 +689,12 @@ mod tests {
             stream_regular_vector_zw_windowed,
         };
 
-        for &(nlat, nlon) in &[(16usize, 32usize), (17usize, 36usize), (64usize, 128usize), (65usize, 130usize)] {
+        for &(nlat, nlon) in &[
+            (16usize, 32usize),
+            (17usize, 36usize),
+            (64usize, 128usize),
+            (65usize, 130usize),
+        ] {
             let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, GridType::Regular).unwrap();
             let imid = tables.imid;
             let mmax_s = tables.mmax_scalar;
@@ -778,7 +799,10 @@ mod tests {
                         .map(|i| 2.0 * zeb[r1 * tables_31.imid + i] * pe[r2 * tables_31.imid + i])
                         .sum();
                     let expected = if r1 == r2 { 1.0 } else { 0.0 };
-                    assert!((dot - expected).abs() < 1e-12, "bounded T31 m={m} r1={r1} r2={r2} dot={dot}");
+                    assert!(
+                        (dot - expected).abs() < 1e-12,
+                        "bounded T31 m={m} r1={r1} r2={r2} dot={dot}"
+                    );
                 }
             }
         }
@@ -788,7 +812,10 @@ mod tests {
     /// exponential growth, `max_ntrunc` capping, and `cached_table_bytes`.
     #[test]
     fn test_lazy_bounded_tables_growth_and_memory() {
-        assert!(ParityHarmonicTables::<f64>::new_with_max_ntrunc(16, 32, GridType::Gaussian, 16).is_err());
+        assert!(
+            ParityHarmonicTables::<f64>::new_with_max_ntrunc(16, 32, GridType::Gaussian, 16)
+                .is_err()
+        );
 
         let tables =
             ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Gaussian, 55)

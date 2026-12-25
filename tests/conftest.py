@@ -239,9 +239,9 @@ def pytest_configure(config):
 # Skip tests based on available dependencies
 def pytest_collection_modifyitems(config, items):
     """Modify test collection to add skip markers based on dependencies."""
-    try:
-        import eccodes
-    except ImportError:
+    import importlib.util
+
+    if importlib.util.find_spec("eccodes") is None:
         skip_eccodes = pytest.mark.skip(reason="eccodes not available")
         for item in items:
             if "grib" in str(item.fspath).lower():

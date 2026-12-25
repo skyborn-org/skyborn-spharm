@@ -211,17 +211,15 @@ fn dot_p_strip_accum<T: ShtFloat>(
 
 /// Accumulate `dst[c] += sum_k basis[k] * f_strip[k * cols + c]` for `cols` in `{2, 4}`.
 #[inline(never)]
-fn dot_f64_strip_accum<T: ShtFloat>(
-    basis: &[f64],
-    f_strip: &[T],
-    cols: usize,
-    dst: &mut [f64],
-) {
+fn dot_f64_strip_accum<T: ShtFloat>(basis: &[f64], f_strip: &[T], cols: usize, dst: &mut [f64]) {
     let len = basis.len();
     match cols {
         2 => {
             let (mut s0, mut s1) = (0.0_f64, 0.0_f64);
-            for (&b, row) in basis.iter().zip(f_strip[..len * 2].as_chunks::<2>().0.iter()) {
+            for (&b, row) in basis
+                .iter()
+                .zip(f_strip[..len * 2].as_chunks::<2>().0.iter())
+            {
                 s0 += b * row[0].to_f64();
                 s1 += b * row[1].to_f64();
             }
@@ -230,7 +228,10 @@ fn dot_f64_strip_accum<T: ShtFloat>(
         }
         4 => {
             let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            for (&b, row) in basis.iter().zip(f_strip[..len * 4].as_chunks::<4>().0.iter()) {
+            for (&b, row) in basis
+                .iter()
+                .zip(f_strip[..len * 4].as_chunks::<4>().0.iter())
+            {
                 s0 += b * row[0].to_f64();
                 s1 += b * row[1].to_f64();
                 s2 += b * row[2].to_f64();
@@ -451,26 +452,24 @@ fn uv_strip_step_f64(
             if n == nlat - 1 && m % 2 == 0 {
                 continue;
             }
-            state.emit_vw_into(geom, m, n, &mut v_strip[..imid_len], &mut w_strip[..imid_len]);
+            state.emit_vw_into(
+                geom,
+                m,
+                n,
+                &mut v_strip[..imid_len],
+                &mut w_strip[..imid_len],
+            );
             let d = n - m;
             let c = &vw_coeffs[d];
             if d % 2 == 0 {
                 if imm1_len > 0 {
-                    saxpy_f64_4(
-                        &v_strip[..imm1_len],
-                        &c[0..4],
-                        &mut vwo_acc[..imm1_len * 4],
-                    );
+                    saxpy_f64_4(&v_strip[..imm1_len], &c[0..4], &mut vwo_acc[..imm1_len * 4]);
                 }
                 saxpy_f64_4(&w_strip[..imid_len], &c[4..8], &mut vwe_acc[..imid_len * 4]);
             } else {
                 saxpy_f64_4(&v_strip[..imid_len], &c[0..4], &mut vwe_acc[..imid_len * 4]);
                 if imm1_len > 0 {
-                    saxpy_f64_4(
-                        &w_strip[..imm1_len],
-                        &c[4..8],
-                        &mut vwo_acc[..imm1_len * 4],
-                    );
+                    saxpy_f64_4(&w_strip[..imm1_len], &c[4..8], &mut vwo_acc[..imm1_len * 4]);
                 }
             }
         }
@@ -558,15 +557,15 @@ fn uv_coeff_pair<T: ShtFloat>(
     nm: usize,
     nf: T,
 ) -> (T, T, T, T) {
-    let (bre, bim) = if ctx.has_div {
-        let d = ctx.divspec.unwrap()[[ctx.start + tk, nm]];
+    let (bre, bim) = if let Some(div) = ctx.divspec {
+        let d = div[[ctx.start + tk, nm]];
         let s = if ctx.is_grad { nf } else { -nf };
         (s * d.re, if m == 0 { T::ZERO } else { s * d.im })
     } else {
         (T::ZERO, T::ZERO)
     };
-    let (ncre, ncim) = if ctx.has_vrt {
-        let v = ctx.vrtspec.unwrap()[[ctx.start + tk, nm]];
+    let (ncre, ncim) = if let Some(vrt) = ctx.vrtspec {
+        let v = vrt[[ctx.start + tk, nm]];
         (-nf * v.re, if m == 0 { T::ZERO } else { -nf * v.im })
     } else {
         (T::ZERO, T::ZERO)
@@ -659,13 +658,31 @@ fn flush_uv_panel<T: TypedTables>(
         (true, true) => {
             if v_rows > 0 {
                 T::faer_gemm(
-                    v_dst, v_rows, ctx.cols, Accum::Add, v_blk, v_rows, cnt, false, vr_blk, cnt,
+                    v_dst,
+                    v_rows,
+                    ctx.cols,
+                    Accum::Add,
+                    v_blk,
+                    v_rows,
+                    cnt,
+                    false,
+                    vr_blk,
+                    cnt,
                     ctx.cols,
                 );
             }
             if m > 0 && w_rows > 0 {
                 T::faer_gemm(
-                    w_dst, w_rows, ctx.cols, Accum::Add, w_blk, w_rows, cnt, false, wr_blk, cnt,
+                    w_dst,
+                    w_rows,
+                    ctx.cols,
+                    Accum::Add,
+                    w_blk,
+                    w_rows,
+                    cnt,
+                    false,
+                    wr_blk,
+                    cnt,
                     ctx.cols,
                 );
             }
@@ -755,52 +772,53 @@ impl FullGridEngine {
         if self.gridtype == GridType::Gaussian {
             if cols <= 4 {
                 let max_d = ntrunc + 1;
-                let run_otf_strip_m = |(state, acc): &mut (FixedMState, Vec<f64>),
-                                       (m, tri_m): &mut (usize, &mut [T])| {
-                    let m = *m;
-                    let d_count = ntrunc + 1 - m;
-                    let acc_len = d_count * cols;
-                    acc[..acc_len].fill(0.0_f64);
-                    let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
-                    let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
-                    for i_start in (0..imid).step_by(OTF_STRIP) {
-                        let i_end = (i_start + OTF_STRIP).min(imid);
-                        let len = i_end - i_start;
-                        let odd_len = i_end.min(imm1).saturating_sub(i_start);
-                        state.init_strip(&tables.geom, m, i_start, i_end);
-                        for n in m..=ntrunc {
-                            if n > m {
-                                state.step_to_next(&tables.geom, m, n);
-                            }
-                            let d = n - m;
-                            let polar_end = state.polar_end();
-                            let p_cur = state.p_cur_slice();
-                            let exps = state.exp_slice();
-                            if d % 2 == 0 {
-                                dot_p_strip_accum(
-                                    p_cur,
-                                    exps,
-                                    polar_end,
-                                    len,
-                                    &fe_m[i_start * cols..i_end * cols],
-                                    cols,
-                                    &mut acc[d * cols..(d + 1) * cols],
-                                );
-                            } else if odd_len > 0 {
-                                dot_p_strip_accum(
-                                    p_cur,
-                                    exps,
-                                    polar_end,
-                                    odd_len,
-                                    &fo_m[i_start * cols..(i_start + odd_len) * cols],
-                                    cols,
-                                    &mut acc[d * cols..(d + 1) * cols],
-                                );
+                let run_otf_strip_m =
+                    |(state, acc): &mut (FixedMState, Vec<f64>),
+                     (m, tri_m): &mut (usize, &mut [T])| {
+                        let m = *m;
+                        let d_count = ntrunc + 1 - m;
+                        let acc_len = d_count * cols;
+                        acc[..acc_len].fill(0.0_f64);
+                        let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
+                        let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
+                        for i_start in (0..imid).step_by(OTF_STRIP) {
+                            let i_end = (i_start + OTF_STRIP).min(imid);
+                            let len = i_end - i_start;
+                            let odd_len = i_end.min(imm1).saturating_sub(i_start);
+                            state.init_strip(&tables.geom, m, i_start, i_end);
+                            for n in m..=ntrunc {
+                                if n > m {
+                                    state.step_to_next(&tables.geom, m, n);
+                                }
+                                let d = n - m;
+                                let polar_end = state.polar_end();
+                                let p_cur = state.p_cur_slice();
+                                let exps = state.exp_slice();
+                                if d % 2 == 0 {
+                                    dot_p_strip_accum(
+                                        p_cur,
+                                        exps,
+                                        polar_end,
+                                        len,
+                                        &fe_m[i_start * cols..i_end * cols],
+                                        cols,
+                                        &mut acc[d * cols..(d + 1) * cols],
+                                    );
+                                } else if odd_len > 0 {
+                                    dot_p_strip_accum(
+                                        p_cur,
+                                        exps,
+                                        polar_end,
+                                        odd_len,
+                                        &fo_m[i_start * cols..(i_start + odd_len) * cols],
+                                        cols,
+                                        &mut acc[d * cols..(d + 1) * cols],
+                                    );
+                                }
                             }
                         }
-                    }
-                    copy_real_f64(&mut tri_m[..acc_len], &acc[..acc_len]);
-                };
+                        copy_real_f64(&mut tri_m[..acc_len], &acc[..acc_len]);
+                    };
                 exec_tri_m(
                     par_m,
                     tri_blocks,
@@ -808,35 +826,36 @@ impl FullGridEngine {
                     &run_otf_strip_m,
                 );
             } else {
-                let flush_scalar_panel = |cnt: usize,
-                                          r0: usize,
-                                          stride_k: usize,
-                                          parity_off: usize,
-                                          p_blk: &[T],
-                                          f_m: &[T],
-                                          gemm_tmp: &mut [T],
-                                          tri_m: &mut [T]| {
-                    if cnt > 0 && stride_k > 0 {
-                        T::faer_gemm(
-                            gemm_tmp,
-                            cnt,
-                            cols,
-                            Accum::Replace,
-                            p_blk,
-                            cnt,
-                            stride_k,
-                            true,
-                            f_m,
-                            stride_k,
-                            cols,
-                        );
-                        for rr in 0..cnt {
-                            let r = r0 + rr;
-                            tri_m[(2 * r + parity_off) * cols..(2 * r + parity_off + 1) * cols]
-                                .copy_from_slice(&gemm_tmp[rr * cols..(rr + 1) * cols]);
+                let flush_scalar_panel =
+                    |cnt: usize,
+                     r0: usize,
+                     stride_k: usize,
+                     parity_off: usize,
+                     p_blk: &[T],
+                     f_m: &[T],
+                     gemm_tmp: &mut [T],
+                     tri_m: &mut [T]| {
+                        if cnt > 0 && stride_k > 0 {
+                            T::faer_gemm(
+                                gemm_tmp,
+                                cnt,
+                                cols,
+                                Accum::Replace,
+                                p_blk,
+                                cnt,
+                                stride_k,
+                                true,
+                                f_m,
+                                stride_k,
+                                cols,
+                            );
+                            for rr in 0..cnt {
+                                let r = r0 + rr;
+                                tri_m[(2 * r + parity_off) * cols..(2 * r + parity_off + 1) * cols]
+                                    .copy_from_slice(&gemm_tmp[rr * cols..(rr + 1) * cols]);
+                            }
                         }
-                    }
-                };
+                    };
                 let run_otf_panel_m =
                     |(state, p_row, p_even_blk, p_odd_blk, gemm_tmp): &mut (
                         FixedMState,
@@ -912,24 +931,25 @@ impl FullGridEngine {
                 window_m,
                 |m_start, m_end, n_stride, z_buf| {
                     let tri_win = &mut tri_blocks[m_start..m_end];
-                    let run_win_m = |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
-                                     (m, tri_m): &mut (usize, &mut [T])| {
-                        let m = *m;
-                        let m_off = (m - m_start) * n_stride * imid;
-                        let buf_m = &z_buf[m_off..];
-                        let ne = rows_even_for_m(m, ntrunc);
-                        let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
-                        gemm_regular_parity(
-                            ne, imid, imid, cols, m, 0, nlat, false, false, buf_m, fe_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                        let no = rows_odd_for_m(m, ntrunc);
-                        let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
-                        gemm_regular_parity(
-                            no, imm1, imid, cols, m, 1, nlat, false, false, buf_m, fo_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                    };
+                    let run_win_m =
+                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
+                         (m, tri_m): &mut (usize, &mut [T])| {
+                            let m = *m;
+                            let m_off = (m - m_start) * n_stride * imid;
+                            let buf_m = &z_buf[m_off..];
+                            let ne = rows_even_for_m(m, ntrunc);
+                            let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
+                            gemm_regular_parity(
+                                ne, imid, imid, cols, m, 0, nlat, false, false, buf_m, fe_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                            let no = rows_odd_for_m(m, ntrunc);
+                            let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
+                            gemm_regular_parity(
+                                no, imm1, imid, cols, m, 1, nlat, false, false, buf_m, fo_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                        };
 
                     exec_tri_m(
                         par_m,
@@ -975,58 +995,66 @@ impl FullGridEngine {
 
         if cols <= 4 {
             let max_d = ntrunc + 1;
-            let do_syn_strip_m = |(state, spec_m_f64): &mut (FixedMState, Vec<f64>),
-                                  (m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
-                let m_base = spectral_offset(m, ntrunc);
-                let nyq_scale = if has_nyquist && m == nlon / 2 { 2.0 } else { 1.0 };
-                let zero_im = m == 0 || (has_nyquist && m == nlon / 2);
-                let d_count = ntrunc + 1 - m;
-                for d in 0..d_count {
-                    let nm = m_base + d;
-                    let dst_row = &mut spec_m_f64[d * cols..(d + 1) * cols];
-                    for tk in 0..tile {
-                        let ca = spec_a[[start + tk, nm]];
-                        dst_row[2 * tk] = ca.re.to_f64() * nyq_scale;
-                        dst_row[2 * tk + 1] = if zero_im { 0.0 } else { ca.im.to_f64() };
-                        if let Some(sb) = spec_b {
-                            let cb = sb[[start + tk, nm]];
-                            let idx = tile + tk;
-                            dst_row[2 * idx] = cb.re.to_f64() * nyq_scale;
-                            dst_row[2 * idx + 1] = if zero_im { 0.0 } else { cb.im.to_f64() };
+            let do_syn_strip_m =
+                |(state, spec_m_f64): &mut (FixedMState, Vec<f64>),
+                 (m, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
+                    let m_base = spectral_offset(m, ntrunc);
+                    let nyq_scale = if has_nyquist && m == nlon / 2 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let zero_im = m == 0 || (has_nyquist && m == nlon / 2);
+                    let d_count = ntrunc + 1 - m;
+                    for d in 0..d_count {
+                        let nm = m_base + d;
+                        let dst_row = &mut spec_m_f64[d * cols..(d + 1) * cols];
+                        for tk in 0..tile {
+                            let ca = spec_a[[start + tk, nm]];
+                            dst_row[2 * tk] = ca.re.to_f64() * nyq_scale;
+                            dst_row[2 * tk + 1] = if zero_im { 0.0 } else { ca.im.to_f64() };
+                            if let Some(sb) = spec_b {
+                                let cb = sb[[start + tk, nm]];
+                                let idx = tile + tk;
+                                dst_row[2 * idx] = cb.re.to_f64() * nyq_scale;
+                                dst_row[2 * idx + 1] = if zero_im { 0.0 } else { cb.im.to_f64() };
+                            }
                         }
                     }
-                }
-                let mut e_acc = [0.0_f64; OTF_STRIP * 4];
-                let mut o_acc = [0.0_f64; OTF_STRIP * 4];
-                for i_start in (0..imid).step_by(OTF_STRIP) {
-                    let i_end = (i_start + OTF_STRIP).min(imid);
-                    let len = i_end - i_start;
-                    let odd_len = i_end.min(imm1).saturating_sub(i_start);
-                    syn_strip_step_f64(
-                        state,
-                        &tables.geom,
-                        m,
-                        ntrunc,
-                        nlat,
-                        is_regular,
-                        i_start,
-                        i_end,
-                        len,
-                        odd_len,
-                        cols,
-                        spec_m_f64,
-                        &mut e_acc,
-                        &mut o_acc,
-                    );
-                    copy_real_f64(&mut fe_m[i_start * cols..i_end * cols], &e_acc[..len * cols]);
-                    if odd_len > 0 {
-                        copy_real_f64(
-                            &mut fo_m[i_start * cols..(i_start + odd_len) * cols],
-                            &o_acc[..odd_len * cols],
+                    let mut e_acc = [0.0_f64; OTF_STRIP * 4];
+                    let mut o_acc = [0.0_f64; OTF_STRIP * 4];
+                    for i_start in (0..imid).step_by(OTF_STRIP) {
+                        let i_end = (i_start + OTF_STRIP).min(imid);
+                        let len = i_end - i_start;
+                        let odd_len = i_end.min(imm1).saturating_sub(i_start);
+                        syn_strip_step_f64(
+                            state,
+                            &tables.geom,
+                            m,
+                            ntrunc,
+                            nlat,
+                            is_regular,
+                            i_start,
+                            i_end,
+                            len,
+                            odd_len,
+                            cols,
+                            spec_m_f64,
+                            &mut e_acc,
+                            &mut o_acc,
                         );
+                        copy_real_f64(
+                            &mut fe_m[i_start * cols..i_end * cols],
+                            &e_acc[..len * cols],
+                        );
+                        if odd_len > 0 {
+                            copy_real_f64(
+                                &mut fo_m[i_start * cols..(i_start + odd_len) * cols],
+                                &o_acc[..odd_len * cols],
+                            );
+                        }
                     }
-                }
-            };
+                };
             exec_eo_m(
                 par_m,
                 f_even,
@@ -1047,11 +1075,7 @@ impl FullGridEngine {
                 if cnt == 0 {
                     return;
                 }
-                let accum = if *first {
-                    Accum::Replace
-                } else {
-                    Accum::Add
-                };
+                let accum = if *first { Accum::Replace } else { Accum::Add };
                 *first = false;
                 if stride_k > 0 {
                     T::faer_gemm(
@@ -1160,14 +1184,7 @@ impl FullGridEngine {
                     if even_first {
                         fe_m[..imid * cols].fill(T::ZERO);
                     }
-                    flush_syn_panel(
-                        odd_cnt,
-                        &mut odd_first,
-                        imm1,
-                        fo_m,
-                        p_odd_blk,
-                        spec_odd_rhs,
-                    );
+                    flush_syn_panel(odd_cnt, &mut odd_first, imm1, fo_m, p_odd_blk, spec_odd_rhs);
                     if odd_first {
                         fo_m[..imm1 * cols].fill(T::ZERO);
                     }
@@ -1224,120 +1241,121 @@ impl FullGridEngine {
         if self.gridtype == GridType::Gaussian {
             if cols <= 4 {
                 let max_d = ntrunc + 1;
-                let run_vec_strip_m = |(state, acc): &mut (FixedMState, Vec<f64>),
-                                       (m, tri_m): &mut (usize, &mut [T])| {
-                    let m = *m;
-                    let d_count = ntrunc + 1 - m;
-                    let acc_len = d_count * cols;
-                    acc[..acc_len].fill(0.0_f64);
-                    let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                    let zwe_m = &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
-                    let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
-                    let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                    let mut v_strip = [0.0_f64; OTF_STRIP];
-                    let mut w_strip = [0.0_f64; OTF_STRIP];
+                let run_vec_strip_m =
+                    |(state, acc): &mut (FixedMState, Vec<f64>),
+                     (m, tri_m): &mut (usize, &mut [T])| {
+                        let m = *m;
+                        let d_count = ntrunc + 1 - m;
+                        let acc_len = d_count * cols;
+                        acc[..acc_len].fill(0.0_f64);
+                        let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                        let zwe_m = &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
+                        let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
+                        let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                        let mut v_strip = [0.0_f64; OTF_STRIP];
+                        let mut w_strip = [0.0_f64; OTF_STRIP];
 
-                    for i_start in (0..imid).step_by(OTF_STRIP) {
-                        let i_end = (i_start + OTF_STRIP).min(imid);
-                        let imid_len = i_end - i_start;
-                        let imm1_len = i_end.min(imm1).saturating_sub(i_start);
-                        if m == 0 {
-                            if ntrunc < 1 {
-                                continue;
-                            }
-                            state.init_strip(&tables.geom, 1, i_start, i_end);
-                            for n in 1..=ntrunc {
-                                if n > 1 {
-                                    state.step_to_next(&tables.geom, 1, n);
-                                }
-                                if n == nlat - 1 {
+                        for i_start in (0..imid).step_by(OTF_STRIP) {
+                            let i_end = (i_start + OTF_STRIP).min(imid);
+                            let imid_len = i_end - i_start;
+                            let imm1_len = i_end.min(imm1).saturating_sub(i_start);
+                            if m == 0 {
+                                if ntrunc < 1 {
                                     continue;
                                 }
-                                state.emit_neg_p_into(&mut v_strip[..imid_len]);
-                                if n % 2 == 0 {
-                                    if imm1_len > 0 {
+                                state.init_strip(&tables.geom, 1, i_start, i_end);
+                                for n in 1..=ntrunc {
+                                    if n > 1 {
+                                        state.step_to_next(&tables.geom, 1, n);
+                                    }
+                                    if n == nlat - 1 {
+                                        continue;
+                                    }
+                                    state.emit_neg_p_into(&mut v_strip[..imid_len]);
+                                    if n % 2 == 0 {
+                                        if imm1_len > 0 {
+                                            dot_f64_strip_accum(
+                                                &v_strip[..imm1_len],
+                                                &zve_m[i_start * cols..(i_start + imm1_len) * cols],
+                                                cols,
+                                                &mut acc[n * cols..(n + 1) * cols],
+                                            );
+                                        }
+                                    } else {
                                         dot_f64_strip_accum(
-                                            &v_strip[..imm1_len],
-                                            &zve_m[i_start * cols..(i_start + imm1_len) * cols],
+                                            &v_strip[..imid_len],
+                                            &zvo_m[i_start * cols..i_end * cols],
                                             cols,
                                             &mut acc[n * cols..(n + 1) * cols],
                                         );
                                     }
-                                } else {
-                                    dot_f64_strip_accum(
-                                        &v_strip[..imid_len],
-                                        &zvo_m[i_start * cols..i_end * cols],
-                                        cols,
-                                        &mut acc[n * cols..(n + 1) * cols],
-                                    );
                                 }
-                            }
-                        } else {
-                            state.init_strip(&tables.geom, m, i_start, i_end);
-                            for n in m..=ntrunc {
-                                if n > m {
-                                    state.step_to_next(&tables.geom, m, n);
-                                }
-                                if n == nlat - 1 && m % 2 == 0 {
-                                    continue;
-                                }
-                                state.emit_vw_into(
-                                    &tables.geom,
-                                    m,
-                                    n,
-                                    &mut v_strip[..imid_len],
-                                    &mut w_strip[..imid_len],
-                                );
-                                let d = n - m;
-                                if d % 2 == 0 {
-                                    if imm1_len > 0 {
-                                        dot_f64_strip_accum(
-                                            &v_strip[..imm1_len],
-                                            &zve_m[i_start * cols..(i_start + imm1_len) * cols],
-                                            cols,
-                                            &mut acc[d * cols..(d + 1) * cols],
-                                        );
+                            } else {
+                                state.init_strip(&tables.geom, m, i_start, i_end);
+                                for n in m..=ntrunc {
+                                    if n > m {
+                                        state.step_to_next(&tables.geom, m, n);
                                     }
-                                    dot_f64_strip_accum(
-                                        &w_strip[..imid_len],
-                                        &zwe_m[i_start * cols..i_end * cols],
-                                        cols,
-                                        &mut acc[d * cols..(d + 1) * cols],
+                                    if n == nlat - 1 && m % 2 == 0 {
+                                        continue;
+                                    }
+                                    state.emit_vw_into(
+                                        &tables.geom,
+                                        m,
+                                        n,
+                                        &mut v_strip[..imid_len],
+                                        &mut w_strip[..imid_len],
                                     );
-                                } else {
-                                    dot_f64_strip_accum(
-                                        &v_strip[..imid_len],
-                                        &zvo_m[i_start * cols..i_end * cols],
-                                        cols,
-                                        &mut acc[d * cols..(d + 1) * cols],
-                                    );
-                                    if imm1_len > 0 {
+                                    let d = n - m;
+                                    if d % 2 == 0 {
+                                        if imm1_len > 0 {
+                                            dot_f64_strip_accum(
+                                                &v_strip[..imm1_len],
+                                                &zve_m[i_start * cols..(i_start + imm1_len) * cols],
+                                                cols,
+                                                &mut acc[d * cols..(d + 1) * cols],
+                                            );
+                                        }
                                         dot_f64_strip_accum(
-                                            &w_strip[..imm1_len],
-                                            &zwo_m[i_start * cols..(i_start + imm1_len) * cols],
+                                            &w_strip[..imid_len],
+                                            &zwe_m[i_start * cols..i_end * cols],
                                             cols,
                                             &mut acc[d * cols..(d + 1) * cols],
                                         );
+                                    } else {
+                                        dot_f64_strip_accum(
+                                            &v_strip[..imid_len],
+                                            &zvo_m[i_start * cols..i_end * cols],
+                                            cols,
+                                            &mut acc[d * cols..(d + 1) * cols],
+                                        );
+                                        if imm1_len > 0 {
+                                            dot_f64_strip_accum(
+                                                &w_strip[..imm1_len],
+                                                &zwo_m[i_start * cols..(i_start + imm1_len) * cols],
+                                                cols,
+                                                &mut acc[d * cols..(d + 1) * cols],
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    let mut tmp_row = [T::ZERO; 4];
-                    for d in 0..d_count {
-                        let n = m + d;
-                        let dst_row = &mut tri_m[d * cols..(d + 1) * cols];
-                        if n == 0 || (n == nlat - 1 && m % 2 == 0) {
-                            dst_row.fill(T::ZERO);
-                            continue;
+                        let mut tmp_row = [T::ZERO; 4];
+                        for d in 0..d_count {
+                            let n = m + d;
+                            let dst_row = &mut tri_m[d * cols..(d + 1) * cols];
+                            if n == 0 || (n == nlat - 1 && m % 2 == 0) {
+                                dst_row.fill(T::ZERO);
+                                continue;
+                            }
+                            for c in 0..cols {
+                                tmp_row[c] = T::from_real(acc[d * cols + c]);
+                            }
+                            scale_vec_spec_row(dst_row, &tmp_row[..cols], n_factors[n], mode, tile);
                         }
-                        for c in 0..cols {
-                            tmp_row[c] = T::from_real(acc[d * cols + c]);
-                        }
-                        scale_vec_spec_row(dst_row, &tmp_row[..cols], n_factors[n], mode, tile);
-                    }
-                };
+                    };
                 exec_tri_m(
                     par_m,
                     tri_blocks,
@@ -1369,61 +1387,62 @@ impl FullGridEngine {
                         let mut even_ds = [0usize; OTF_PANEL_NB];
                         let mut odd_ds = [0usize; OTF_PANEL_NB];
 
-                        let flush_parity = |is_even: bool,
-                                            cnt: usize,
-                                            ds: &[usize; OTF_PANEL_NB],
-                                            v_blk: &[T],
-                                            w_blk: &[T],
-                                            tmp: &mut [T],
-                                            tri_dst: &mut [T]| {
-                            if cnt == 0 {
-                                return;
-                            }
-                            let (v_cols, w_cols, zv_rhs, zw_rhs) = if is_even {
-                                (imm1, imid, zve_m, zwe_m)
-                            } else {
-                                (imid, imm1, zvo_m, zwo_m)
-                            };
-                            T::faer_gemm(
-                                tmp,
-                                cnt,
-                                cols,
-                                Accum::Replace,
-                                v_blk,
-                                cnt,
-                                v_cols,
-                                true,
-                                zv_rhs,
-                                v_cols,
-                                cols,
-                            );
-                            if m > 0 && w_cols > 0 {
+                        let flush_parity =
+                            |is_even: bool,
+                             cnt: usize,
+                             ds: &[usize; OTF_PANEL_NB],
+                             v_blk: &[T],
+                             w_blk: &[T],
+                             tmp: &mut [T],
+                             tri_dst: &mut [T]| {
+                                if cnt == 0 {
+                                    return;
+                                }
+                                let (v_cols, w_cols, zv_rhs, zw_rhs) = if is_even {
+                                    (imm1, imid, zve_m, zwe_m)
+                                } else {
+                                    (imid, imm1, zvo_m, zwo_m)
+                                };
                                 T::faer_gemm(
                                     tmp,
                                     cnt,
                                     cols,
-                                    Accum::Add,
-                                    w_blk,
+                                    Accum::Replace,
+                                    v_blk,
                                     cnt,
-                                    w_cols,
+                                    v_cols,
                                     true,
-                                    zw_rhs,
-                                    w_cols,
+                                    zv_rhs,
+                                    v_cols,
                                     cols,
                                 );
-                            }
-                            for rr in 0..cnt {
-                                let d = ds[rr];
-                                let n = m + d;
-                                scale_vec_spec_row(
-                                    &mut tri_dst[d * cols..(d + 1) * cols],
-                                    &tmp[rr * cols..(rr + 1) * cols],
-                                    n_factors[n],
-                                    mode,
-                                    tile,
-                                );
-                            }
-                        };
+                                if m > 0 && w_cols > 0 {
+                                    T::faer_gemm(
+                                        tmp,
+                                        cnt,
+                                        cols,
+                                        Accum::Add,
+                                        w_blk,
+                                        cnt,
+                                        w_cols,
+                                        true,
+                                        zw_rhs,
+                                        w_cols,
+                                        cols,
+                                    );
+                                }
+                                for rr in 0..cnt {
+                                    let d = ds[rr];
+                                    let n = m + d;
+                                    scale_vec_spec_row(
+                                        &mut tri_dst[d * cols..(d + 1) * cols],
+                                        &tmp[rr * cols..(rr + 1) * cols],
+                                        n_factors[n],
+                                        mode,
+                                        tile,
+                                    );
+                                }
+                            };
 
                         if m == 0 {
                             if ntrunc >= 1 {
@@ -1493,11 +1512,9 @@ impl FullGridEngine {
                                         even_cnt = 0;
                                     }
                                 } else {
-                                    let v_dst =
-                                        &mut v_o_blk[odd_cnt * imid..(odd_cnt + 1) * imid];
+                                    let v_dst = &mut v_o_blk[odd_cnt * imid..(odd_cnt + 1) * imid];
                                     copy_basis_f64(v_dst, v_row);
-                                    let w_dst =
-                                        &mut w_o_blk[odd_cnt * imm1..(odd_cnt + 1) * imm1];
+                                    let w_dst = &mut w_o_blk[odd_cnt * imm1..(odd_cnt + 1) * imm1];
                                     copy_basis_f64(w_dst, &w_row[..imm1]);
                                     odd_ds[odd_cnt] = d;
                                     odd_cnt += 1;
@@ -1511,12 +1528,8 @@ impl FullGridEngine {
                                 }
                             }
                         }
-                        flush_parity(
-                            true, even_cnt, &even_ds, v_e_blk, w_e_blk, gemm_tmp, tri_m,
-                        );
-                        flush_parity(
-                            false, odd_cnt, &odd_ds, v_o_blk, w_o_blk, gemm_tmp, tri_m,
-                        );
+                        flush_parity(true, even_cnt, &even_ds, v_e_blk, w_e_blk, gemm_tmp, tri_m);
+                        flush_parity(false, odd_cnt, &odd_ds, v_o_blk, w_o_blk, gemm_tmp, tri_m);
                     };
                 let init_vec_panel = || VecPanelScratch {
                     state: FixedMState::new(imid),
@@ -1540,26 +1553,30 @@ impl FullGridEngine {
                 &tables.colats_nh,
                 window_m,
                 |m_start, m_end, n_stride, v_buf| {
-                    let mut guard = tri_cell.lock().unwrap();
+                    let mut guard = tri_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let tri_win = &mut guard[m_start..m_end];
-                    let run_v_win = |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
-                                     (m, tri_m): &mut (usize, &mut [T])| {
-                        let m = *m;
-                        let m_off = (m - m_start) * n_stride * imid;
-                        let buf_m = &v_buf[m_off..];
-                        let ne = rows_even_for_m(m, ntrunc);
-                        let zve_m = &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                        gemm_regular_parity(
-                            ne, imm1, imid, cols, m, 0, nlat, true, false, buf_m, zve_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                        let no = rows_odd_for_m(m, ntrunc);
-                        let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
-                        gemm_regular_parity(
-                            no, imid, imid, cols, m, 1, nlat, true, false, buf_m, zvo_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                    };
+                    let run_v_win =
+                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
+                         (m, tri_m): &mut (usize, &mut [T])| {
+                            let m = *m;
+                            let m_off = (m - m_start) * n_stride * imid;
+                            let buf_m = &v_buf[m_off..];
+                            let ne = rows_even_for_m(m, ntrunc);
+                            let zve_m =
+                                &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                            gemm_regular_parity(
+                                ne, imm1, imid, cols, m, 0, nlat, true, false, buf_m, zve_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                            let no = rows_odd_for_m(m, ntrunc);
+                            let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
+                            gemm_regular_parity(
+                                no, imid, imid, cols, m, 1, nlat, true, false, buf_m, zvo_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                        };
                     exec_tri_m(
                         par_m,
                         tri_win,
@@ -1573,29 +1590,33 @@ impl FullGridEngine {
                     );
                 },
                 |m_start, m_end, n_stride, w_buf| {
-                    let mut guard = tri_cell.lock().unwrap();
+                    let mut guard = tri_cell
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let tri_win = &mut guard[m_start..m_end];
-                    let run_w_win = |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
-                                     (m, tri_m): &mut (usize, &mut [T])| {
-                        let m = *m;
-                        if m == 0 {
-                            return;
-                        }
-                        let m_off = (m - m_start) * n_stride * imid;
-                        let buf_m = &w_buf[m_off..];
-                        let ne = rows_even_for_m(m, ntrunc);
-                        let zwe_m = &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
-                        gemm_regular_parity(
-                            ne, imid, imid, cols, m, 0, nlat, true, true, buf_m, zwe_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                        let no = rows_odd_for_m(m, ntrunc);
-                        let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                        gemm_regular_parity(
-                            no, imm1, imid, cols, m, 1, nlat, true, true, buf_m, zwo_m, z_blk,
-                            gemm_tmp, tri_m,
-                        );
-                    };
+                    let run_w_win =
+                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
+                         (m, tri_m): &mut (usize, &mut [T])| {
+                            let m = *m;
+                            if m == 0 {
+                                return;
+                            }
+                            let m_off = (m - m_start) * n_stride * imid;
+                            let buf_m = &w_buf[m_off..];
+                            let ne = rows_even_for_m(m, ntrunc);
+                            let zwe_m =
+                                &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
+                            gemm_regular_parity(
+                                ne, imid, imid, cols, m, 0, nlat, true, true, buf_m, zwe_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                            let no = rows_odd_for_m(m, ntrunc);
+                            let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
+                            gemm_regular_parity(
+                                no, imm1, imid, cols, m, 1, nlat, true, true, buf_m, zwo_m, z_blk,
+                                gemm_tmp, tri_m,
+                            );
+                        };
                     exec_tri_m(
                         par_m,
                         tri_win,
@@ -1665,67 +1686,64 @@ impl FullGridEngine {
 
         if ctx.eff_tile == 1 {
             let max_d = ntrunc + 1;
-            let do_uv_strip_m = |(state, vw_coeffs): &mut (FixedMState, Vec<[f64; 8]>),
-                                 (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
-                let m_base = spectral_offset(m, ntrunc);
-                let d_count = ntrunc + 1 - m;
-                for (d, coeff) in vw_coeffs[..d_count].iter_mut().enumerate() {
-                    let n = m + d;
-                    let nm = m_base + d;
-                    if n == 0 || (n == nlat - 1 && m % 2 == 0) {
-                        *coeff = [0.0; 8];
-                        continue;
+            let do_uv_strip_m =
+                |(state, vw_coeffs): &mut (FixedMState, Vec<[f64; 8]>),
+                 (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
+                    let m_base = spectral_offset(m, ntrunc);
+                    let d_count = ntrunc + 1 - m;
+                    for (d, coeff) in vw_coeffs[..d_count].iter_mut().enumerate() {
+                        let n = m + d;
+                        let nm = m_base + d;
+                        if n == 0 || (n == nlat - 1 && m % 2 == 0) {
+                            *coeff = [0.0; 8];
+                            continue;
+                        }
+                        let (bre, bim, ncre, ncim) = uv_coeff_pair(ctx, 0, m, nm, n_factors[n]);
+                        let (bre, bim, ncre, ncim) =
+                            (bre.to_f64(), bim.to_f64(), ncre.to_f64(), ncim.to_f64());
+                        *coeff = [bre, bim, ncre, ncim, ncim, -ncre, -bim, bre];
                     }
-                    let (bre, bim, ncre, ncim) = uv_coeff_pair(ctx, 0, m, nm, n_factors[n]);
-                    let (bre, bim, ncre, ncim) = (
-                        bre.to_f64(),
-                        bim.to_f64(),
-                        ncre.to_f64(),
-                        ncim.to_f64(),
-                    );
-                    *coeff = [bre, bim, ncre, ncim, ncim, -ncre, -bim, bre];
-                }
 
-                let vwe_active = &mut vwe_m[..imid * 4];
-                let vwo_active = &mut vwo_m[..imm1 * 4];
-                let mut v_strip = [0.0_f64; OTF_STRIP];
-                let mut w_strip = [0.0_f64; OTF_STRIP];
-                let mut vwe_acc = [0.0_f64; OTF_STRIP * 4];
-                let mut vwo_acc = [0.0_f64; OTF_STRIP * 4];
+                    let vwe_active = &mut vwe_m[..imid * 4];
+                    let vwo_active = &mut vwo_m[..imm1 * 4];
+                    let mut v_strip = [0.0_f64; OTF_STRIP];
+                    let mut w_strip = [0.0_f64; OTF_STRIP];
+                    let mut vwe_acc = [0.0_f64; OTF_STRIP * 4];
+                    let mut vwo_acc = [0.0_f64; OTF_STRIP * 4];
 
-                for i_start in (0..imid).step_by(OTF_STRIP) {
-                    let i_end = (i_start + OTF_STRIP).min(imid);
-                    let imid_len = i_end - i_start;
-                    let imm1_len = i_end.min(imm1).saturating_sub(i_start);
-                    uv_strip_step_f64(
-                        state,
-                        &tables.geom,
-                        m,
-                        ntrunc,
-                        nlat,
-                        i_start,
-                        i_end,
-                        imid_len,
-                        imm1_len,
-                        &vw_coeffs[..d_count],
-                        &mut v_strip,
-                        &mut w_strip,
-                        &mut vwe_acc,
-                        &mut vwo_acc,
-                    );
-
-                    copy_real_f64(
-                        &mut vwe_active[i_start * 4..i_end * 4],
-                        &vwe_acc[..imid_len * 4],
-                    );
-                    if imm1_len > 0 {
-                        copy_real_f64(
-                            &mut vwo_active[i_start * 4..(i_start + imm1_len) * 4],
-                            &vwo_acc[..imm1_len * 4],
+                    for i_start in (0..imid).step_by(OTF_STRIP) {
+                        let i_end = (i_start + OTF_STRIP).min(imid);
+                        let imid_len = i_end - i_start;
+                        let imm1_len = i_end.min(imm1).saturating_sub(i_start);
+                        uv_strip_step_f64(
+                            state,
+                            &tables.geom,
+                            m,
+                            ntrunc,
+                            nlat,
+                            i_start,
+                            i_end,
+                            imid_len,
+                            imm1_len,
+                            &vw_coeffs[..d_count],
+                            &mut v_strip,
+                            &mut w_strip,
+                            &mut vwe_acc,
+                            &mut vwo_acc,
                         );
+
+                        copy_real_f64(
+                            &mut vwe_active[i_start * 4..i_end * 4],
+                            &vwe_acc[..imid_len * 4],
+                        );
+                        if imm1_len > 0 {
+                            copy_real_f64(
+                                &mut vwo_active[i_start * 4..(i_start + imm1_len) * 4],
+                                &vwo_acc[..imm1_len * 4],
+                            );
+                        }
                     }
-                }
-            };
+                };
             exec_eo_m(
                 ctx.par_m,
                 vw_e_buf,
@@ -1743,7 +1761,8 @@ impl FullGridEngine {
                 ctx.rhs_half_cols
             };
             let do_uv_panel_m =
-                |scratch: &mut UvPanelScratch<T>, (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
+                |scratch: &mut UvPanelScratch<T>,
+                 (m, (vwe_m, vwo_m)): (usize, (&mut [T], &mut [T]))| {
                     let UvPanelScratch {
                         state,
                         v_row,
@@ -1794,8 +1813,7 @@ impl FullGridEngine {
                                         even_cnt = 0;
                                     }
                                 } else {
-                                    let v_dst =
-                                        &mut v_o_blk[odd_cnt * imid..(odd_cnt + 1) * imid];
+                                    let v_dst = &mut v_o_blk[odd_cnt * imid..(odd_cnt + 1) * imid];
                                     copy_basis_f64(v_dst, v_row);
                                     let vr_dst = &mut v_o_rhs
                                         [odd_cnt * rhs_stride..(odd_cnt + 1) * rhs_stride];

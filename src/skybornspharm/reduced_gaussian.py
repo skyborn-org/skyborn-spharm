@@ -15,13 +15,14 @@ from .spherical_harmonics import (
     ComplexArray,
     FloatArray,
     MissingPolicy,
-    SpheremackError,
-    Spharmt,
     ValidationError,
+    _apply_lap_operator_shared,
     _call_backend,
     _gridfill_module,
     _prepare_paired_spectral_2d,
     _prepare_spectral_2d,
+    _preprocess_scalar_missing_shared,
+    _preprocess_uv_missing_shared,
     _resolve_lat_order,
     _resolve_public_complex_dtype,
     _resolve_public_real_dtype,
@@ -381,9 +382,9 @@ class ReducedGaussianSpharmt:
             result = arr.reshape((arr.shape[0],) + extra_shape)
         if output_dtype is None:
             if self.precision == "double":
-                output_dtype = np.complex128
+                output_dtype = np.dtype(np.complex128)
             elif self.precision == "single":
-                output_dtype = np.complex64
+                output_dtype = np.dtype(np.complex64)
         if output_dtype is not None:
             result = result.astype(np.dtype(output_dtype), copy=False)
         return result
@@ -401,9 +402,9 @@ class ReducedGaussianSpharmt:
             result = arr.reshape((self.npoints,) + extra_shape)
         if output_dtype is None:
             if self.precision == "double":
-                output_dtype = np.float64
+                output_dtype = np.dtype(np.float64)
             elif self.precision == "single":
-                output_dtype = np.float32
+                output_dtype = np.dtype(np.float32)
         if output_dtype is not None:
             result = result.astype(np.dtype(output_dtype), copy=False)
         return result
@@ -579,11 +580,53 @@ class ReducedGaussianSpharmt:
         )
         return inv if c_order else inv.T
 
-    _apply_lap_operator = Spharmt._apply_lap_operator
-    _invlapspec = Spharmt._invlapspec
-    _lapspec = Spharmt._lapspec
-    _preprocess_scalar_missing = Spharmt._preprocess_scalar_missing
-    _preprocess_uv_missing = Spharmt._preprocess_uv_missing
+    def _apply_lap_operator(
+        self,
+        dataspec: ComplexArray,
+        backend_fn: Any,
+        backend_op_name: str,
+        operation_name: str,
+    ) -> ComplexArray:
+        return _apply_lap_operator_shared(
+            self, dataspec, backend_fn, backend_op_name, operation_name
+        )
+
+    def _invlapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
+    ) -> ComplexArray:
+        return _apply_lap_operator_shared(
+            self, dataspec, _spharm_rs.invlap, "invlap", operation_name
+        )
+
+    def _lapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
+    ) -> ComplexArray:
+        return _apply_lap_operator_shared(
+            self, dataspec, _spharm_rs.lap, "lap", operation_name
+        )
+
+    def _preprocess_scalar_missing(
+        self,
+        datagrid: FloatArray,
+        operation_name: str,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> FloatArray:
+        return _preprocess_scalar_missing_shared(
+            self, datagrid, operation_name, missing_policy, gridfill_kwargs
+        )
+
+    def _preprocess_uv_missing(
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        operation_name: str,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
+        return _preprocess_uv_missing_shared(
+            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
+        )
 
     def fill_missing(
         self,
@@ -1028,23 +1071,6 @@ class ReducedGaussianSpharmt:
             self._restore_grid_output(bu, resolved_layout, batch_shape),
             self._restore_grid_output(bv, resolved_layout, batch_shape),
         )
-
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
-    ) -> ComplexArray:
-        """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            dataspec, operation_name
-        )
-        if nt == 0:
-            return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
-        invlap_2d = _call_backend(
-            _spharm_rs.invlap,
-            spec_2d,
-            self.rsphere,
-            operation_name="reduced Gaussian invlap",
-        )
-        return self._restore_spectral_output(invlap_2d, resolved_layout, batch_shape)
 
     def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
         """Apply the inverse spherical Laplacian to spectral coefficients."""

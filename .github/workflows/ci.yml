@@ -3,71 +3,195 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "fortran_ref/**"
-      - "LICENSE*"
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "fortran_ref/**"
-      - "LICENSE*"
+  schedule:
+    - cron: "0 20 * * 0"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full cross-OS and multi-Python matrix"
+        type: boolean
+        default: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
-jobs:
-  rust-check:
-    name: Rust Unit Tests & Doc Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: "1"
 
+jobs:
+  changes:
+    name: Plan CI scope
+    runs-on: ubuntu-24.04
+    outputs:
+      tier: ${{ steps.plan.outputs.tier }}
+      rust_quality: ${{ steps.plan.outputs.rust_quality }}
+      rust_test: ${{ steps.plan.outputs.rust_test }}
+      rust_crates: ${{ steps.plan.outputs.rust_crates }}
+      rust_test_args: ${{ steps.plan.outputs.rust_test_args }}
+      type_check: ${{ steps.plan.outputs.type_check }}
+      python_test: ${{ steps.plan.outputs.python_test }}
+      full_ci: ${{ steps.plan.outputs.full_ci }}
+      rust_os_matrix: ${{ steps.plan.outputs.rust_os_matrix }}
+      python_matrix: ${{ steps.plan.outputs.python_matrix }}
     steps:
-      - name: Select test matrix
-        id: set-matrix
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compute diff-aware CI plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          PR_HAS_FULL_CI_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          python -B tools/fast_verify.py --ci-plan --github-output "$GITHUB_OUTPUT"
+          echo "=== CI Plan ==="
+          python -B tools/fast_verify.py --ci-plan
+
+      - name: Verify single-source version and workspace lints
+        run: |
+          python -B - <<'PY'
+          import pathlib
+          import tomllib
+
+          root_cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_version = root_cargo.get("workspace", {}).get("package", {}).get("version")
+          assert ws_version, "Cargo.toml [workspace.package].version must be non-empty"
+
+          for crate_toml in ("rust/spharm-math/Cargo.toml", "rust/spharm-core/Cargo.toml"):
+              data = tomllib.loads(pathlib.Path(crate_toml).read_text(encoding="utf-8"))
+              pkg_ver = data.get("package", {}).get("version")
+              assert pkg_ver == {"workspace": True}, f"{crate_toml} must inherit version.workspace = true, got {pkg_ver!r}"
+              lints = data.get("lints")
+              assert lints == {"workspace": True}, f"{crate_toml} must inherit [lints] workspace = true, got {lints!r}"
+
+          pyproj = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproj.get("project", {})
+          assert "version" not in project, "pyproject.toml must not hardcode project.version"
+          assert "version" in project.get("dynamic", []), "pyproject.toml must keep dynamic = [\"version\"]"
+          print(f"Manifest check passed: workspace version={ws_version}")
+          PY
+
+  rust-quality:
+    name: Rust fmt, doc & Clippy (Linux)
+    needs: changes
+    if: needs.changes.outputs.rust_quality == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: "quality"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check rustdoc (warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --all-features --no-deps
+
+      - name: Clippy Tier 1 & Tier 2 (default, --all-features, --no-default-features)
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"ubuntu-24.04-arm","python-version":"3.12"}]}' >> "$GITHUB_OUTPUT"
-          else
-            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.10"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.15"},{"os":"ubuntu-24.04-arm","python-version":"3.12"},{"os":"macos-15","python-version":"3.12"},{"os":"macos-15","python-version":"3.15"}]}' >> "$GITHUB_OUTPUT"
-          fi
+          TIER1_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D clippy::undocumented_unsafe_blocks -D warnings
+          )
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
+  rust-clippy-cross-os:
+    name: Rust Clippy (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust_quality == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
-      - name: Run workspace unit tests
-        run: cargo test --release --workspace
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: "clippy-${{ matrix.os }}"
 
-      - name: Check Rust documentation
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+      - name: Clippy Tier 2 (cross-OS)
+        shell: bash
+        run: |
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-  test:
-    name: Build & Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
-    needs: [rust-check]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  rust-test:
+    name: Rust Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust_test == 'true'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.rust-check.outputs.matrix) }}
-
+      matrix:
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,17 +199,162 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
-      - uses: actions/setup-python@v6
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: "rust-test-${{ matrix.os }}"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run workspace tests via cargo-nextest
+        shell: bash
+        env:
+          RUST_CRATES_JSON: ${{ needs.changes.outputs.rust_crates }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+        run: |
+          mapfile -t crates < <(python -c 'import json, os; print("\n".join(json.loads(os.environ["RUST_CRATES_JSON"])))')
+          crate_args=()
+          if [ "${#crates[@]}" -eq 0 ]; then
+            crate_args=(--workspace)
+          else
+            for c in "${crates[@]}"; do
+              crate_args+=(-p "$c")
+            done
+          fi
+          if [ "$FULL_CI" = "true" ]; then
+            cargo nextest run --release --no-fail-fast "${crate_args[@]}"
+          else
+            cargo nextest run --cargo-profile fast-test --no-fail-fast "${crate_args[@]}"
+          fi
+
+  python-test:
+    name: Python Tests (${{ matrix.os }} / py${{ matrix.python-version }})
+    needs: changes
+    if: needs.changes.outputs.python_test == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: "py-test-${{ matrix.os }}-${{ matrix.python-version }}"
+
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
 
-      - name: Install dependencies and build
+      - name: Build and inspect wheel
+        shell: bash
         run: |
-          python -m pip install --upgrade pip maturin numpy pytest matplotlib pandas xarray
-          pip install --no-build-isolation --no-compile -e .
+          python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest matplotlib pandas xarray
+          mkdir -p "$RUNNER_TEMP/wheels"
+          py_bin="$(command -v python || command -v python3)"
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$py_bin"
+          whl="$(find "$RUNNER_TEMP/wheels" -maxdepth 1 -name '*.whl' -print -quit)"
+          test -n "$whl"
+          python -B - "$whl" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import zipfile
 
-      - name: Run pytest
-        run: python -B -m pytest -o addopts= -p no:cacheprovider -q
+          whl = pathlib.Path(sys.argv[1])
+          size_mb = whl.stat().st_size / (1024 * 1024)
+          print(f"Built wheel: {whl.name} ({size_mb:.2f} MiB)")
+          assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB limit: {size_mb:.2f} MiB"
+
+          allowed = (
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
+          )
+          with zipfile.ZipFile(whl) as zf:
+              bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
+          assert not bad, f"Unexpected wheel entries: {bad}"
+          PY
+          python -B -m pip install --force-reinstall "$whl"
+
+      - name: Verify dynamic library dependencies
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ext_path="$(python -B -c 'import skybornspharm._spharm_rs as m; print(m.__file__)')"
+          echo "Extension module: $ext_path"
+          forbidden='(^|[[:space:]/])lib(gfortran|openblas|blas|lapack|quadmath|gomp|omp)'
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            deps="$(ldd "$ext_path")"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            deps="$(otool -L "$ext_path")"
+          fi
+          printf '%s\n' "$deps"
+          if printf '%s\n' "$deps" | grep -E "$forbidden"; then
+            echo "ERROR: Forbidden runtime linkage detected in $ext_path" >&2
+            exit 1
+          fi
+
+      - name: Run pytest against installed wheel
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/pytest_cwd"
+          cd "$RUNNER_TEMP/pytest_cwd"
+          python -B -m pytest -o addopts= -p no:cacheprovider -q "$GITHUB_WORKSPACE/tests"
+
+  hygiene-check:
+    name: Hygiene, Ruff, Mypy, Actionlint & Guardrails
+    needs: changes
+    if: always() && needs.changes.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ruff lint check
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check --no-cache src tests tools"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Mypy type check (py310 & py312)
+        if: needs.changes.outputs.type_check == 'true'
+        run: |
+          python -B -m pip install --no-cache-dir mypy numpy pytest
+          mypy --cache-dir=/dev/null --python-version 3.10 src/skybornspharm tools/fast_verify.py tools/check_ci_guardrails.py
+          mypy --cache-dir=/dev/null --python-version 3.12 src/skybornspharm tools/fast_verify.py tools/check_ci_guardrails.py
+
+      - name: Run actionlint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
+
+      - name: Run CI guardrails & CPD check
+        run: |
+          extra_args=()
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            extra_args=(--base-ref "origin/${{ github.base_ref }}")
+          fi
+          python -B tools/check_ci_guardrails.py "${extra_args[@]}" --cpd --cpd-threshold 0.5 --cpd-summary "$GITHUB_STEP_SUMMARY"

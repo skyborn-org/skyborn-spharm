@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -587,7 +587,7 @@ def _extract_raw_and_ma_mask(
     if inplace:
         if not isinstance(data, np.ndarray):
             raise ValidationError(f"inplace=True requires a numpy.ndarray for {name}")
-        raw = data.data if is_ma else data
+        raw = cast(np.ndarray, data.data) if is_ma else data
         if not raw.flags.writeable:
             raise ValidationError(f"inplace=True requires a writeable array for {name}")
         if raw.dtype not in (np.float32, np.float64):
@@ -601,7 +601,7 @@ def _extract_raw_and_ma_mask(
             )
     else:
         raw = (
-            data.data
+            cast(np.ndarray, data.data)
             if is_ma
             else (data if type(data) is np.ndarray else np.asarray(data))
         )
@@ -773,7 +773,7 @@ def _compute_gap_radius_fallback(mask_slice: np.ndarray, is_reduced: bool) -> in
             | np.vstack([frontier[1:], np.zeros((1, mask_slice.shape[1]), dtype=bool)])
         )
         cur_d += 1
-    return int(dist.max())
+    return int(np.max(dist))
 
 
 def _estimate_reduced_gap_radius(mask_1d: np.ndarray, pl: np.ndarray) -> int:
@@ -804,7 +804,7 @@ def _estimate_reduced_gap_radius(mask_1d: np.ndarray, pl: np.ndarray) -> int:
                 starts = np.flatnonzero(diffs == 1)
                 ends = np.flatnonzero(diffs == -1)
                 lengths = ends - starts
-                row_max = int(lengths.max())
+                row_max = int(np.max(lengths))
                 if row[0] and row[-1] and len(lengths) >= 2:
                     row_max = max(row_max, int(lengths[0] + lengths[-1]))
                 if row_max > max_zonal_run:
@@ -1336,6 +1336,7 @@ def _uv_to_cartesian_batch(
     u_c: np.ndarray, v_c: np.ndarray, geom: _GridGeometry
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert tangent winds (u, v) to 3D Cartesian (Vx, Vy, Vz) on 2D grids."""
+    assert geom.lon_rad is not None
     lat_rad = (0.5 * math.pi) - geom.colat_rad
     sin_phi = np.sin(lat_rad)[:, None]
     cos_phi = np.cos(lat_rad)[:, None]
@@ -1355,6 +1356,7 @@ def _cartesian_to_uv_batch(
     vx: np.ndarray, vy: np.ndarray, vz: np.ndarray, geom: _GridGeometry
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project 3D Cartesian vectors back to spherical tangent winds (u, v)."""
+    assert geom.lon_rad is not None
     lat_rad = (0.5 * math.pi) - geom.colat_rad
     sin_phi = np.sin(lat_rad)[:, None]
     cos_phi = np.cos(lat_rad)[:, None]
@@ -1913,6 +1915,7 @@ class GridFillPlan:
                 raw, self.layout, self._geom.npoints, op_name
             )
         else:
+            assert self._geom.nlon is not None
             resolved_layout, _, _, batch_shape = _infer_2d_layout_and_shape(
                 raw,
                 self.layout,
@@ -1993,6 +1996,7 @@ class GridFillPlan:
                 blend_length=self.blend_length,
             )
         else:
+            assert self._rust_plan is not None
             if self.init_mode == "global_mean":
                 all_infos: list[dict[str, Any]] = []
                 for k in range(nt):
@@ -2086,6 +2090,7 @@ class GridFillPlan:
                 u_raw, self.layout, self._geom.npoints, "GridFillPlan.fill_uv"
             )
         else:
+            assert self._geom.nlon is not None
             resolved_layout, _, _, batch_shape = _infer_2d_layout_and_shape(
                 u_raw,
                 self.layout,
@@ -2144,6 +2149,7 @@ class GridFillPlan:
                 return_info,
             )
         elif eff_vm == "cartesian" and self.method in _PDE_METHODS:
+            assert self._rust_plan is not None
             be_init_mode = _map_backend_init_mode(self.init_mode)
             if self._geom.is_reduced:
                 raw_info = _call_backend(
