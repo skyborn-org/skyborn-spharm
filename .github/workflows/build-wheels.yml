@@ -25,16 +25,31 @@ permissions:
 
 env:
   PYTHONDONTWRITEBYTECODE: "1"
-  FULL_MATRIX: ${{ github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.full_matrix == true) || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
 
 jobs:
   preflight:
     name: Preflight version & tag check
     runs-on: ubuntu-24.04
+    outputs:
+      full_matrix: ${{ steps.meta.outputs.full_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Compute build matrix mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          PR_HAS_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ] || [[ "$REF" == refs/tags/v* ]] || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FULL_MATRIX" = "true" ]; } || [ "$PR_HAS_FULL_CI" = "true" ]; then
+            echo "full_matrix=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_matrix=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-python@v7
         with:
@@ -92,7 +107,7 @@ jobs:
 
       - name: Build wheels in manylinux2014 container
         env:
-          FULL_MATRIX: ${{ env.FULL_MATRIX }}
+          FULL_MATRIX: ${{ needs.preflight.outputs.full_matrix }}
         run: |
           mkdir -p "$PWD/dist"
           docker run --rm \
@@ -176,7 +191,7 @@ jobs:
   build_macos:
     name: macOS (${{ matrix.target }})
     needs: preflight
-    if: env.FULL_MATRIX == 'true'
+    if: needs.preflight.outputs.full_matrix == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -267,7 +282,7 @@ jobs:
   build_windows:
     name: Windows (x86_64)
     needs: preflight
-    if: env.FULL_MATRIX == 'true'
+    if: needs.preflight.outputs.full_matrix == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -340,7 +355,7 @@ jobs:
   build_sdist:
     name: Build sdist
     needs: preflight
-    if: env.FULL_MATRIX == 'true'
+    if: needs.preflight.outputs.full_matrix == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
