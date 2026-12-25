@@ -1,6 +1,6 @@
 //! Triangular spectral-coefficient layout and diagonal spectral operators (Laplacian, inverse Laplacian, degree-dependent smoothing, point interpolation).
 //!
-//! Spectral packing (triangular truncation T = `ntrunc`): the complex coefficients of one field are stored in a 1-D array of `nmdim = (T + 1) * (T + 2) / 2` entries, ordered with the zonal wavenumber `m = 0..=T` as the outer index and the degree `n = m..=T` as the inner index. With 0-based `m` and `n` the coefficient of `(m, n)` sits at `m * (2 * T - m + 3) / 2 + (n - m)`. The Fortran code (`lap.f`, `invlap.f`, `multsmoothfact.f`, `onedtotwod.f`, ...) uses 1-based `m`, `n` and computes the same position as `nm = nmstrt + n - m + 1`, `nmstrt = nmstrt + ntrunc - m + 2`. The truncation is recovered from the size with `ntrunc = -1.5 + 0.5 * sqrt(9 - 8 * (1 - nmdim))`.
+//! Spectral packing (triangular truncation T = `ntrunc`): the complex coefficients of one field are stored in a 1-D array of `nmdim = (T + 1) * (T + 2) / 2` entries, ordered with the zonal wavenumber `m = 0..=T` as the outer index and the degree `n = m..=T` as the inner index. With 0-based `m` and `n` the coefficient of `(m, n)` sits at `m * (2 * T + 3 - m) / 2 + (n - m)`. The Fortran code (`lap.f`, `invlap.f`, `multsmoothfact.f`, `onedtotwod.f`, ...) uses 1-based `m`, `n` and computes the same position as `nm = nmstrt + n - m + 1`, `nmstrt = nmstrt + ntrunc - m + 2`. The truncation is recovered from the size with `ntrunc = -1.5 + 0.5 * sqrt(9 - 8 * (1 - nmdim))`.
 //!
 //! Batch layout: `nt` fields are stored C-order as `(nt, nmdim)`, which is the same memory layout as the Fortran array `dataspec(nmdim, nt)`.
 //!
@@ -20,12 +20,12 @@ pub fn nmdim_from_ntrunc(ntrunc: usize) -> usize {
     (ntrunc + 1) * (ntrunc + 2) / 2
 }
 
-/// Start index (0-based) of the zonal wavenumber block `m` inside the packed spectral array: `m * (2 * ntrunc - m + 3) / 2`.
+/// Start index (0-based) of the zonal wavenumber block `m` inside the packed spectral array: `m * (2 * ntrunc + 3 - m) / 2`.
 ///
-/// The coefficient for `(m, n)` is at `spectral_offset(m, ntrunc) + (n - m)`, for `0 <= m <= n <= ntrunc`. Fortran (1-based): `nm = nmstrt + n - m + 1` with `nmstrt` advanced by `ntrunc - m + 2` after each `m`, in `onedtotwod.f`, `lap.f`, etc.
+/// The coefficient for `(m, n)` is at `spectral_offset(m, ntrunc) + (n - m)`, for `0 <= m <= n <= ntrunc`. Supports `0 <= m <= ntrunc + 1` without unsigned underflow, including the `ntrunc == 0, m == 1` upper-bound call where `spectral_offset(1, 0) == 1 == nmdim_from_ntrunc(0)`. Fortran (1-based): `nm = nmstrt + n - m + 1` with `nmstrt` advanced by `ntrunc - m + 2` after each `m`, in `onedtotwod.f`, `lap.f`, etc.
 #[inline(always)]
 pub fn spectral_offset(m: usize, ntrunc: usize) -> usize {
-    m * (2 * ntrunc - m + 3) / 2
+    m * (2 * ntrunc + 3 - m) / 2
 }
 
 /// Invert `nmdim_from_ntrunc`: recover the triangular truncation `ntrunc` from the packed spectral length `nmdim`.
@@ -389,4 +389,191 @@ pub fn eval_specintrp<T: ShtFloat, P: ShtFloat>(
         }
     }
     ob
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numpy::ndarray::{Array2, Array3};
+    use spharm_math::GridType;
+
+    use crate::engine::{FullGridEngine, TypedTables, VectorMode};
+    use crate::reduced::{ReducedEngine, TypedReducedBasis};
+
+    fn assert_full_grid_zero_trunc_precision<T: TypedTables>(engine: &FullGridEngine, tol: f64) {
+        let nlat = engine.nlat;
+        let nlon = engine.nlon;
+        let val = T::from_real(2.5);
+        let grid = Array3::from_elem((1, nlat, nlon), val);
+        let mut spec = vec![T::complex_zero(); 1];
+        engine
+            .grdtospec(&grid.view(), &mut spec, 0, false)
+            .expect("grdtospec ntrunc=0");
+        assert!(spec[0].im.to_f64().abs() < tol);
+
+        let spec_view = Array2::from_shape_vec((1, 1), spec).expect("spec array");
+        let mut out_grid = vec![T::ZERO; nlat * nlon];
+        engine
+            .spectogrd(&spec_view.view(), 0, &mut out_grid, false)
+            .expect("spectogrd ntrunc=0");
+        for &g in &out_grid {
+            assert!((g.to_f64() - 2.5).abs() < tol);
+        }
+
+        let ugrid = Array3::from_elem((1, nlat, nlon), T::from_real(1.25));
+        let vgrid = Array3::from_elem((1, nlat, nlon), T::from_real(-0.75));
+        let mut vrt = vec![T::complex_zero(); 1];
+        let mut div = vec![T::complex_zero(); 1];
+        engine
+            .getvrtdivspec(
+                &ugrid.view(),
+                &vgrid.view(),
+                Some(&mut vrt),
+                Some(&mut div),
+                0,
+                false,
+                VectorMode::VrtDiv,
+            )
+            .expect("getvrtdivspec VrtDiv ntrunc=0");
+        assert!(vrt[0].norm_sqr().to_f64() < tol * tol);
+        assert!(div[0].norm_sqr().to_f64() < tol * tol);
+
+        engine
+            .getvrtdivspec(
+                &ugrid.view(),
+                &vgrid.view(),
+                Some(&mut vrt),
+                None,
+                0,
+                false,
+                VectorMode::VrtOnly,
+            )
+            .expect("getvrtdivspec VrtOnly ntrunc=0");
+        engine
+            .getvrtdivspec(
+                &ugrid.view(),
+                &vgrid.view(),
+                None,
+                Some(&mut div),
+                0,
+                false,
+                VectorMode::DivOnly,
+            )
+            .expect("getvrtdivspec DivOnly ntrunc=0");
+
+        let vrt_v = Array2::from_shape_vec((1, 1), vrt).expect("vrt array");
+        let div_v = Array2::from_shape_vec((1, 1), div).expect("div array");
+        let mut out_u = vec![T::from_real(99.0); nlat * nlon];
+        let mut out_v = vec![T::from_real(99.0); nlat * nlon];
+        engine
+            .getuv(
+                Some(&vrt_v.view()),
+                Some(&div_v.view()),
+                1,
+                0,
+                &mut out_u,
+                &mut out_v,
+                false,
+                false,
+            )
+            .expect("getuv ntrunc=0");
+        for (&u, &v) in out_u.iter().zip(&out_v) {
+            assert!(u.to_f64().abs() < tol);
+            assert!(v.to_f64().abs() < tol);
+        }
+    }
+
+    fn assert_reduced_zero_trunc_precision<T: TypedReducedBasis>(engine: &ReducedEngine, tol: f64) {
+        let grid = Array2::from_elem((1, engine.npoints), T::from_real(2.5));
+        let mut spec = vec![T::complex_zero(); 1];
+        engine
+            .grdtospec(&grid.view(), &mut spec, 0, false)
+            .expect("reduced grdtospec ntrunc=0");
+        assert!(spec[0].im.to_f64().abs() < tol);
+
+        let spec_v = Array2::from_shape_vec((1, 1), spec).expect("reduced spec");
+        let mut back = vec![T::ZERO; engine.npoints];
+        engine
+            .spectogrd(&spec_v.view(), &mut back, 0, false)
+            .expect("reduced spectogrd ntrunc=0");
+        for &g in &back {
+            assert!((g.to_f64() - 2.5).abs() < tol);
+        }
+
+        let ugrid = Array2::from_elem((1, engine.npoints), T::from_real(1.25));
+        let vgrid = Array2::from_elem((1, engine.npoints), T::from_real(-0.75));
+        let mut vrt = vec![T::complex_zero(); 1];
+        let mut div = vec![T::complex_zero(); 1];
+        engine
+            .getvrtdivspec(
+                &ugrid.view(),
+                &vgrid.view(),
+                Some(&mut vrt),
+                Some(&mut div),
+                0,
+                false,
+                VectorMode::VrtDiv,
+            )
+            .expect("reduced getvrtdivspec ntrunc=0");
+
+        let vrt_v = Array2::from_shape_vec((1, 1), vrt).expect("reduced vrt");
+        let div_v = Array2::from_shape_vec((1, 1), div).expect("reduced div");
+        let mut out_u = vec![T::from_real(99.0); engine.npoints];
+        let mut out_v = vec![T::from_real(99.0); engine.npoints];
+        engine
+            .getuv(
+                &vrt_v.view(),
+                &div_v.view(),
+                &mut out_u,
+                &mut out_v,
+                0,
+                false,
+            )
+            .expect("reduced getuv ntrunc=0");
+        for (&u, &v) in out_u.iter().zip(&out_v) {
+            assert!(u.to_f64().abs() < tol);
+            assert!(v.to_f64().abs() < tol);
+        }
+    }
+
+    #[test]
+    fn test_spectral_offset_zero_truncation_and_bounds() {
+        assert_eq!(spectral_offset(0, 0), 0);
+        assert_eq!(spectral_offset(1, 0), 1);
+        for ntrunc in 0..=16 {
+            assert_eq!(
+                spectral_offset(ntrunc + 1, ntrunc),
+                nmdim_from_ntrunc(ntrunc)
+            );
+            for m in 0..=ntrunc {
+                assert_eq!(
+                    spectral_offset(m + 1, ntrunc) - spectral_offset(m, ntrunc),
+                    ntrunc - m + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_full_grid_ntrunc_zero_scalar_and_vector_transforms() {
+        for gridtype in [GridType::Gaussian, GridType::Regular] {
+            for legfunc in ["stored", "computed"] {
+                let engine =
+                    FullGridEngine::new(16, 8, 6.3712e6, gridtype, legfunc.to_string(), None)
+                        .expect("engine");
+                assert_full_grid_zero_trunc_precision::<f32>(&engine, 1e-5);
+                assert_full_grid_zero_trunc_precision::<f64>(&engine, 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_reduced_grid_ntrunc_zero_scalar_and_vector_transforms() {
+        for legfunc in ["stored", "computed"] {
+            let engine = ReducedEngine::new(vec![16, 20, 20, 16], 6.3712e6, legfunc.to_string())
+                .expect("reduced engine");
+            assert_reduced_zero_trunc_precision::<f32>(&engine, 1e-5);
+            assert_reduced_zero_trunc_precision::<f64>(&engine, 1e-12);
+        }
+    }
 }

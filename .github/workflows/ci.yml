@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "0 20 * * 0"
   workflow_dispatch:
@@ -216,17 +217,14 @@ jobs:
       - name: Run workspace tests via cargo-nextest
         shell: bash
         env:
-          RUST_CRATES_JSON: ${{ needs.changes.outputs.rust_crates }}
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
           FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
-          mapfile -t crates < <(python -c 'import json, os; print("\n".join(json.loads(os.environ["RUST_CRATES_JSON"])))')
-          crate_args=()
-          if [ "${#crates[@]}" -eq 0 ]; then
+          set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          if [ "${#crate_args[@]}" -eq 0 ]; then
             crate_args=(--workspace)
-          else
-            for c in "${crates[@]}"; do
-              crate_args+=(-p "$c")
-            done
           fi
           if [ "$FULL_CI" = "true" ]; then
             cargo nextest run --release --no-fail-fast "${crate_args[@]}"

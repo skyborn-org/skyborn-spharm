@@ -163,7 +163,7 @@ mod tests {
             .map(|&th| get_legendre_pbar(nlat, ntrunc, th).unwrap())
             .collect();
         for m in 0..=5 {
-            let base = m * (2 * ntrunc - m + 3) / 2;
+            let base = m * (2 * ntrunc + 3 - m) / 2;
             for n1 in m..=10 {
                 for n2 in m..=10 {
                     let dot: f64 = (0..nlat)

@@ -1007,3 +1007,47 @@ class TestSpharmAndReducedEdgeCoverage:
 
         # Smoke test public version attribute
         assert isinstance(ss.__version__, str)
+
+
+def test_ntrunc_zero_scalar_and_vector_transforms() -> None:
+    """Verify ntrunc=0 scalar and vector transforms across grid types, legfunc modes, and dtypes."""
+    nlon, nlat = 64, 32
+    for gridtype in ("gaussian", "regular"):
+        for legfunc in ("stored", "computed"):
+            s = Spharmt(nlon, nlat, gridtype=gridtype, legfunc=legfunc)
+            for dtype, rtol, atol in (
+                (np.float32, 1e-5, 1e-5),
+                (np.float64, 1e-11, 1e-12),
+            ):
+                g = np.full((nlat, nlon), 2.5, dtype=dtype)
+                spec = s.grdtospec(g, ntrunc=0)
+                assert spec.shape == (1,)
+                back = s.spectogrd(spec)
+                np.testing.assert_allclose(back, g, rtol=rtol, atol=atol)
+
+                u = np.full((nlat, nlon), 1.25, dtype=dtype)
+                v = np.full((nlat, nlon), -0.75, dtype=dtype)
+                vrt, div = s.getvrtdivspec(u, v, ntrunc=0)
+                assert vrt.shape == (1,) and div.shape == (1,)
+                np.testing.assert_allclose(vrt, 0.0, rtol=0.0, atol=atol)
+                np.testing.assert_allclose(div, 0.0, rtol=0.0, atol=atol)
+                np.testing.assert_allclose(s.getvrtspec(u, v, ntrunc=0), 0.0, rtol=0.0, atol=atol)
+                np.testing.assert_allclose(s.getdivspec(u, v, ntrunc=0), 0.0, rtol=0.0, atol=atol)
+                ru, rv = s.getuv(vrt, div)
+                np.testing.assert_allclose(ru, 0.0, rtol=0.0, atol=atol)
+                np.testing.assert_allclose(rv, 0.0, rtol=0.0, atol=atol)
+
+    pl = np.array([16, 20, 20, 16], dtype=np.int32)
+    for legfunc in ("stored", "computed"):
+        rg = ReducedGaussianSpharmt(pl, legfunc=legfunc)
+        g_rg = np.full(rg.npoints, 2.5, dtype=np.float64)
+        spec_rg = rg.grdtospec(g_rg, ntrunc=0)
+        assert spec_rg.shape == (1,)
+        np.testing.assert_allclose(rg.spectogrd(spec_rg), g_rg, rtol=1e-11, atol=1e-12)
+        u_rg = np.full(rg.npoints, 1.25, dtype=np.float64)
+        v_rg = np.full(rg.npoints, -0.75, dtype=np.float64)
+        vrt_rg, div_rg = rg.getvrtdivspec(u_rg, v_rg, ntrunc=0)
+        assert vrt_rg.shape == (1,) and div_rg.shape == (1,)
+        ru_rg, rv_rg = rg.getuv(vrt_rg, div_rg)
+        np.testing.assert_allclose(ru_rg, 0.0, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(rv_rg, 0.0, rtol=0.0, atol=1e-12)
