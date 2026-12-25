@@ -367,6 +367,9 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
 pub fn gaussian_lats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
     let (colats, wts) = gaussian_colats_wts(nlat)?;
     let rad_to_deg = 180.0 / PI;
-    let lats = colats.into_iter().map(|th| 90.0 - th * rad_to_deg).collect();
+    let lats = colats
+        .into_iter()
+        .map(|th| 90.0 - th * rad_to_deg)
+        .collect();
     Ok((lats, wts))
 }

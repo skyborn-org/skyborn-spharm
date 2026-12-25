@@ -3,7 +3,12 @@ name = "spharm-math"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Pure-Rust SPHEREPACK-compatible mathematical kernels (Gaussian quadrature, associated Legendre functions, Clenshaw-Curtis weights, geodesic grid, parity tables)"
 
 [dependencies]
 rayon = "1.12"
+
+[lints]
+workspace = true

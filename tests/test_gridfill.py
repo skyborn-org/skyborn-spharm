@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -17,9 +18,7 @@ if importlib.util.find_spec("skybornspharm") is None:
 from skybornspharm import (
     GridFillInfo,
     GridFillPlan,
-    ReducedGaussianSpharmt,
     ReducedGaussianTransform,
-    Spharmt,
     SpharmTransform,
     ValidationError,
     gaussian_lats_wts,
@@ -29,8 +28,11 @@ from skybornspharm import (
     lap,
 )
 
-SKYBORN_WINDSPHARM_ROOT = (
-    Path("/Volumes/TiPlus7100s/GitHub/skyborn-org/Skyborn/src/skyborn/windspharm")
+_DEFAULT_WINDSPHARM_ROOT = (
+    Path(__file__).resolve().parents[2] / "Skyborn" / "src" / "skyborn" / "windspharm"
+)
+SKYBORN_WINDSPHARM_ROOT = Path(
+    os.environ.get("SKYBORN_WINDSPHARM_ROOT", str(_DEFAULT_WINDSPHARM_ROOT))
 )
 REG_U_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/regular/uwnd.ref.npy"
 REG_V_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/regular/vwnd.ref.npy"
@@ -544,7 +546,6 @@ def test_real_uwnd_vwnd_gaussian_72x144_all_methods_and_diagnostics():
     lap_u_t = sht.spectogrd(sht.lapspec(sht.grdtospec(u_t64)))
 
     mask_u, mask_v = _realistic_wind_masks(nlat, nlon, n2s=True)
-    union_mask = mask_u | mask_v
     polar_mask = np.zeros((nlat, nlon), dtype=bool)
     polar_mask[:5, :] = True
     polar_mask[-5:, :] = True

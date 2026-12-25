@@ -6,14 +6,13 @@ import importlib.util
 import math
 import sys
 from pathlib import Path
-from typing import Optional, Tuple
 
 sys.dont_write_bytecode = True
 
-import numpy as np
-import pytest
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 
-from skybornspharm import (
+from skybornspharm import (  # noqa: E402
     ReducedGaussianSpharmt,
     Spharmt,
     SpharmTransform,
@@ -126,7 +125,7 @@ class _FortranSpharmOracle:
         else:
             raise ValueError((gridtype, legfunc))
 
-    def _to_fgrid(self, arr: np.ndarray) -> Tuple[np.ndarray, int, Tuple[int, ...]]:
+    def _to_fgrid(self, arr: np.ndarray) -> tuple[np.ndarray, int, tuple[int, ...]]:
         arr = np.asarray(arr)
         if arr.ndim == 2:
             return np.asfortranarray(arr[:, :, np.newaxis], dtype=np.float32), 1, ()
@@ -134,7 +133,7 @@ class _FortranSpharmOracle:
         nt = int(np.prod(extra))
         return np.asfortranarray(arr.reshape(self.nlat, self.nlon, nt), dtype=np.float32), nt, extra
 
-    def _to_fspec(self, spec: np.ndarray) -> Tuple[np.ndarray, int, Tuple[int, ...]]:
+    def _to_fspec(self, spec: np.ndarray) -> tuple[np.ndarray, int, tuple[int, ...]]:
         spec = np.asarray(spec)
         if spec.ndim == 1:
             return np.asfortranarray(spec[:, np.newaxis], dtype=np.complex64), 1, ()
@@ -142,7 +141,7 @@ class _FortranSpharmOracle:
         nt = int(np.prod(extra))
         return np.asfortranarray(spec.reshape(spec.shape[0], nt), dtype=np.complex64), nt, extra
 
-    def grdtospec(self, data: np.ndarray, ntrunc: Optional[int] = None) -> np.ndarray:
+    def grdtospec(self, data: np.ndarray, ntrunc: int | None = None) -> np.ndarray:
         grid, nt, extra = self._to_fgrid(data)
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         if (self.gridtype, self.legfunc) == ("regular", "stored"):
@@ -196,8 +195,8 @@ class _FortranSpharmOracle:
         return br, bi, cr, ci, extra
 
     def getvrtdivspec(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: Optional[int] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         br, bi, cr, ci, extra = self._vha(u, v, 0)
         vrt, div = self.mod.twodtooned_vrtdiv(br, bi, cr, ci, ntrunc, self.rsphere)
@@ -206,7 +205,7 @@ class _FortranSpharmOracle:
         return vrt.reshape((vrt.shape[0],) + extra), div.reshape((div.shape[0],) + extra)
 
     def getvrtspec(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: Optional[int] = None
+        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
     ) -> np.ndarray:
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         _, _, cr, ci, extra = self._vha(u, v, 2)
@@ -214,14 +213,14 @@ class _FortranSpharmOracle:
         return vrt[:, 0] if not extra else vrt.reshape((vrt.shape[0],) + extra)
 
     def getdivspec(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: Optional[int] = None
+        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
     ) -> np.ndarray:
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         br, bi, _, _, extra = self._vha(u, v, 1)
         div = self.mod.twodtooned_div(br, bi, ntrunc, self.rsphere)
         return div[:, 0] if not extra else div.reshape((div.shape[0],) + extra)
 
-    def _vhs(self, br, bi, cr, ci, nt: int, extra: Tuple[int, ...], ityp: int):
+    def _vhs(self, br, bi, cr, ci, nt: int, extra: tuple[int, ...], ityp: int):
         lw_reg = (2 * nt + 1) * self.nlat * self.nlon
         lw_cmp = self.nlat * (2 * nt * self.nlon + max(6 * self._n2, self.nlon))
         if (self.gridtype, self.legfunc) == ("regular", "stored"):
@@ -237,13 +236,13 @@ class _FortranSpharmOracle:
         v_out = -v[:, :, 0] if not extra else -v.reshape((self.nlat, self.nlon) + extra)
         return u_out, v_out
 
-    def getuv(self, vrtspec: np.ndarray, divspec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def getuv(self, vrtspec: np.ndarray, divspec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         vrt_f, nt, extra = self._to_fspec(vrtspec)
         div_f, _, _ = self._to_fspec(divspec)
         br, bi, cr, ci = self.mod.onedtotwod_vrtdiv(vrt_f, div_f, self.nlat, self.rsphere)
         return self._vhs(br, bi, cr, ci, nt, extra, 0)
 
-    def getgrad(self, spec: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def getgrad(self, spec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         spec_f, nt, extra = self._to_fspec(spec)
         div_f = self.mod.lap(spec_f, self.rsphere)
         br, bi = self.mod.onedtotwod_div(div_f, self.nlat, self.rsphere)
@@ -263,8 +262,8 @@ class _FortranSpharmOracle:
         return u_out, v_out
 
     def getpsichi(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: Optional[int] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
+        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         vrt, div = self.getvrtdivspec(u, v, ntrunc=ntrunc)
         vrt_f, _, extra = self._to_fspec(vrt)
         div_f, _, _ = self._to_fspec(div)

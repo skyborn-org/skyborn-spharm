@@ -47,7 +47,6 @@ def test_reduced_gaussian_matches_full_gaussian_scalar_analysis_and_synthesis():
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 def test_reduced_gaussian_low_truncation_roundtrip_on_varying_pl():
-    nlat = 9
     pl = np.array([16, 20, 24, 28, 32, 28, 24, 20, 16], dtype=np.int32)
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
@@ -118,7 +117,6 @@ def test_reduced_gaussian_matches_full_gaussian_vector_analysis_and_synthesis():
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 def test_reduced_gaussian_vector_low_truncation_roundtrip_on_varying_pl():
-    nlat = 9
     pl = np.array([16, 20, 24, 28, 32, 28, 24, 20, 16], dtype=np.int32)
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
@@ -175,7 +173,6 @@ def test_reduced_gaussian_single_component_analysis_skips_paired_helper(
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 def test_reduced_gaussian_getgrad_pair_matches_individual_calls():
-    nlat = 9
     pl = np.array([16, 20, 24, 28, 32, 28, 24, 20, 16], dtype=np.int32)
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
@@ -202,7 +199,6 @@ def test_reduced_gaussian_getgrad_pair_matches_individual_calls():
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 def test_reduced_gaussian_getgrad_prefers_single_component_kernel(monkeypatch):
-    nlat = 9
     pl = np.array([16, 20, 24, 28, 32, 28, 24, 20, 16], dtype=np.int32)
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
@@ -237,7 +233,6 @@ def test_reduced_gaussian_getgrad_prefers_single_component_kernel(monkeypatch):
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 def test_reduced_gaussian_spectogrd_pair_matches_individual_calls():
-    nlat = 9
     pl = np.array([16, 20, 24, 28, 32, 28, 24, 20, 16], dtype=np.int32)
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2

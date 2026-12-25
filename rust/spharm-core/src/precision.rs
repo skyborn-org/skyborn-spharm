@@ -22,15 +22,7 @@ pub(crate) mod sealed {
 ///
 /// No direct Fortran counterpart (Fortran selects its real kind at compile time).
 pub trait ShtFloat:
-    sealed::Sealed
-    + SpharmFloat
-    + Copy
-    + Default
-    + Send
-    + Sync
-    + FftNum
-    + std::ops::AddAssign
-    + 'static
+    sealed::Sealed + SpharmFloat + Copy + Default + Send + Sync + FftNum + std::ops::AddAssign + 'static
 {
     /// Multiplicative identity (`1`) in the implementing precision.
     const ONE: Self;

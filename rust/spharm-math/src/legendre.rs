@@ -71,7 +71,7 @@ fn scale_pow2(mut val: f64, mut exp: i32) -> f64 {
 /// - `cp`: output slice; Fortran: "cp requires n/2+1 double precision locations", so its length must
 ///   be at least `n / 2 + 1` (at least 1). Only the first `l` entries are meaningful, where
 ///   `l = (n + 1) / 2`, plus one when `n` and `m` are both even. Its meaning depends on the parity of
-///   `n` and `m` as listed in the module documentation (to be used by [`dnlft`]).
+///   `n` and `m` as listed in the module documentation (to be used by `dnlft`).
 ///
 /// Edge cases: `|m| > n` gives `cp[0] = 0` (so $\bar{P}_n^m = 0$) and returns. `n = 0` gives
 /// `cp[0] = sqrt(2)`. `n = 1` gives `sqrt(3/2)` for `m = 0` and `sqrt(3/4)` for `|m| = 1`, negated for
@@ -118,7 +118,12 @@ pub(crate) fn dnlfk(m: isize, n: usize, cp: &mut [f64]) {
     // n + |m| odd:  nmms2 = (n-|m|-1)/2, fnum = n+|m|+2, fnmh = n-|m|+2, pm1 = -1.
     // nmms2 is the number of factors in the closed-form product; fnmh and pm1 drive the |m|-fold product t2.
     let (nmms2, mut fnum, mut fnmh, pm1) = if (n + ma) % 2 == 0 {
-        ((n - ma) / 2, (n + ma + 1) as f64, (n - ma + 1) as f64, 1.0_f64)
+        (
+            (n - ma) / 2,
+            (n + ma + 1) as f64,
+            (n - ma + 1) as f64,
+            1.0_f64,
+        )
     } else {
         (
             (n - ma - 1) / 2,
@@ -217,8 +222,8 @@ pub(crate) fn dnlfk(m: isize, n: usize, cp: &mut [f64]) {
 ///
 /// Difference from Fortran: the guards for `m > n` and `n == 0` are added here; the Fortran `dnlft`
 /// has none and relies on the caller. Only nonnegative `m` is accepted.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn dnlft(m: usize, n: usize, theta: f64, cp: &[f64]) -> f64 {
     // P_n^m = 0 for m > n (the Fortran lfpt header: pbar(n,m,theta) = 0 if abs(m) is greater than n).
     if m > n {
@@ -323,9 +328,7 @@ pub(crate) fn dnlft(m: usize, n: usize, theta: f64, cp: &[f64]) -> f64 {
 /// - `f64` precision and `Result` instead of status codes; no workspace arrays.
 pub fn legendre_pbar(ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> {
     if !colat_rad.is_finite() || colat_rad < -1e-12 || colat_rad > PI + 1e-12 {
-        return Err(format!(
-            "colat_rad must be in [0, pi], got {colat_rad}"
-        ));
+        return Err(format!("colat_rad must be in [0, pi], got {colat_rad}"));
     }
     let theta = colat_rad.clamp(0.0, PI);
     // nmdim: number of (n, m) pairs with 0 <= m <= n <= ntrunc.
@@ -439,11 +442,7 @@ pub fn legendre_pbar(ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> 
 ///
 /// Difference from Fortran: colatitude in radians instead of latitude in degrees, `f64`, and `Result`
 /// instead of a status code.
-pub fn get_legendre_pbar(
-    nlat: usize,
-    ntrunc: usize,
-    colat_rad: f64,
-) -> Result<Vec<f64>, String> {
+pub fn get_legendre_pbar(nlat: usize, ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> {
     if nlat == 0 {
         return Err("nlat must be >= 1".to_string());
     }
@@ -487,7 +486,10 @@ mod tests {
 
         // Verify Addition Theorem: sum_{m=0}^n pbar(n, m)^2 * (1 if m==0 else 2) == (2n+1)/2
         let pbar_f480 = legendre_pbar(959, (89.5_f64).to_radians()).expect("f480");
-        for &(deg, nt_cap, arr) in &[(319usize, 319usize, &pbar), (959usize, 959usize, &pbar_f480)] {
+        for &(deg, nt_cap, arr) in &[
+            (319usize, 319usize, &pbar),
+            (959usize, 959usize, &pbar_f480),
+        ] {
             let mut sum = 0.0_f64;
             for m in 0..=deg {
                 let idx = m * (2 * nt_cap - m + 3) / 2 + (deg - m);

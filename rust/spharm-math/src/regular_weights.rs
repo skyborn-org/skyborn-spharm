@@ -815,12 +815,8 @@ fn dzwt(nlat: usize, m: usize, n: usize, th: f64, czw: &[f64]) -> f64 {
 /// stores them in `abc` at index `((m-2)*(nlat+nlat-m-1))/2 + n + 1`); a ring of three `m`-slices
 /// replaces `i1`, `i2`, `i3`; the `Z` rows are streamed instead of stored in `wzfin`.
 #[cfg(test)]
-pub(crate) fn compute_regular_scalar_z<F>(
-    nlat: usize,
-    mmax: usize,
-    colats_nh: &[f64],
-    mut emit: F,
-) where
+pub(crate) fn compute_regular_scalar_z<F>(nlat: usize, mmax: usize, colats_nh: &[f64], mut emit: F)
+where
     F: FnMut(usize, usize, &[f64]),
 {
     let imid = colats_nh.len();

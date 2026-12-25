@@ -80,9 +80,12 @@ openspec/
 # Development notes and reports (not to be committed)
 /*.md
 !README.md
+!CHANGELOG.md
+.mypy_cache/
+.ruff_cache/
 
-# Temporary scripts and tools
-/tools/
+# Temporary local scripts
+/tools/benchmark_rust_vs_fortran.py
 /analyze_coverage.py
 /check_lanczos_coverage.py
 /compile_and_test.bat

@@ -26,10 +26,12 @@ pub mod spectral;
 use std::f64::consts::FRAC_PI_2;
 
 use num_complex::Complex;
-use numpy::ndarray::{s, Array1, Array2, Array3, ArrayView2, ArrayView3};
+use numpy::ndarray::{
+    s, Array1, Array2, Array3, ArrayView, ArrayView2, ArrayView3, Dimension, Ix2, Ix3,
+};
 use numpy::{
-    Complex32, Complex64, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+    Complex32, Complex64, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray,
+    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -64,21 +66,29 @@ where
 ///
 /// No direct Fortran counterpart.
 fn slice_c32<'a>(arr: &'a [Complex32]) -> &'a [Complex<f32>] {
+    // SAFETY: `numpy::Complex32` and `num_complex::Complex<f32>` are `#[repr(C)]` `(re, im)` pairs
+    // with identical size and alignment, and the returned slice preserves `arr`'s length and lifetime.
     unsafe { std::slice::from_raw_parts(arr.as_ptr() as *const Complex<f32>, arr.len()) }
 }
 
 /// Mutable counterpart of `slice_c32`.
 fn slice_c32_mut<'a>(arr: &'a mut [Complex32]) -> &'a mut [Complex<f32>] {
+    // SAFETY: `numpy::Complex32` and `num_complex::Complex<f32>` share layout/alignment and the
+    // exclusive `&mut` borrow of `arr` guarantees non-aliasing for the returned lifetime.
     unsafe { std::slice::from_raw_parts_mut(arr.as_mut_ptr() as *mut Complex<f32>, arr.len()) }
 }
 
 /// Reinterpret a `numpy::Complex64` slice as `num_complex::Complex<f64>` without copying (identical `(re, im)` memory layout).
 fn slice_c64<'a>(arr: &'a [Complex64]) -> &'a [Complex<f64>] {
+    // SAFETY: `numpy::Complex64` and `num_complex::Complex<f64>` are `#[repr(C)]` `(re, im)` pairs
+    // with identical size and alignment, and the returned slice preserves `arr`'s length and lifetime.
     unsafe { std::slice::from_raw_parts(arr.as_ptr() as *const Complex<f64>, arr.len()) }
 }
 
 /// Mutable counterpart of `slice_c64`.
 fn slice_c64_mut<'a>(arr: &'a mut [Complex64]) -> &'a mut [Complex<f64>] {
+    // SAFETY: `numpy::Complex64` and `num_complex::Complex<f64>` share layout/alignment and the
+    // exclusive `&mut` borrow of `arr` guarantees non-aliasing for the returned lifetime.
     unsafe { std::slice::from_raw_parts_mut(arr.as_mut_ptr() as *mut Complex<f64>, arr.len()) }
 }
 
@@ -111,28 +121,6 @@ fn resolve_ntrunc(ntrunc: Option<isize>, max_trunc: usize) -> PyResult<usize> {
             "ntrunc must be between 0 and {max_trunc}, got {t}"
         ))),
         Some(t) => Ok(t as usize),
-    }
-}
-
-/// Validate a 1-D `(nmdim,)` or 2-D `(nt, nmdim)` spectral shape and return `(nt, nmdim, ntrunc, is_1d)`; a 1-D input is treated as `nt = 1`. Raises `ValueError` for other ranks or an `nmdim` that is not `(T + 1) * (T + 2) / 2`.
-///
-/// Fortran: `ntrunc = -1.5 + 0.5*sqrt(9.-8.*(1.-float(nmdim)))` in `lap.f`, `invlap.f`, `multsmoothfact.f`.
-fn validate_spec_dyn_shape(shape: &[usize], op_name: &str) -> PyResult<(usize, usize, usize, bool)> {
-    match shape.len() {
-        1 => {
-            let nmdim = shape[0];
-            let ntrunc = ntrunc_from_nmdim(nmdim).map_err(to_py_err)?;
-            Ok((1, nmdim, ntrunc, true))
-        }
-        2 => {
-            let nt = shape[0];
-            let nmdim = shape[1];
-            let ntrunc = ntrunc_from_nmdim(nmdim).map_err(to_py_err)?;
-            Ok((nt, nmdim, ntrunc, false))
-        }
-        nd => Err(PyValueError::new_err(format!(
-            "{op_name} expects a 1D (nmdim,) or 2D (nt, nmdim) spectral array, got {nd}D"
-        ))),
     }
 }
 
@@ -187,15 +175,16 @@ fn validate_spec2_shape(
 fn view2_c32<'a>(
     arr: &'a PyReadonlyArray2<'_, Complex32>,
     own: &'a mut Vec<Complex<f32>>,
-) -> ArrayView2<'a, Complex<f32>> {
+) -> PyResult<ArrayView2<'a, Complex<f32>>> {
     let v = arr.as_array();
     let (r, c) = (v.shape()[0], v.shape()[1]);
     if let Some(s) = v.as_slice() {
+        // SAFETY: `s` is contiguous and `Complex32` has the same layout/alignment as `Complex<f32>`.
         let sl = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const Complex<f32>, s.len()) };
-        ArrayView2::from_shape((r, c), sl).unwrap()
+        ArrayView2::from_shape((r, c), sl).map_err(|e| PyValueError::new_err(e.to_string()))
     } else {
         *own = v.iter().map(|x| Complex::new(x.re, x.im)).collect();
-        ArrayView2::from_shape((r, c), own).unwrap()
+        ArrayView2::from_shape((r, c), own).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -203,15 +192,16 @@ fn view2_c32<'a>(
 fn view2_c64<'a>(
     arr: &'a PyReadonlyArray2<'_, Complex64>,
     own: &'a mut Vec<Complex<f64>>,
-) -> ArrayView2<'a, Complex<f64>> {
+) -> PyResult<ArrayView2<'a, Complex<f64>>> {
     let v = arr.as_array();
     let (r, c) = (v.shape()[0], v.shape()[1]);
     if let Some(s) = v.as_slice() {
+        // SAFETY: `s` is contiguous and `Complex64` has the same layout/alignment as `Complex<f64>`.
         let sl = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const Complex<f64>, s.len()) };
-        ArrayView2::from_shape((r, c), sl).unwrap()
+        ArrayView2::from_shape((r, c), sl).map_err(|e| PyValueError::new_err(e.to_string()))
     } else {
         *own = v.iter().map(|x| Complex::new(x.re, x.im)).collect();
-        ArrayView2::from_shape((r, c), own).unwrap()
+        ArrayView2::from_shape((r, c), own).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -221,15 +211,15 @@ fn to_py_spec2<'py, T: crate::precision::ShtFloat>(
     nt: usize,
     nmdim: usize,
     buf: Vec<Complex<T>>,
-) -> Py<PyAny>
+) -> PyResult<Py<PyAny>>
 where
     Complex<T>: numpy::Element,
 {
-    Array2::from_shape_vec((nt, nmdim), buf)
-        .expect("shape matches len")
+    Ok(Array2::from_shape_vec((nt, nmdim), buf)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
         .into_pyarray(py)
         .into_any()
-        .unbind()
+        .unbind())
 }
 
 /// Move a `nt * nlat * nlon` buffer into a new numpy array of shape `(nt, nlat, nlon)` without copying.
@@ -239,12 +229,12 @@ fn to_py_grid3<'py, T: numpy::Element>(
     nlat: usize,
     nlon: usize,
     buf: Vec<T>,
-) -> Py<PyAny> {
-    Array3::from_shape_vec((nt, nlat, nlon), buf)
-        .expect("shape matches len")
+) -> PyResult<Py<PyAny>> {
+    Ok(Array3::from_shape_vec((nt, nlat, nlon), buf)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
         .into_pyarray(py)
         .into_any()
-        .unbind()
+        .unbind())
 }
 
 /// Move a `nt * npoints` buffer into a new numpy array of shape `(nt, npoints)` without copying.
@@ -253,12 +243,88 @@ fn to_py_grid2<'py, T: numpy::Element>(
     nt: usize,
     npoints: usize,
     buf: Vec<T>,
-) -> Py<PyAny> {
-    Array2::from_shape_vec((nt, npoints), buf)
-        .expect("shape matches len")
+) -> PyResult<Py<PyAny>> {
+    Ok(Array2::from_shape_vec((nt, npoints), buf)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
         .into_pyarray(py)
         .into_any()
-        .unbind()
+        .unbind())
+}
+
+/// Extract a pair of `float32`/`float64` arrays of rank `D`, promoting `float32` to `float64` on mixed dtypes.
+fn dispatch_paired_float<'py, D, F32, F64, R>(
+    first: &Bound<'py, PyAny>,
+    second: &Bound<'py, PyAny>,
+    type_err_msg: &str,
+    on_f32: F32,
+    on_f64: F64,
+) -> PyResult<R>
+where
+    D: Dimension,
+    F32: FnOnce(ArrayView<'_, f32, D>, ArrayView<'_, f32, D>) -> PyResult<R>,
+    F64: FnOnce(ArrayView<'_, f64, D>, ArrayView<'_, f64, D>) -> PyResult<R>,
+{
+    let u32 = first.extract::<PyReadonlyArray<'py, f32, D>>().ok();
+    let v32 = second.extract::<PyReadonlyArray<'py, f32, D>>().ok();
+    let u64 = if u32.is_none() {
+        first.extract::<PyReadonlyArray<'py, f64, D>>().ok()
+    } else {
+        None
+    };
+    let v64 = if v32.is_none() {
+        second.extract::<PyReadonlyArray<'py, f64, D>>().ok()
+    } else {
+        None
+    };
+    match (u64, u32, v64, v32) {
+        (Some(u), None, Some(v), None) => on_f64(u.as_array(), v.as_array()),
+        (None, Some(u), None, Some(v)) => on_f32(u.as_array(), v.as_array()),
+        (Some(u), None, None, Some(v)) => {
+            let vo = v.as_array().mapv(|x| x as f64);
+            on_f64(u.as_array(), vo.view())
+        }
+        (None, Some(u), Some(v), None) => {
+            let uo = u.as_array().mapv(|x| x as f64);
+            on_f64(uo.view(), v.as_array())
+        }
+        _ => Err(PyTypeError::new_err(type_err_msg.to_string())),
+    }
+}
+
+/// Dispatch vorticity/divergence spectral analysis across `VrtDiv`, `VrtOnly`, and `DivOnly`.
+fn run_vec_mode<'py, T, F>(
+    py: Python<'py>,
+    nt: usize,
+    nmdim: usize,
+    detach: bool,
+    mode: VectorMode,
+    run: F,
+) -> PyResult<Py<PyAny>>
+where
+    T: crate::precision::ShtFloat,
+    Complex<T>: numpy::Element,
+    F: FnOnce(Option<&mut [Complex<T>]>, Option<&mut [Complex<T>]>) -> Result<(), String> + Send,
+{
+    match mode {
+        VectorMode::VrtDiv => {
+            let mut vrt = vec![T::complex_zero(); nt * nmdim];
+            let mut div = vec![T::complex_zero(); nt * nmdim];
+            maybe_detach(py, detach, || run(Some(&mut vrt), Some(&mut div))).map_err(to_py_err)?;
+            let pv = to_py_spec2(py, nt, nmdim, vrt)?;
+            let pd = to_py_spec2(py, nt, nmdim, div)?;
+            Ok((pv, pd).into_pyobject(py)?.into_any().unbind())
+        }
+        VectorMode::VrtOnly => {
+            let mut vrt = vec![T::complex_zero(); nt * nmdim];
+            maybe_detach(py, detach, || run(Some(&mut vrt), None)).map_err(to_py_err)?;
+            to_py_spec2(py, nt, nmdim, vrt)
+        }
+        VectorMode::DivOnly => {
+            let mut div = vec![T::complex_zero(); nt * nmdim];
+            maybe_detach(py, detach, || run(None, Some(&mut div))).map_err(to_py_err)?;
+            to_py_spec2(py, nt, nmdim, div)
+        }
+    }
 }
 
 /// Gaussian latitudes and quadrature weights for `nlat` points between the poles.
@@ -394,33 +460,13 @@ fn specintrp<'py>(
         F64(&'a [f64]),
     }
 
-    // Accept complex64 or complex128 for dataspec: try complex64 first, then complex128.
+    // Borrow each input as a contiguous slice when possible, otherwise copy into an owned Vec (non-contiguous numpy view).
     let sp32 = dataspec.extract::<PyReadonlyArray1<'py, Complex32>>().ok();
     let sp64 = if sp32.is_none() {
         dataspec.extract::<PyReadonlyArray1<'py, Complex64>>().ok()
     } else {
         None
     };
-    if sp32.is_none() && sp64.is_none() {
-        return Err(PyTypeError::new_err(
-            "dataspec must be a 1D complex64 or complex128 numpy array",
-        ));
-    }
-
-    // Same for legfuncs: float32 first, then float64.
-    let lg32 = legfuncs.extract::<PyReadonlyArray1<'py, f32>>().ok();
-    let lg64 = if lg32.is_none() {
-        legfuncs.extract::<PyReadonlyArray1<'py, f64>>().ok()
-    } else {
-        None
-    };
-    if lg32.is_none() && lg64.is_none() {
-        return Err(PyTypeError::new_err(
-            "legfuncs must be a 1D float32 or float64 numpy array",
-        ));
-    }
-
-    // Borrow each input as a contiguous slice when possible, otherwise copy into an owned Vec (non-contiguous numpy view).
     let sp64_own: Vec<Complex<f64>>;
     let sp32_own: Vec<Complex<f32>>;
     let (len_s, sp) = if let Some(ref a) = sp32 {
@@ -428,22 +474,39 @@ fn specintrp<'py>(
         let b = if let Ok(sl) = a.as_slice() {
             SpecBorrow::C32(slice_c32(sl))
         } else {
-            sp32_own = a.as_array().iter().map(|c| Complex::new(c.re, c.im)).collect();
+            sp32_own = a
+                .as_array()
+                .iter()
+                .map(|c| Complex::new(c.re, c.im))
+                .collect();
             SpecBorrow::C32(&sp32_own)
         };
         (len, b)
-    } else {
-        let a = sp64.as_ref().unwrap();
+    } else if let Some(ref a) = sp64 {
         let len = a.len();
         let b = if let Ok(sl) = a.as_slice() {
             SpecBorrow::C64(slice_c64(sl))
         } else {
-            sp64_own = a.as_array().iter().map(|c| Complex::new(c.re, c.im)).collect();
+            sp64_own = a
+                .as_array()
+                .iter()
+                .map(|c| Complex::new(c.re, c.im))
+                .collect();
             SpecBorrow::C64(&sp64_own)
         };
         (len, b)
+    } else {
+        return Err(PyTypeError::new_err(
+            "dataspec must be a 1D complex64 or complex128 numpy array",
+        ));
     };
 
+    let lg32 = legfuncs.extract::<PyReadonlyArray1<'py, f32>>().ok();
+    let lg64 = if lg32.is_none() {
+        legfuncs.extract::<PyReadonlyArray1<'py, f64>>().ok()
+    } else {
+        None
+    };
     let lg64_own: Vec<f64>;
     let lg32_own: Vec<f32>;
     let (len_l, lg) = if let Some(ref a) = lg32 {
@@ -455,8 +518,7 @@ fn specintrp<'py>(
             LegBorrow::F32(&lg32_own)
         };
         (len, b)
-    } else {
-        let a = lg64.as_ref().unwrap();
+    } else if let Some(ref a) = lg64 {
         let len = a.len();
         let b = if let Ok(sl) = a.as_slice() {
             LegBorrow::F64(sl)
@@ -465,6 +527,10 @@ fn specintrp<'py>(
             LegBorrow::F64(&lg64_own)
         };
         (len, b)
+    } else {
+        return Err(PyTypeError::new_err(
+            "legfuncs must be a 1D float32 or float64 numpy array",
+        ));
     };
 
     // Fortran: pnm and datnm both have (ntrunc+1)*(ntrunc+2)/2 elements.
@@ -526,9 +592,13 @@ fn run_lap_like<'py>(
             &own
         };
         if nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 1-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray1::<Complex32>::new(py, [nmdim], false) };
             {
-                let dst = slice_c32_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c32_mut(out_slice);
                 if inverse {
                     apply_invlap_batch(src, dst, 1, nmdim, ntrunc, rsphere);
                 } else {
@@ -565,9 +635,13 @@ fn run_lap_like<'py>(
             &own
         };
         if nt * nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 2-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray2::<Complex32>::new(py, [nt, nmdim], false) };
             {
-                let dst = slice_c32_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c32_mut(out_slice);
                 if inverse {
                     apply_invlap_batch(src, dst, nt, nmdim, ntrunc, rsphere);
                 } else {
@@ -584,7 +658,7 @@ fn run_lap_like<'py>(
                 apply_lap_batch(src, &mut dst, nt, nmdim, ntrunc, rsphere);
             }
         });
-        return Ok(to_py_spec2(py, nt, nmdim, dst));
+        return to_py_spec2(py, nt, nmdim, dst);
     }
     // complex128, shape (nmdim,)
     if let Ok(arr64_1d) = dataspec.extract::<PyReadonlyArray1<'py, Complex64>>() {
@@ -602,9 +676,13 @@ fn run_lap_like<'py>(
             &own
         };
         if nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 1-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray1::<Complex64>::new(py, [nmdim], false) };
             {
-                let dst = slice_c64_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c64_mut(out_slice);
                 if inverse {
                     apply_invlap_batch(src, dst, 1, nmdim, ntrunc, rsphere);
                 } else {
@@ -641,9 +719,13 @@ fn run_lap_like<'py>(
             &own
         };
         if nt * nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 2-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray2::<Complex64>::new(py, [nt, nmdim], false) };
             {
-                let dst = slice_c64_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c64_mut(out_slice);
                 if inverse {
                     apply_invlap_batch(src, dst, nt, nmdim, ntrunc, rsphere);
                 } else {
@@ -660,10 +742,13 @@ fn run_lap_like<'py>(
                 apply_lap_batch(src, &mut dst, nt, nmdim, ntrunc, rsphere);
             }
         });
-        return Ok(to_py_spec2(py, nt, nmdim, dst));
+        return to_py_spec2(py, nt, nmdim, dst);
     }
     // No supported dtype and rank matched: report a rank error if ndim is not 1 or 2, otherwise a dtype error.
-    let nd = dataspec.getattr("ndim").and_then(|v| v.extract::<usize>()).ok();
+    let nd = dataspec
+        .getattr("ndim")
+        .and_then(|v| v.extract::<usize>())
+        .ok();
     if let Some(d) = nd {
         if d != 1 && d != 2 {
             return Err(PyValueError::new_err(format!(
@@ -688,11 +773,7 @@ fn run_lap_like<'py>(
 ///
 /// Difference from Fortran: 0-based indexing, `ntrunc` inferred from `nmdim` as in Fortran, but invalid sizes raise instead of being truncated.
 #[pyfunction]
-fn lap<'py>(
-    py: Python<'py>,
-    dataspec: &Bound<'py, PyAny>,
-    rsphere: f64,
-) -> PyResult<Py<PyAny>> {
+fn lap<'py>(py: Python<'py>, dataspec: &Bound<'py, PyAny>, rsphere: f64) -> PyResult<Py<PyAny>> {
     run_lap_like(py, dataspec, rsphere, false, "lap")
 }
 
@@ -706,11 +787,7 @@ fn lap<'py>(
 ///
 /// Fortran: invlap.f / invlap. Original expression `-(rsphere**2/(float(n)*float(n-1)))*dataspec(nm,i)`, skipping `n = 1` (1-based) for `m = 1` and finishing with `dataspec_ilap(1,i) = (0.,0.)`.
 #[pyfunction]
-fn invlap<'py>(
-    py: Python<'py>,
-    dataspec: &Bound<'py, PyAny>,
-    rsphere: f64,
-) -> PyResult<Py<PyAny>> {
+fn invlap<'py>(py: Python<'py>, dataspec: &Bound<'py, PyAny>, rsphere: f64) -> PyResult<Py<PyAny>> {
     run_lap_like(py, dataspec, rsphere, true, "invlap")
 }
 
@@ -735,19 +812,12 @@ fn multsmoothfact<'py>(
         F32(&'a [f32]),
         F64(&'a [f64]),
     }
-    // smooth may be float32 or float64; it is borrowed (or copied if non-contiguous) and converted per element to the coefficient precision inside the kernel.
     let sm32 = smooth.extract::<PyReadonlyArray1<'py, f32>>().ok();
     let sm64 = if sm32.is_none() {
         smooth.extract::<PyReadonlyArray1<'py, f64>>().ok()
     } else {
         None
     };
-    if sm32.is_none() && sm64.is_none() {
-        return Err(PyTypeError::new_err(
-            "smooth must be a 1D float32 or float64 numpy array",
-        ));
-    }
-
     let sm64_own: Vec<f64>;
     let sm32_own: Vec<f32>;
     let (smooth_len, sm) = if let Some(ref a) = sm32 {
@@ -759,8 +829,7 @@ fn multsmoothfact<'py>(
             SmoothBorrow::F32(&sm32_own)
         };
         (len, b)
-    } else {
-        let a = sm64.as_ref().unwrap();
+    } else if let Some(ref a) = sm64 {
         let len = a.len();
         let b = if let Ok(sl) = a.as_slice() {
             SmoothBorrow::F64(sl)
@@ -769,6 +838,10 @@ fn multsmoothfact<'py>(
             SmoothBorrow::F64(&sm64_own)
         };
         (len, b)
+    } else {
+        return Err(PyTypeError::new_err(
+            "smooth must be a 1D float32 or float64 numpy array",
+        ));
     };
 
     // complex64, shape (nmdim,)
@@ -793,12 +866,20 @@ fn multsmoothfact<'py>(
             &own
         };
         if nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 1-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray1::<Complex32>::new(py, [nmdim], false) };
             {
-                let dst = slice_c32_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c32_mut(out_slice);
                 match &sm {
-                    SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc),
-                    SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc),
+                    SmoothBorrow::F32(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc)
+                    }
+                    SmoothBorrow::F64(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc)
+                    }
                 }
             }
             return Ok(out_arr.into_any().unbind());
@@ -834,12 +915,20 @@ fn multsmoothfact<'py>(
             &own
         };
         if nt * nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 2-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray2::<Complex32>::new(py, [nt, nmdim], false) };
             {
-                let dst = slice_c32_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c32_mut(out_slice);
                 match &sm {
-                    SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
-                    SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+                    SmoothBorrow::F32(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc)
+                    }
+                    SmoothBorrow::F64(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc)
+                    }
                 }
             }
             return Ok(out_arr.into_any().unbind());
@@ -849,7 +938,7 @@ fn multsmoothfact<'py>(
             SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, &mut dst, nt, nmdim, ntrunc),
             SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, &mut dst, nt, nmdim, ntrunc),
         });
-        return Ok(to_py_spec2(py, nt, nmdim, dst));
+        return to_py_spec2(py, nt, nmdim, dst);
     }
     // complex128, shape (nmdim,)
     if let Ok(arr64_1d) = dataspec.extract::<PyReadonlyArray1<'py, Complex64>>() {
@@ -873,12 +962,20 @@ fn multsmoothfact<'py>(
             &own
         };
         if nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 1-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray1::<Complex64>::new(py, [nmdim], false) };
             {
-                let dst = slice_c64_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c64_mut(out_slice);
                 match &sm {
-                    SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc),
-                    SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc),
+                    SmoothBorrow::F32(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc)
+                    }
+                    SmoothBorrow::F64(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, 1, nmdim, ntrunc)
+                    }
                 }
             }
             return Ok(out_arr.into_any().unbind());
@@ -914,12 +1011,20 @@ fn multsmoothfact<'py>(
             &own
         };
         if nt * nmdim < 262_144 {
+            // SAFETY: Allocates a fresh uninitialized 2-D PyArray owned exclusively here with GIL held.
             let out_arr = unsafe { PyArray2::<Complex64>::new(py, [nt, nmdim], false) };
             {
-                let dst = slice_c64_mut(unsafe { out_arr.as_slice_mut().unwrap() });
+                // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
+                let out_slice = unsafe { out_arr.as_slice_mut() }
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let dst = slice_c64_mut(out_slice);
                 match &sm {
-                    SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
-                    SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+                    SmoothBorrow::F32(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc)
+                    }
+                    SmoothBorrow::F64(s) => {
+                        apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc)
+                    }
                 }
             }
             return Ok(out_arr.into_any().unbind());
@@ -929,11 +1034,14 @@ fn multsmoothfact<'py>(
             SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, &mut dst, nt, nmdim, ntrunc),
             SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, &mut dst, nt, nmdim, ntrunc),
         });
-        return Ok(to_py_spec2(py, nt, nmdim, dst));
+        return to_py_spec2(py, nt, nmdim, dst);
     }
 
     // No supported dtype and rank matched: report a rank error if ndim is not 1 or 2, otherwise a dtype error.
-    let nd = dataspec.getattr("ndim").and_then(|v| v.extract::<usize>()).ok();
+    let nd = dataspec
+        .getattr("ndim")
+        .and_then(|v| v.extract::<usize>())
+        .ok();
     if let Some(d) = nd {
         if d != 1 && d != 2 {
             return Err(PyValueError::new_err(format!(
@@ -974,14 +1082,21 @@ impl RustSpharmCore {
         Complex<T>: numpy::Element,
     {
         let view = grid.as_array();
-        let nt = validate_grid3_shape(view.shape(), self.engine.nlat, self.engine.nlon, "grdtospec")?;
+        let nt = validate_grid3_shape(
+            view.shape(),
+            self.engine.nlat,
+            self.engine.nlon,
+            "grdtospec",
+        )?;
         let nmdim = nmdim_from_ntrunc(ntrunc);
         let mut out = vec![T::complex_zero(); nt * nmdim];
         let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
         maybe_detach(py, detach, || {
-            self.engine.grdtospec(&view, &mut out, ntrunc, south_to_north)
-        });
-        Ok(to_py_spec2(py, nt, nmdim, out))
+            self.engine
+                .grdtospec(&view, &mut out, ntrunc, south_to_north)
+        })
+        .map_err(to_py_err)?;
+        to_py_spec2(py, nt, nmdim, out)
     }
 
     /// Typed worker for `getvrtdivspec`, `getvrtspec` and `getdivspec` on the full grid: validate that `u` and `v` are `(nt, nlat, nlon)` and equal in shape, then compute vorticity and/or divergence spectra according to `mode` (`VrtDiv` returns a `(vrt, div)` tuple, `VrtOnly` and `DivOnly` return a single array).
@@ -1010,56 +1125,10 @@ impl RustSpharmCore {
         }
         let nmdim = nmdim_from_ntrunc(ntrunc);
         let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
-        match mode {
-            VectorMode::VrtDiv => {
-                let mut vrt = vec![T::complex_zero(); nt * nmdim];
-                let mut div = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        Some(&mut vrt),
-                        Some(&mut div),
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::VrtDiv,
-                    );
-                });
-                let pv = to_py_spec2(py, nt, nmdim, vrt);
-                let pd = to_py_spec2(py, nt, nmdim, div);
-                Ok((pv, pd).into_pyobject(py)?.into_any().unbind())
-            }
-            VectorMode::VrtOnly => {
-                let mut vrt = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        Some(&mut vrt),
-                        None,
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::VrtOnly,
-                    );
-                });
-                Ok(to_py_spec2(py, nt, nmdim, vrt))
-            }
-            VectorMode::DivOnly => {
-                let mut div = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        None,
-                        Some(&mut div),
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::DivOnly,
-                    );
-                });
-                Ok(to_py_spec2(py, nt, nmdim, div))
-            }
-        }
+        run_vec_mode(py, nt, nmdim, detach, mode, |vrt, div| {
+            self.engine
+                .getvrtdivspec(&u, &v, vrt, div, ntrunc, south_to_north, mode)
+        })
     }
 
     /// Typed worker for `getpsichi`: from `u`, `v` of shape `(nt, nlat, nlon)` compute vorticity and divergence spectra, apply the inverse Laplacian with `rsphere`, and synthesise the streamfunction `psi` and velocity potential `chi` grids (`psi = invlap(vrt)`, `chi = invlap(div)`).
@@ -1112,11 +1181,13 @@ impl RustSpharmCore {
                         ntrunc,
                         south_to_north,
                         VectorMode::VrtDiv,
-                    );
+                    )?;
                     apply_invlap_inplace(&mut vrt[..t * nmdim], t, nmdim, ntrunc, rsphere);
                     apply_invlap_inplace(&mut div[..t * nmdim], t, nmdim, ntrunc, rsphere);
-                    let psi_v = ArrayView2::from_shape((t, nmdim), &vrt[..t * nmdim]).unwrap();
-                    let chi_v = ArrayView2::from_shape((t, nmdim), &div[..t * nmdim]).unwrap();
+                    let psi_v = ArrayView2::from_shape((t, nmdim), &vrt[..t * nmdim])
+                        .map_err(|e| e.to_string())?;
+                    let chi_v = ArrayView2::from_shape((t, nmdim), &div[..t * nmdim])
+                        .map_err(|e| e.to_string())?;
                     self.engine.spectogrd_pair(
                         &psi_v,
                         &chi_v,
@@ -1124,14 +1195,16 @@ impl RustSpharmCore {
                         &mut psi[start * plane..(start + t) * plane],
                         &mut chi[start * plane..(start + t) * plane],
                         south_to_north,
-                    );
+                    )?;
                 }
-            });
+                Ok::<(), String>(())
+            })
+            .map_err(to_py_err)?;
         }
 
         Ok((
-            to_py_grid3(py, nt, nlat, nlon, psi),
-            to_py_grid3(py, nt, nlat, nlon, chi),
+            to_py_grid3(py, nt, nlat, nlon, psi)?,
+            to_py_grid3(py, nt, nlat, nlon, chi)?,
         ))
     }
 
@@ -1180,7 +1253,7 @@ impl RustSpharmCore {
                             ntrunc,
                             south_to_north,
                             VectorMode::VrtOnly,
-                        ),
+                        )?,
                         VectorMode::DivOnly => self.engine.getvrtdivspec(
                             &u_sub,
                             &v_sub,
@@ -1189,22 +1262,29 @@ impl RustSpharmCore {
                             ntrunc,
                             south_to_north,
                             VectorMode::DivOnly,
-                        ),
-                        VectorMode::VrtDiv => unreachable!(),
+                        )?,
+                        VectorMode::VrtDiv => {
+                            return Err(
+                                "unexpected VrtDiv mode in single-component path".to_string()
+                            )
+                        }
                     }
                     apply_invlap_inplace(&mut spec[..t * nmdim], t, nmdim, ntrunc, rsphere);
-                    let spec_v = ArrayView2::from_shape((t, nmdim), &spec[..t * nmdim]).unwrap();
+                    let spec_v = ArrayView2::from_shape((t, nmdim), &spec[..t * nmdim])
+                        .map_err(|e| e.to_string())?;
                     self.engine.spectogrd(
                         &spec_v,
                         ntrunc,
                         &mut out[start * plane..(start + t) * plane],
                         south_to_north,
-                    );
+                    )?;
                 }
-            });
+                Ok::<(), String>(())
+            })
+            .map_err(to_py_err)?;
         }
 
-        Ok(to_py_grid3(py, nt, nlat, nlon, out))
+        to_py_grid3(py, nt, nlat, nlon, out)
     }
 
     /// Dtype dispatcher for single-component `getpsi` / `getchi`.
@@ -1219,65 +1299,14 @@ impl RustSpharmCore {
         op_name: &str,
     ) -> PyResult<Py<PyAny>> {
         let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
-        let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let u64 = if u32.is_none() {
-            ugrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        let v64 = if v32.is_none() {
-            vgrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        match (u64, u32, v64, v32) {
-            (Some(u), None, Some(v), None) => self.run_getpsichi_single(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            (None, Some(u), None, Some(v)) => self.run_getpsichi_single(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            (Some(u), None, None, Some(v)) => {
-                let vo = v.as_array().mapv(|x| x as f64);
-                self.run_getpsichi_single(
-                    py,
-                    u.as_array(),
-                    vo.view(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            (None, Some(u), Some(v), None) => {
-                let uo = u.as_array().mapv(|x| x as f64);
-                self.run_getpsichi_single(
-                    py,
-                    uo.view(),
-                    v.as_array(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            _ => Err(PyTypeError::new_err(format!(
-                "{op_name} expects 3D (nt, nlat, nlon) float32 or float64 arrays"
-            ))),
-        }
+        let err_msg = format!("{op_name} expects 3D (nt, nlat, nlon) float32 or float64 arrays");
+        dispatch_paired_float::<Ix3, _, _, _>(
+            ugrid,
+            vgrid,
+            &err_msg,
+            |u, v| self.run_getpsichi_single(py, u, v, ntrunc, south_to_north, mode, op_name),
+            |u, v| self.run_getpsichi_single(py, u, v, ntrunc, south_to_north, mode, op_name),
+        )
     }
 
     fn run_getgrad_pair<'py, T: TypedTables + numpy::Element>(
@@ -1288,7 +1317,7 @@ impl RustSpharmCore {
         nt: usize,
         ntrunc: usize,
         south_to_north: bool,
-    ) -> (Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>) {
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
         let plane = self.engine.nlat * self.engine.nlon;
         let mut au = vec![T::ZERO; nt * plane];
         let mut av = vec![T::ZERO; nt * plane];
@@ -1306,13 +1335,14 @@ impl RustSpharmCore {
                 &mut bv,
                 south_to_north,
             )
-        });
-        (
-            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, au),
-            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, av),
-            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bu),
-            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bv),
-        )
+        })
+        .map_err(to_py_err)?;
+        Ok((
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, au)?,
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, av)?,
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bu)?,
+            to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, bv)?,
+        ))
     }
 
     /// Dtype dispatcher for the full-grid vector analysis methods: resolve `ntrunc` (`None` means `nlat - 1`), extract `ugrid` and `vgrid` as float32 or float64 3-D arrays and call `run_vec_analysis`.
@@ -1331,68 +1361,14 @@ impl RustSpharmCore {
         op_name: &str,
     ) -> PyResult<Py<PyAny>> {
         let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
-        let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let u64 = if u32.is_none() {
-            ugrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        let v64 = if v32.is_none() {
-            vgrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        // Same dtype for u and v runs natively; mixed dtypes are handled by the two promoting arms below.
-        match (u64, u32, v64, v32) {
-            (Some(u), None, Some(v), None) => self.run_vec_analysis(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            (None, Some(u), None, Some(v)) => self.run_vec_analysis(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            // u is float64, v is float32: v is promoted to float64.
-            (Some(u), None, None, Some(v)) => {
-                let vo = v.as_array().mapv(|x| x as f64);
-                self.run_vec_analysis(
-                    py,
-                    u.as_array(),
-                    vo.view(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            // u is float32, v is float64: u is promoted to float64.
-            (None, Some(u), Some(v), None) => {
-                let uo = u.as_array().mapv(|x| x as f64);
-                self.run_vec_analysis(
-                    py,
-                    uo.view(),
-                    v.as_array(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            _ => Err(PyTypeError::new_err(format!(
-                "{op_name} expects 3D (nt, nlat, nlon) float32 or float64 arrays"
-            ))),
-        }
+        let err_msg = format!("{op_name} expects 3D (nt, nlat, nlon) float32 or float64 arrays");
+        dispatch_paired_float::<Ix3, _, _, _>(
+            ugrid,
+            vgrid,
+            &err_msg,
+            |u, v| self.run_vec_analysis(py, u, v, ntrunc, south_to_north, mode, op_name),
+            |u, v| self.run_vec_analysis(py, u, v, ntrunc, south_to_north, mode, op_name),
+        )
     }
 }
 
@@ -1435,9 +1411,8 @@ impl RustSpharmCore {
             Some(t) => Some(t as usize),
         };
         let gt = GridType::parse(gridtype).map_err(to_py_err)?;
-        let engine =
-            FullGridEngine::new(nlon, nlat, rsphere, gt, legfunc.to_string(), max_ntrunc)
-                .map_err(to_py_err)?;
+        let engine = FullGridEngine::new(nlon, nlat, rsphere, gt, legfunc.to_string(), max_ntrunc)
+            .map_err(to_py_err)?;
         Ok(Self { engine })
     }
 
@@ -1540,27 +1515,29 @@ impl RustSpharmCore {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "spectogrd")?;
             let mut own = Vec::new();
-            let vc = view2_c32(&s32, &mut own);
+            let vc = view2_c32(&s32, &mut own)?;
             let mut out = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
                 py,
                 nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
                 || self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north),
-            );
-            return Ok(to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out));
+            )
+            .map_err(to_py_err)?;
+            return to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out);
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "spectogrd")?;
             let mut own = Vec::new();
-            let vc = view2_c64(&s64, &mut own);
+            let vc = view2_c64(&s64, &mut own)?;
             let mut out = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
                 py,
                 nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
                 || self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north),
-            );
-            return Ok(to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out));
+            )
+            .map_err(to_py_err)?;
+            return to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out);
         }
         Err(PyTypeError::new_err(
             "spectogrd expects a 2D (nt, nmdim) complex64 or complex128 numpy array",
@@ -1687,8 +1664,8 @@ impl RustSpharmCore {
                 ));
             }
             let (mut ov, mut od) = (Vec::new(), Vec::new());
-            let vv = view2_c32(v, &mut ov);
-            let dv = view2_c32(d, &mut od);
+            let vv = view2_c32(v, &mut ov)?;
+            let dv = view2_c32(d, &mut od)?;
             let mut out_u = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
             let mut out_v = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
@@ -1706,10 +1683,11 @@ impl RustSpharmCore {
                         false,
                     )
                 },
-            );
+            )
+            .map_err(to_py_err)?;
             return Ok((
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u),
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v),
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v)?,
             ));
         }
 
@@ -1722,8 +1700,8 @@ impl RustSpharmCore {
                 ));
             }
             let (mut ov, mut od) = (Vec::new(), Vec::new());
-            let vv = view2_c64(v, &mut ov);
-            let dv = view2_c64(d, &mut od);
+            let vv = view2_c64(v, &mut ov)?;
+            let dv = view2_c64(d, &mut od)?;
             let mut out_u = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
             let mut out_v = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
@@ -1741,10 +1719,11 @@ impl RustSpharmCore {
                         false,
                     )
                 },
-            );
+            )
+            .map_err(to_py_err)?;
             return Ok((
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u),
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v),
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v)?,
             ));
         }
 
@@ -1772,40 +1751,13 @@ impl RustSpharmCore {
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let ntrunc = resolve_ntrunc(ntrunc, self.engine.max_ntrunc)?;
-        let u32 = ugrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let v32 = vgrid.extract::<PyReadonlyArray3<'py, f32>>().ok();
-        let u64 = if u32.is_none() {
-            ugrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        let v64 = if v32.is_none() {
-            vgrid.extract::<PyReadonlyArray3<'py, f64>>().ok()
-        } else {
-            None
-        };
-        // Same dtype for u and v runs natively; mixed dtypes are handled by the two promoting arms below.
-        match (u64, u32, v64, v32) {
-            (Some(u), None, Some(v), None) => {
-                self.run_getpsichi(py, u.as_array(), v.as_array(), ntrunc, south_to_north)
-            }
-            (None, Some(u), None, Some(v)) => {
-                self.run_getpsichi(py, u.as_array(), v.as_array(), ntrunc, south_to_north)
-            }
-            // u is float64, v is float32: v is promoted to float64.
-            (Some(u), None, None, Some(v)) => {
-                let vo = v.as_array().mapv(|x| x as f64);
-                self.run_getpsichi(py, u.as_array(), vo.view(), ntrunc, south_to_north)
-            }
-            // u is float32, v is float64: u is promoted to float64.
-            (None, Some(u), Some(v), None) => {
-                let uo = u.as_array().mapv(|x| x as f64);
-                self.run_getpsichi(py, uo.view(), v.as_array(), ntrunc, south_to_north)
-            }
-            _ => Err(PyTypeError::new_err(
-                "getpsichi expects 3D (nt, nlat, nlon) float32 or float64 arrays",
-            )),
-        }
+        dispatch_paired_float::<Ix3, _, _, _>(
+            ugrid,
+            vgrid,
+            "getpsichi expects 3D (nt, nlat, nlon) float32 or float64 arrays",
+            |u, v| self.run_getpsichi(py, u, v, ntrunc, south_to_north),
+            |u, v| self.run_getpsichi(py, u, v, ntrunc, south_to_north),
+        )
     }
 
     /// Streamfunction of a wind field given on the grid (`psi = invlap(vrt)`), without computing velocity potential.
@@ -1872,7 +1824,7 @@ impl RustSpharmCore {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "getgrad")?;
             let mut own = Vec::new();
-            let vc = view2_c32(&s32, &mut own);
+            let vc = view2_c32(&s32, &mut own)?;
             let mut out_u = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
             let mut out_v = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
@@ -1890,17 +1842,18 @@ impl RustSpharmCore {
                         true,
                     )
                 },
-            );
+            )
+            .map_err(to_py_err)?;
             return Ok((
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u),
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v),
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v)?,
             ));
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "getgrad")?;
             let mut own = Vec::new();
-            let vc = view2_c64(&s64, &mut own);
+            let vc = view2_c64(&s64, &mut own)?;
             let mut out_u = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
             let mut out_v = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
             maybe_detach(
@@ -1918,10 +1871,11 @@ impl RustSpharmCore {
                         true,
                     )
                 },
-            );
+            )
+            .map_err(to_py_err)?;
             return Ok((
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u),
-                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v),
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
+                to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_v)?,
             ));
         }
         Err(PyTypeError::new_err(
@@ -1954,9 +1908,9 @@ impl RustSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c32(&a32, &mut oa);
-            let vb = view2_c32(&b32, &mut ob);
-            return Ok(self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north));
+            let va = view2_c32(&a32, &mut oa)?;
+            let vb = view2_c32(&b32, &mut ob)?;
+            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north);
         }
         if let (Ok(a64), Ok(b64)) = (
             spec_a.extract::<PyReadonlyArray2<'py, Complex64>>(),
@@ -1970,9 +1924,9 @@ impl RustSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c64(&a64, &mut oa);
-            let vb = view2_c64(&b64, &mut ob);
-            return Ok(self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north));
+            let va = view2_c64(&a64, &mut oa)?;
+            let vb = view2_c64(&b64, &mut ob)?;
+            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north);
         }
         Err(PyTypeError::new_err(
             "getgrad_pair expects matching 2D (nt, nmdim) complex64 or complex128 arrays",
@@ -2020,7 +1974,7 @@ impl RustReducedSpharmCore {
             },
         )
         .map_err(to_py_err)?;
-        Ok(to_py_spec2(py, nt, nmdim, out))
+        to_py_spec2(py, nt, nmdim, out)
     }
 
     /// Typed worker for the reduced-grid `getvrtdivspec`, `getvrtspec` and `getdivspec`: validate that `u` and `v` are `(nt, npoints)` and equal in shape, then compute vorticity and/or divergence spectra according to `mode`; engine errors become `ValueError`.
@@ -2049,60 +2003,10 @@ impl RustReducedSpharmCore {
         }
         let nmdim = nmdim_from_ntrunc(ntrunc);
         let detach = nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD;
-        match mode {
-            VectorMode::VrtDiv => {
-                let mut vrt = vec![T::complex_zero(); nt * nmdim];
-                let mut div = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        Some(&mut vrt),
-                        Some(&mut div),
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::VrtDiv,
-                    )
-                })
-                .map_err(to_py_err)?;
-                Ok((to_py_spec2(py, nt, nmdim, vrt), to_py_spec2(py, nt, nmdim, div))
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind())
-            }
-            VectorMode::VrtOnly => {
-                let mut vrt = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        Some(&mut vrt),
-                        None,
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::VrtOnly,
-                    )
-                })
-                .map_err(to_py_err)?;
-                Ok(to_py_spec2(py, nt, nmdim, vrt))
-            }
-            VectorMode::DivOnly => {
-                let mut div = vec![T::complex_zero(); nt * nmdim];
-                maybe_detach(py, detach, || {
-                    self.engine.getvrtdivspec(
-                        &u,
-                        &v,
-                        None,
-                        Some(&mut div),
-                        ntrunc,
-                        south_to_north,
-                        VectorMode::DivOnly,
-                    )
-                })
-                .map_err(to_py_err)?;
-                Ok(to_py_spec2(py, nt, nmdim, div))
-            }
-        }
+        run_vec_mode(py, nt, nmdim, detach, mode, |vrt, div| {
+            self.engine
+                .getvrtdivspec(&u, &v, vrt, div, ntrunc, south_to_north, mode)
+        })
     }
 
     /// Dtype dispatcher for the reduced-grid vector analysis methods: resolve `ntrunc` (`None` means `nlat - 1`), extract `ugrid` and `vgrid` as float32 or float64 2-D arrays and call `run_vec_analysis`. Mixed dtypes promote the float32 array to float64; unsupported input raises `TypeError` using `op_name`.
@@ -2119,68 +2023,14 @@ impl RustReducedSpharmCore {
         op_name: &str,
     ) -> PyResult<Py<PyAny>> {
         let ntrunc = resolve_ntrunc(ntrunc, self.engine.nlat - 1)?;
-        let u32 = ugrid.extract::<PyReadonlyArray2<'py, f32>>().ok();
-        let v32 = vgrid.extract::<PyReadonlyArray2<'py, f32>>().ok();
-        let u64 = if u32.is_none() {
-            ugrid.extract::<PyReadonlyArray2<'py, f64>>().ok()
-        } else {
-            None
-        };
-        let v64 = if v32.is_none() {
-            vgrid.extract::<PyReadonlyArray2<'py, f64>>().ok()
-        } else {
-            None
-        };
-        // Same dtype for u and v runs natively; mixed dtypes are handled by the two promoting arms below.
-        match (u64, u32, v64, v32) {
-            (Some(u), None, Some(v), None) => self.run_vec_analysis(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            (None, Some(u), None, Some(v)) => self.run_vec_analysis(
-                py,
-                u.as_array(),
-                v.as_array(),
-                ntrunc,
-                south_to_north,
-                mode,
-                op_name,
-            ),
-            // u is float64, v is float32: v is promoted to float64.
-            (Some(u), None, None, Some(v)) => {
-                let vo = v.as_array().mapv(|x| x as f64);
-                self.run_vec_analysis(
-                    py,
-                    u.as_array(),
-                    vo.view(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            // u is float32, v is float64: u is promoted to float64.
-            (None, Some(u), Some(v), None) => {
-                let uo = u.as_array().mapv(|x| x as f64);
-                self.run_vec_analysis(
-                    py,
-                    uo.view(),
-                    v.as_array(),
-                    ntrunc,
-                    south_to_north,
-                    mode,
-                    op_name,
-                )
-            }
-            _ => Err(PyTypeError::new_err(format!(
-                "{op_name} expects 2D (nt, npoints) float32 or float64 arrays"
-            ))),
-        }
+        let err_msg = format!("{op_name} expects 2D (nt, npoints) float32 or float64 arrays");
+        dispatch_paired_float::<Ix2, _, _, _>(
+            ugrid,
+            vgrid,
+            &err_msg,
+            |u, v| self.run_vec_analysis(py, u, v, ntrunc, south_to_north, mode, op_name),
+            |u, v| self.run_vec_analysis(py, u, v, ntrunc, south_to_north, mode, op_name),
+        )
     }
 }
 
@@ -2301,7 +2151,7 @@ impl RustReducedSpharmCore {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.nlat - 1, "spectogrd")?;
             let mut own = Vec::new();
-            let vc = view2_c32(&s32, &mut own);
+            let vc = view2_c32(&s32, &mut own)?;
             let mut out = vec![0.0_f32; nt * self.engine.npoints];
             maybe_detach(
                 py,
@@ -2309,13 +2159,13 @@ impl RustReducedSpharmCore {
                 || self.engine.spectogrd(&vc, &mut out, ntrunc, south_to_north),
             )
             .map_err(to_py_err)?;
-            return Ok(to_py_grid2(py, nt, self.engine.npoints, out));
+            return to_py_grid2(py, nt, self.engine.npoints, out);
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.nlat - 1, "spectogrd")?;
             let mut own = Vec::new();
-            let vc = view2_c64(&s64, &mut own);
+            let vc = view2_c64(&s64, &mut own)?;
             let mut out = vec![0.0_f64; nt * self.engine.npoints];
             maybe_detach(
                 py,
@@ -2323,7 +2173,7 @@ impl RustReducedSpharmCore {
                 || self.engine.spectogrd(&vc, &mut out, ntrunc, south_to_north),
             )
             .map_err(to_py_err)?;
-            return Ok(to_py_grid2(py, nt, self.engine.npoints, out));
+            return to_py_grid2(py, nt, self.engine.npoints, out);
         }
         Err(PyTypeError::new_err(
             "spectogrd expects a 2D (nt, nmdim) complex64 or complex128 numpy array",
@@ -2359,8 +2209,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c32(&a32, &mut oa);
-            let vb = view2_c32(&b32, &mut ob);
+            let va = view2_c32(&a32, &mut oa)?;
+            let vb = view2_c32(&b32, &mut ob)?;
             let mut out_a = vec![0.0_f32; nt * self.engine.npoints];
             let mut out_b = vec![0.0_f32; nt * self.engine.npoints];
             maybe_detach(
@@ -2379,8 +2229,8 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_a),
-                to_py_grid2(py, nt, self.engine.npoints, out_b),
+                to_py_grid2(py, nt, self.engine.npoints, out_a)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_b)?,
             ));
         }
         if let (Ok(a64), Ok(b64)) = (
@@ -2395,8 +2245,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c64(&a64, &mut oa);
-            let vb = view2_c64(&b64, &mut ob);
+            let va = view2_c64(&a64, &mut oa)?;
+            let vb = view2_c64(&b64, &mut ob)?;
             let mut out_a = vec![0.0_f64; nt * self.engine.npoints];
             let mut out_b = vec![0.0_f64; nt * self.engine.npoints];
             maybe_detach(
@@ -2415,8 +2265,8 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_a),
-                to_py_grid2(py, nt, self.engine.npoints, out_b),
+                to_py_grid2(py, nt, self.engine.npoints, out_a)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_b)?,
             ));
         }
         Err(PyTypeError::new_err(
@@ -2530,8 +2380,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut ov, mut od) = (Vec::new(), Vec::new());
-            let vv = view2_c32(&v32, &mut ov);
-            let dv = view2_c32(&d32, &mut od);
+            let vv = view2_c32(&v32, &mut ov)?;
+            let dv = view2_c32(&d32, &mut od)?;
             let mut out_u = vec![0.0_f32; nt * self.engine.npoints];
             let mut out_v = vec![0.0_f32; nt * self.engine.npoints];
             maybe_detach(
@@ -2544,8 +2394,8 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_u),
-                to_py_grid2(py, nt, self.engine.npoints, out_v),
+                to_py_grid2(py, nt, self.engine.npoints, out_u)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_v)?,
             ));
         }
         if let (Ok(v64), Ok(d64)) = (
@@ -2560,8 +2410,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut ov, mut od) = (Vec::new(), Vec::new());
-            let vv = view2_c64(&v64, &mut ov);
-            let dv = view2_c64(&d64, &mut od);
+            let vv = view2_c64(&v64, &mut ov)?;
+            let dv = view2_c64(&d64, &mut od)?;
             let mut out_u = vec![0.0_f64; nt * self.engine.npoints];
             let mut out_v = vec![0.0_f64; nt * self.engine.npoints];
             maybe_detach(
@@ -2574,8 +2424,8 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_u),
-                to_py_grid2(py, nt, self.engine.npoints, out_v),
+                to_py_grid2(py, nt, self.engine.npoints, out_u)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_v)?,
             ));
         }
         Err(PyTypeError::new_err(
@@ -2603,7 +2453,7 @@ impl RustReducedSpharmCore {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.nlat - 1, "getgrad")?;
             let mut own = Vec::new();
-            let vc = view2_c32(&s32, &mut own);
+            let vc = view2_c32(&s32, &mut own)?;
             let mut out_u = vec![0.0_f32; nt * self.engine.npoints];
             let mut out_v = vec![0.0_f32; nt * self.engine.npoints];
             maybe_detach(
@@ -2616,15 +2466,15 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_u),
-                to_py_grid2(py, nt, self.engine.npoints, out_v),
+                to_py_grid2(py, nt, self.engine.npoints, out_u)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_v)?,
             ));
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.nlat - 1, "getgrad")?;
             let mut own = Vec::new();
-            let vc = view2_c64(&s64, &mut own);
+            let vc = view2_c64(&s64, &mut own)?;
             let mut out_u = vec![0.0_f64; nt * self.engine.npoints];
             let mut out_v = vec![0.0_f64; nt * self.engine.npoints];
             maybe_detach(
@@ -2637,8 +2487,8 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, out_u),
-                to_py_grid2(py, nt, self.engine.npoints, out_v),
+                to_py_grid2(py, nt, self.engine.npoints, out_u)?,
+                to_py_grid2(py, nt, self.engine.npoints, out_v)?,
             ));
         }
         Err(PyTypeError::new_err(
@@ -2675,8 +2525,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c32(&a32, &mut oa);
-            let vb = view2_c32(&b32, &mut ob);
+            let va = view2_c32(&a32, &mut oa)?;
+            let vb = view2_c32(&b32, &mut ob)?;
             let mut au = vec![0.0_f32; nt * self.engine.npoints];
             let mut av = vec![0.0_f32; nt * self.engine.npoints];
             let mut bu = vec![0.0_f32; nt * self.engine.npoints];
@@ -2699,10 +2549,10 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, au),
-                to_py_grid2(py, nt, self.engine.npoints, av),
-                to_py_grid2(py, nt, self.engine.npoints, bu),
-                to_py_grid2(py, nt, self.engine.npoints, bv),
+                to_py_grid2(py, nt, self.engine.npoints, au)?,
+                to_py_grid2(py, nt, self.engine.npoints, av)?,
+                to_py_grid2(py, nt, self.engine.npoints, bu)?,
+                to_py_grid2(py, nt, self.engine.npoints, bv)?,
             ));
         }
         if let (Ok(a64), Ok(b64)) = (
@@ -2717,8 +2567,8 @@ impl RustReducedSpharmCore {
                 ));
             }
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
-            let va = view2_c64(&a64, &mut oa);
-            let vb = view2_c64(&b64, &mut ob);
+            let va = view2_c64(&a64, &mut oa)?;
+            let vb = view2_c64(&b64, &mut ob)?;
             let mut au = vec![0.0_f64; nt * self.engine.npoints];
             let mut av = vec![0.0_f64; nt * self.engine.npoints];
             let mut bu = vec![0.0_f64; nt * self.engine.npoints];
@@ -2741,10 +2591,10 @@ impl RustReducedSpharmCore {
             )
             .map_err(to_py_err)?;
             return Ok((
-                to_py_grid2(py, nt, self.engine.npoints, au),
-                to_py_grid2(py, nt, self.engine.npoints, av),
-                to_py_grid2(py, nt, self.engine.npoints, bu),
-                to_py_grid2(py, nt, self.engine.npoints, bv),
+                to_py_grid2(py, nt, self.engine.npoints, au)?,
+                to_py_grid2(py, nt, self.engine.npoints, av)?,
+                to_py_grid2(py, nt, self.engine.npoints, bu)?,
+                to_py_grid2(py, nt, self.engine.npoints, bv)?,
             ));
         }
         Err(PyTypeError::new_err(
