@@ -19,6 +19,8 @@ Example:
 """
 
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
+import warnings
+from typing import Any
 
 from .gridfill import GridFillInfo, GridFillPlan, gridfill, gridfill_vector
 from .reduced_gaussian import ReducedGaussianSpharmt, ReducedGaussianTransform
@@ -26,7 +28,6 @@ from .spherical_harmonics import (
     SpherepackError,
     Spharmt,
     SpharmTransform,
-    SpheremackError,
     ValidationError,
     gaussian_lats_wts,
     getgeodesicpts,
@@ -43,7 +44,6 @@ __all__ = [
     "Spharmt",
     "SpharmTransform",
     "SpherepackError",
-    "SpheremackError",
     "ValidationError",
     "regrid",
     "lap",
@@ -60,6 +60,18 @@ __all__ = [
     "GridFillPlan",
     "GridFillInfo",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SpheremackError":
+        warnings.warn(
+            "SpheremackError is deprecated and will be removed in a future release; "
+            "use SpherepackError instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return SpherepackError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 try:
