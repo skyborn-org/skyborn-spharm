@@ -438,4 +438,59 @@ impl FixedMState {
             }
         }
     }
+
+    /// Write polar-safe colatitude derivative $d\bar{P}_n^m / d\theta$ in `f64` for all `m >= 0`
+    /// and `n >= max(1, m)` across the strip into `out[..len]`.
+    ///
+    /// Uses the identity
+    /// $$\frac{d\bar{P}_n^m}{d\theta} = \frac{n\cos\theta\,\bar{P}_n^m - c_{nm}\bar{P}_{n-1}^m}{\sin\theta},
+    /// \quad c_{nm} = \sqrt{\frac{(2n+1)(n^2-m^2)}{2n-1}}$$
+    /// with the second term omitted when `n == m`, X-number scaling on polar latitudes `0..polar_end`,
+    /// and exact North Pole limits when `geom.has_north_pole` is true.
+    #[inline]
+    pub fn emit_dp_into(&self, geom: &GeometryTrig, m: usize, n: usize, out: &mut [f64]) {
+        debug_assert!(n >= m);
+        let len = self.len;
+        assert!(out.len() >= len);
+        if n == 0 {
+            out[..len].fill(0.0);
+            return;
+        }
+        let nf = n as f64;
+        let mf = m as f64;
+        let i_start = self.i_start;
+
+        if n == m {
+            for k in 0..self.polar_end {
+                let i = i_start + k;
+                let dp_mant = nf * geom.cot_th[i] * self.p_cur[k];
+                out[k] = xnum_to_f64(dp_mant, self.exp[k]);
+            }
+            for k in self.polar_end..len {
+                let i = i_start + k;
+                out[k] = nf * geom.cot_th[i] * self.p_cur[k];
+            }
+        } else {
+            let coeff = (((2.0 * nf + 1.0) * (nf - mf) * (nf + mf)) / (2.0 * nf - 1.0)).sqrt();
+            for k in 0..self.polar_end {
+                let i = i_start + k;
+                let dp_mant = (nf * geom.cos_th[i]).mul_add(self.p_cur[k], -coeff * self.p_prev[k])
+                    * geom.inv_sin_th[i];
+                out[k] = xnum_to_f64(dp_mant, self.exp[k]);
+            }
+            for k in self.polar_end..len {
+                let i = i_start + k;
+                out[k] = (nf * geom.cos_th[i]).mul_add(self.p_cur[k], -coeff * self.p_prev[k])
+                    * geom.inv_sin_th[i];
+            }
+        }
+
+        if i_start == 0 && geom.has_north_pole && len > 0 {
+            if m == 1 {
+                out[0] = 0.5 * (0.5 * nf * (nf + 1.0) * (2.0 * nf + 1.0)).sqrt();
+            } else {
+                out[0] = 0.0;
+            }
+        }
+    }
 }
