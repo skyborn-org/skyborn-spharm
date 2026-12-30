@@ -60,9 +60,9 @@ use crate::precision::ShtFloat;
 use crate::spectral::spectral_offset;
 
 /// Upper bound on the number of fields (`nt` slices) processed together in one tile.
-const MAX_TILE_SIZE: usize = 32;
+pub(crate) const MAX_TILE_SIZE: usize = 32;
 /// Scratch-memory budget in bytes (64 MiB) used by `compute_tile_size` to cap the tile size.
-const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Work-size threshold (in array elements) above which tile loops run in parallel with `rayon`.
 ///
 /// No direct Fortran counterpart (SPHEREPACK is serial).
@@ -331,6 +331,451 @@ pub(crate) fn split_triangular_mut<T>(
     blocks
 }
 
+/// Fold northern/southern hemisphere rows of a scalar batch tile (`start..start+tile`), run real-to-complex
+/// longitude FFTs, and store Fourier modes `m_start..m_end` into `fft_even_ki` and `fft_odd_ki`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fold_fft_scalar_tile<T: TypedTables>(
+    r2c: &dyn realfft::RealToComplex<T>,
+    scratch_len: usize,
+    grid: &ndarray::ArrayView3<'_, T>,
+    start: usize,
+    tile: usize,
+    nlat: usize,
+    nlon: usize,
+    imid: usize,
+    imm1: usize,
+    m_start: usize,
+    m_end: usize,
+    has_nyquist: bool,
+    south_to_north: bool,
+    is_gaussian: bool,
+    inv_nlon: T,
+    weights_scale: &[T],
+    fft_even_ki: &mut [Complex<T>],
+    fft_odd_ki: &mut [Complex<T>],
+) -> Result<(), String> {
+    let w_m = m_end - m_start;
+    if tile == 0 || w_m == 0 {
+        return Ok(());
+    }
+    let nfreq = nlon / 2 + 1;
+    let is_odd_nlat = nlat % 2 == 1;
+    let contiguous = grid.as_slice();
+    let nthreads = rayon::current_num_threads().max(1);
+    let work_elems = tile * nlat * nlon;
+
+    let fold_row_pair = |k: usize,
+                         i: usize,
+                         real_e: &mut [T],
+                         real_o: &mut [T],
+                         cpx_buf: &mut [Complex<T>],
+                         scratch: &mut [Complex<T>],
+                         fe_row: &mut [Complex<T>],
+                         fo_row: &mut [Complex<T>]|
+     -> Result<(), String> {
+        let r_n = if south_to_north { nlat - 1 - i } else { i };
+        let r_s = if south_to_north { i } else { nlat - 1 - i };
+        let scale = if is_gaussian {
+            weights_scale[i]
+        } else {
+            inv_nlon
+        };
+        if let Some(sl) = contiguous {
+            let base_n = (k * nlat + r_n) * nlon;
+            let base_s = (k * nlat + r_s) * nlon;
+            let row_n = &sl[base_n..base_n + nlon];
+            let row_s = &sl[base_s..base_s + nlon];
+            for j in 0..nlon {
+                let vn = row_n[j];
+                let vs = row_s[j];
+                real_e[j] = (vn + vs) * scale;
+                real_o[j] = (vn - vs) * scale;
+            }
+        } else {
+            for j in 0..nlon {
+                let vn = grid[[k, r_n, j]];
+                let vs = grid[[k, r_s, j]];
+                real_e[j] = (vn + vs) * scale;
+                real_o[j] = (vn - vs) * scale;
+            }
+        }
+        run_r2c(r2c, real_e, cpx_buf, scratch, "realfft r2c failed")?;
+        if has_nyquist {
+            cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+        }
+        fe_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+
+        run_r2c(r2c, real_o, cpx_buf, scratch, "realfft r2c failed")?;
+        if has_nyquist {
+            cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+        }
+        fo_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+        Ok(())
+    };
+
+    let fold_eq_row = |k: usize,
+                       real_e: &mut [T],
+                       cpx_buf: &mut [Complex<T>],
+                       scratch: &mut [Complex<T>],
+                       fe_k: &mut [Complex<T>]|
+     -> Result<(), String> {
+        let i = imid - 1;
+        let r_eq = imid - 1;
+        let scale = if is_gaussian {
+            weights_scale[i]
+        } else {
+            inv_nlon
+        };
+        if let Some(sl) = contiguous {
+            let base_eq = (k * nlat + r_eq) * nlon;
+            let row_eq = &sl[base_eq..base_eq + nlon];
+            for j in 0..nlon {
+                real_e[j] = row_eq[j] * scale;
+            }
+        } else {
+            for j in 0..nlon {
+                real_e[j] = grid[[k, r_eq, j]] * scale;
+            }
+        }
+        run_r2c(r2c, real_e, cpx_buf, scratch, "realfft r2c failed")?;
+        if has_nyquist {
+            cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
+        }
+        fe_k[i * w_m..(i + 1) * w_m].copy_from_slice(&cpx_buf[m_start..m_end]);
+        Ok(())
+    };
+
+    let init_fft_scratch = || {
+        (
+            vec![T::ZERO; nlon],
+            vec![T::ZERO; nlon],
+            vec![T::complex_zero(); nfreq],
+            vec![T::complex_zero(); scratch_len],
+        )
+    };
+
+    if work_elems >= PAR_WORK_THRESHOLD {
+        if tile >= nthreads || tile >= 8 {
+            fft_even_ki[..tile * imid * w_m]
+                .par_chunks_mut(imid * w_m)
+                .zip(fft_odd_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
+                .enumerate()
+                .try_for_each_init(init_fft_scratch, |st, (tk, (fe_k, fo_k))| {
+                    let k = start + tk;
+                    let (real_e, real_o, cpx_buf, scratch) = st;
+                    for i in 0..imm1 {
+                        fold_row_pair(
+                            k,
+                            i,
+                            real_e,
+                            real_o,
+                            cpx_buf,
+                            scratch,
+                            &mut fe_k[i * w_m..(i + 1) * w_m],
+                            &mut fo_k[i * w_m..(i + 1) * w_m],
+                        )?;
+                    }
+                    if is_odd_nlat {
+                        fold_eq_row(k, real_e, cpx_buf, scratch, fe_k)?;
+                    }
+                    Ok::<(), String>(())
+                })?;
+        } else {
+            for tk in 0..tile {
+                let k = start + tk;
+                let fe_k = &mut fft_even_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+                let fo_k = &mut fft_odd_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+                fe_k[..imm1 * w_m]
+                    .par_chunks_mut(w_m)
+                    .zip(fo_k[..imm1 * w_m].par_chunks_mut(w_m))
+                    .enumerate()
+                    .try_for_each_init(init_fft_scratch, |st, (i, (fe_row, fo_row))| {
+                        let (real_e, real_o, cpx_buf, scratch) = st;
+                        fold_row_pair(k, i, real_e, real_o, cpx_buf, scratch, fe_row, fo_row)
+                    })?;
+                if is_odd_nlat {
+                    let (mut real_e, _, mut cpx_buf, mut scratch) = init_fft_scratch();
+                    fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
+                }
+            }
+        }
+    } else {
+        let (mut real_e, mut real_o, mut cpx_buf, mut scratch) = init_fft_scratch();
+        for tk in 0..tile {
+            let k = start + tk;
+            let fe_k = &mut fft_even_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+            let fo_k = &mut fft_odd_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+            for i in 0..imm1 {
+                fold_row_pair(
+                    k,
+                    i,
+                    &mut real_e,
+                    &mut real_o,
+                    &mut cpx_buf,
+                    &mut scratch,
+                    &mut fe_k[i * w_m..(i + 1) * w_m],
+                    &mut fo_k[i * w_m..(i + 1) * w_m],
+                )?;
+            }
+            if is_odd_nlat {
+                fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fold northern/southern hemisphere rows of a vector batch tile (`start..start+tile`), run real-to-complex
+/// longitude FFTs, and store Fourier modes `m_start..m_end` into `ve_ki`, `vo_ki`, `we_ki`, `wo_ki`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
+    r2c: &dyn realfft::RealToComplex<T>,
+    scratch_len: usize,
+    ugrid: &ndarray::ArrayView3<'_, T>,
+    vgrid: &ndarray::ArrayView3<'_, T>,
+    start: usize,
+    tile: usize,
+    nlat: usize,
+    nlon: usize,
+    imid: usize,
+    imm1: usize,
+    m_start: usize,
+    m_end: usize,
+    south_to_north: bool,
+    is_gaussian: bool,
+    inv_nlon: T,
+    weights_scale: &[T],
+    ve_ki: &mut [Complex<T>],
+    vo_ki: &mut [Complex<T>],
+    we_ki: &mut [Complex<T>],
+    wo_ki: &mut [Complex<T>],
+) -> Result<(), String> {
+    let w_m = m_end - m_start;
+    if tile == 0 || w_m == 0 {
+        return Ok(());
+    }
+    let nfreq = nlon / 2 + 1;
+    let is_odd_nlat = nlat % 2 == 1;
+    let u_contig = ugrid.as_slice();
+    let v_contig = vgrid.as_slice();
+    let nthreads = rayon::current_num_threads().max(1);
+    let work_elems = tile * nlat * nlon;
+
+    let init_vec_fft = || {
+        (
+            vec![T::ZERO; nlon],
+            vec![T::ZERO; nlon],
+            vec![T::ZERO; nlon],
+            vec![T::ZERO; nlon],
+            vec![T::complex_zero(); nfreq],
+            vec![T::complex_zero(); scratch_len],
+        )
+    };
+
+    let fold_vec_pair = |k: usize,
+                         i: usize,
+                         r_ve: &mut [T],
+                         r_vo: &mut [T],
+                         r_we: &mut [T],
+                         r_wo: &mut [T],
+                         cpx_buf: &mut [Complex<T>],
+                         scratch: &mut [Complex<T>],
+                         ve_row: &mut [Complex<T>],
+                         vo_row: &mut [Complex<T>],
+                         we_row: &mut [Complex<T>],
+                         wo_row: &mut [Complex<T>]|
+     -> Result<(), String> {
+        let r_n = if south_to_north { nlat - 1 - i } else { i };
+        let r_s = if south_to_north { i } else { nlat - 1 - i };
+        let scale = if is_gaussian {
+            weights_scale[i]
+        } else {
+            inv_nlon
+        };
+        if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
+            let bu_n = (k * nlat + r_n) * nlon;
+            let bu_s = (k * nlat + r_s) * nlon;
+            let u_n = &usl[bu_n..bu_n + nlon];
+            let u_s = &usl[bu_s..bu_s + nlon];
+            let v_n = &vsl[bu_n..bu_n + nlon];
+            let v_s = &vsl[bu_s..bu_s + nlon];
+            for j in 0..nlon {
+                let vn = -v_n[j];
+                let vs = -v_s[j];
+                let wn = u_n[j];
+                let ws = u_s[j];
+                r_ve[j] = (vn + vs) * scale;
+                r_vo[j] = (vn - vs) * scale;
+                r_we[j] = (wn + ws) * scale;
+                r_wo[j] = (wn - ws) * scale;
+            }
+        } else {
+            for j in 0..nlon {
+                let vn = -vgrid[[k, r_n, j]];
+                let vs = -vgrid[[k, r_s, j]];
+                let wn = ugrid[[k, r_n, j]];
+                let ws = ugrid[[k, r_s, j]];
+                r_ve[j] = (vn + vs) * scale;
+                r_vo[j] = (vn - vs) * scale;
+                r_we[j] = (wn + ws) * scale;
+                r_wo[j] = (wn - ws) * scale;
+            }
+        }
+        run_r2c(r2c, r_ve, cpx_buf, scratch, "r2c ve failed")?;
+        ve_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+
+        run_r2c(r2c, r_vo, cpx_buf, scratch, "r2c vo failed")?;
+        vo_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+
+        run_r2c(r2c, r_we, cpx_buf, scratch, "r2c we failed")?;
+        we_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+
+        run_r2c(r2c, r_wo, cpx_buf, scratch, "r2c wo failed")?;
+        wo_row.copy_from_slice(&cpx_buf[m_start..m_end]);
+        Ok(())
+    };
+
+    let fold_vec_eq = |k: usize,
+                       r_ve: &mut [T],
+                       r_we: &mut [T],
+                       cpx_buf: &mut [Complex<T>],
+                       scratch: &mut [Complex<T>],
+                       ve_k: &mut [Complex<T>],
+                       we_k: &mut [Complex<T>]|
+     -> Result<(), String> {
+        let i = imid - 1;
+        let scale = if is_gaussian {
+            weights_scale[i]
+        } else {
+            inv_nlon
+        };
+        if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
+            let b = (k * nlat + i) * nlon;
+            let u_eq = &usl[b..b + nlon];
+            let v_eq = &vsl[b..b + nlon];
+            for j in 0..nlon {
+                r_ve[j] = -v_eq[j] * scale;
+                r_we[j] = u_eq[j] * scale;
+            }
+        } else {
+            for j in 0..nlon {
+                r_ve[j] = -vgrid[[k, i, j]] * scale;
+                r_we[j] = ugrid[[k, i, j]] * scale;
+            }
+        }
+        run_r2c(r2c, r_ve, cpx_buf, scratch, "r2c ve eq failed")?;
+        ve_k[i * w_m..(i + 1) * w_m].copy_from_slice(&cpx_buf[m_start..m_end]);
+
+        run_r2c(r2c, r_we, cpx_buf, scratch, "r2c we eq failed")?;
+        we_k[i * w_m..(i + 1) * w_m].copy_from_slice(&cpx_buf[m_start..m_end]);
+        Ok(())
+    };
+
+    if work_elems >= PAR_WORK_THRESHOLD {
+        if tile >= nthreads || tile >= 8 {
+            ve_ki[..tile * imid * w_m]
+                .par_chunks_mut(imid * w_m)
+                .zip(vo_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
+                .zip(we_ki[..tile * imid * w_m].par_chunks_mut(imid * w_m))
+                .zip(wo_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
+                .enumerate()
+                .try_for_each_init(init_vec_fft, |st, (tk, (((ve_k, vo_k), we_k), wo_k))| {
+                    let k = start + tk;
+                    let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
+                    for i in 0..imm1 {
+                        fold_vec_pair(
+                            k,
+                            i,
+                            r_ve,
+                            r_vo,
+                            r_we,
+                            r_wo,
+                            cpx_buf,
+                            scratch,
+                            &mut ve_k[i * w_m..(i + 1) * w_m],
+                            &mut vo_k[i * w_m..(i + 1) * w_m],
+                            &mut we_k[i * w_m..(i + 1) * w_m],
+                            &mut wo_k[i * w_m..(i + 1) * w_m],
+                        )?;
+                    }
+                    if is_odd_nlat {
+                        fold_vec_eq(k, r_ve, r_we, cpx_buf, scratch, ve_k, we_k)?;
+                    }
+                    Ok::<(), String>(())
+                })?;
+        } else {
+            for tk in 0..tile {
+                let k = start + tk;
+                let ve_k = &mut ve_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+                let vo_k = &mut vo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+                let we_k = &mut we_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+                let wo_k = &mut wo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+                ve_k[..imm1 * w_m]
+                    .par_chunks_mut(w_m)
+                    .zip(vo_k[..imm1 * w_m].par_chunks_mut(w_m))
+                    .zip(we_k[..imm1 * w_m].par_chunks_mut(w_m))
+                    .zip(wo_k[..imm1 * w_m].par_chunks_mut(w_m))
+                    .enumerate()
+                    .try_for_each_init(init_vec_fft, |st, (i, (((ve_r, vo_r), we_r), wo_r))| {
+                        let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
+                        fold_vec_pair(
+                            k, i, r_ve, r_vo, r_we, r_wo, cpx_buf, scratch, ve_r, vo_r, we_r, wo_r,
+                        )
+                    })?;
+                if is_odd_nlat {
+                    let (mut r_ve, _, mut r_we, _, mut cpx_buf, mut scratch) = init_vec_fft();
+                    fold_vec_eq(
+                        k,
+                        &mut r_ve,
+                        &mut r_we,
+                        &mut cpx_buf,
+                        &mut scratch,
+                        ve_k,
+                        we_k,
+                    )?;
+                }
+            }
+        }
+    } else {
+        let (mut r_ve, mut r_vo, mut r_we, mut r_wo, mut cpx_buf, mut scratch) = init_vec_fft();
+        for tk in 0..tile {
+            let k = start + tk;
+            let ve_k = &mut ve_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+            let vo_k = &mut vo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+            let we_k = &mut we_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
+            let wo_k = &mut wo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
+            for i in 0..imm1 {
+                fold_vec_pair(
+                    k,
+                    i,
+                    &mut r_ve,
+                    &mut r_vo,
+                    &mut r_we,
+                    &mut r_wo,
+                    &mut cpx_buf,
+                    &mut scratch,
+                    &mut ve_k[i * w_m..(i + 1) * w_m],
+                    &mut vo_k[i * w_m..(i + 1) * w_m],
+                    &mut we_k[i * w_m..(i + 1) * w_m],
+                    &mut wo_k[i * w_m..(i + 1) * w_m],
+                )?;
+            }
+            if is_odd_nlat {
+                fold_vec_eq(
+                    k,
+                    &mut r_ve,
+                    &mut r_we,
+                    &mut cpx_buf,
+                    &mut scratch,
+                    ve_k,
+                    we_k,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Number of fields to process per tile so that scratch memory stays within `MAX_SCRATCH_BYTES`.
 ///
 /// - `per_field_bytes`: estimated scratch bytes needed per field.
@@ -496,7 +941,7 @@ impl FullGridEngine {
     ///
     /// No direct Fortran counterpart; stands in for `hrffti`/`whrfft` workspace initialization.
     #[inline]
-    fn fft<T: TypedTables>(&self) -> &FftCache<T> {
+    pub(crate) fn fft<T: TypedTables>(&self) -> &FftCache<T> {
         T::get_fft(self)
     }
 
@@ -566,6 +1011,9 @@ impl FullGridEngine {
         out_spec[..nt * nmdim].fill(T::complex_zero());
 
         let tables = self.tables::<T>()?;
+        if self.is_computed() && self.gridtype == GridType::Regular {
+            return self.grdtospec_regular_computed(tables, grid, out_spec, ntrunc, south_to_north);
+        }
         let imid = tables.imid;
         let imm1 = tables.imm1;
         // mmax = min0(nlat, nlon/2+1) (shaec1), here also limited to ntrunc+1 zonal wavenumbers.
@@ -573,8 +1021,6 @@ impl FullGridEngine {
         let nlat = self.nlat;
         let nlon = self.nlon;
         let nfreq = nlon / 2 + 1;
-        // modl = mod(nlat,2): for odd nlat the equator is grid row imid = (nlat+1)/2 and has no mirror row; imm1 = imid-1 (imm1 = imid for even nlat).
-        let is_odd_nlat = nlat % 2 == 1;
         // For even nlon the m = nlon/2 Fourier term is the Nyquist term; Fortran halves it: ge(i,nlon,k) = .5*ge(i,nlon,k) (loop 36), and then uses only the cosine coefficient a (mdo = mmax-1 rule).
         let has_nyquist = nlon % 2 == 0 && (nlon / 2) < mmax;
         // Fortran scales the folded rows by tsn = 2/nlon (fsn = 4/nlon for hemispheric input); using 1/nlon yields the 0.5 * (a + i b) normalization of twodtooned.f.
@@ -590,8 +1036,6 @@ impl FullGridEngine {
         let r2c = &fft_pair.r2c;
         let scratch_len = r2c.get_scratch_len();
 
-        let contiguous = grid.as_slice();
-        let nthreads = rayon::current_num_threads().max(1);
         let max_cols = 2 * max_tile;
         let max_fe_stride = padded_stride(imid * max_cols);
         let max_fo_stride = padded_stride(imm1 * max_cols);
@@ -616,170 +1060,29 @@ impl FullGridEngine {
             let cols = 2 * tile;
             let fe_m_stride = padded_stride(imid * cols);
             let fo_m_stride = padded_stride(imm1 * cols);
-            let work_elems = tile * nlat * nlon;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            let fold_row_pair = |k: usize,
-                                 i: usize,
-                                 real_e: &mut [T],
-                                 real_o: &mut [T],
-                                 cpx_buf: &mut [Complex<T>],
-                                 scratch: &mut [Complex<T>],
-                                 fe_row: &mut [Complex<T>],
-                                 fo_row: &mut [Complex<T>]|
-             -> Result<(), String> {
-                let r_n = if south_to_north { nlat - 1 - i } else { i };
-                let r_s = if south_to_north { i } else { nlat - 1 - i };
-                let scale = if is_gaussian {
-                    weights_scale[i]
-                } else {
-                    inv_nlon
-                };
-                if let Some(sl) = contiguous {
-                    let base_n = (k * nlat + r_n) * nlon;
-                    let base_s = (k * nlat + r_s) * nlon;
-                    let row_n = &sl[base_n..base_n + nlon];
-                    let row_s = &sl[base_s..base_s + nlon];
-                    for j in 0..nlon {
-                        let vn = row_n[j];
-                        let vs = row_s[j];
-                        real_e[j] = (vn + vs) * scale;
-                        real_o[j] = (vn - vs) * scale;
-                    }
-                } else {
-                    for j in 0..nlon {
-                        let vn = grid[[k, r_n, j]];
-                        let vs = grid[[k, r_s, j]];
-                        real_e[j] = (vn + vs) * scale;
-                        real_o[j] = (vn - vs) * scale;
-                    }
-                }
-                run_r2c(r2c.as_ref(), real_e, cpx_buf, scratch, "realfft r2c failed")?;
-                if has_nyquist {
-                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                }
-                fe_row.copy_from_slice(&cpx_buf[..mmax]);
-
-                run_r2c(r2c.as_ref(), real_o, cpx_buf, scratch, "realfft r2c failed")?;
-                if has_nyquist {
-                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                }
-                fo_row.copy_from_slice(&cpx_buf[..mmax]);
-                Ok(())
-            };
-
-            let fold_eq_row = |k: usize,
-                               real_e: &mut [T],
-                               cpx_buf: &mut [Complex<T>],
-                               scratch: &mut [Complex<T>],
-                               fe_k: &mut [Complex<T>]|
-             -> Result<(), String> {
-                let i = imid - 1;
-                let r_eq = imid - 1;
-                let scale = if is_gaussian {
-                    weights_scale[i]
-                } else {
-                    inv_nlon
-                };
-                if let Some(sl) = contiguous {
-                    let base_eq = (k * nlat + r_eq) * nlon;
-                    let row_eq = &sl[base_eq..base_eq + nlon];
-                    for j in 0..nlon {
-                        real_e[j] = row_eq[j] * scale;
-                    }
-                } else {
-                    for j in 0..nlon {
-                        real_e[j] = grid[[k, r_eq, j]] * scale;
-                    }
-                }
-                run_r2c(r2c.as_ref(), real_e, cpx_buf, scratch, "realfft r2c failed")?;
-                if has_nyquist {
-                    cpx_buf[nlon / 2] = Complex::new(cpx_buf[nlon / 2].re * T::HALF, T::ZERO);
-                }
-                fe_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-                Ok(())
-            };
-
-            let init_fft_scratch = || {
-                (
-                    vec![T::ZERO; nlon],
-                    vec![T::ZERO; nlon],
-                    vec![T::complex_zero(); nfreq],
-                    vec![T::complex_zero(); scratch_len],
-                )
-            };
-
             // Step 1: Fold N/S + r2c along lon
-            if work_elems >= PAR_WORK_THRESHOLD {
-                if tile >= nthreads || tile >= 8 {
-                    fft_even_ki[..tile * imid * mmax]
-                        .par_chunks_mut(imid * mmax)
-                        .zip(fft_odd_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                        .enumerate()
-                        .try_for_each_init(init_fft_scratch, |st, (tk, (fe_k, fo_k))| {
-                            let k = start + tk;
-                            let (real_e, real_o, cpx_buf, scratch) = st;
-                            for i in 0..imm1 {
-                                fold_row_pair(
-                                    k,
-                                    i,
-                                    real_e,
-                                    real_o,
-                                    cpx_buf,
-                                    scratch,
-                                    &mut fe_k[i * mmax..(i + 1) * mmax],
-                                    &mut fo_k[i * mmax..(i + 1) * mmax],
-                                )?;
-                            }
-                            if is_odd_nlat {
-                                fold_eq_row(k, real_e, cpx_buf, scratch, fe_k)?;
-                            }
-                            Ok::<(), String>(())
-                        })?;
-                } else {
-                    for tk in 0..tile {
-                        let k = start + tk;
-                        let fe_k = &mut fft_even_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                        let fo_k = &mut fft_odd_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                        fe_k[..imm1 * mmax]
-                            .par_chunks_mut(mmax)
-                            .zip(fo_k[..imm1 * mmax].par_chunks_mut(mmax))
-                            .enumerate()
-                            .try_for_each_init(init_fft_scratch, |st, (i, (fe_row, fo_row))| {
-                                let (real_e, real_o, cpx_buf, scratch) = st;
-                                fold_row_pair(
-                                    k, i, real_e, real_o, cpx_buf, scratch, fe_row, fo_row,
-                                )
-                            })?;
-                        if is_odd_nlat {
-                            let (mut real_e, _, mut cpx_buf, mut scratch) = init_fft_scratch();
-                            fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
-                        }
-                    }
-                }
-            } else {
-                let (mut real_e, mut real_o, mut cpx_buf, mut scratch) = init_fft_scratch();
-                for tk in 0..tile {
-                    let k = start + tk;
-                    let fe_k = &mut fft_even_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                    let fo_k = &mut fft_odd_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                    for i in 0..imm1 {
-                        fold_row_pair(
-                            k,
-                            i,
-                            &mut real_e,
-                            &mut real_o,
-                            &mut cpx_buf,
-                            &mut scratch,
-                            &mut fe_k[i * mmax..(i + 1) * mmax],
-                            &mut fo_k[i * mmax..(i + 1) * mmax],
-                        )?;
-                    }
-                    if is_odd_nlat {
-                        fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
-                    }
-                }
-            }
+            fold_fft_scalar_tile(
+                r2c.as_ref(),
+                scratch_len,
+                grid,
+                start,
+                tile,
+                nlat,
+                nlon,
+                imid,
+                imm1,
+                0,
+                mmax,
+                has_nyquist,
+                south_to_north,
+                is_gaussian,
+                inv_nlon,
+                weights_scale,
+                &mut fft_even_ki,
+                &mut fft_odd_ki,
+            )?;
 
             // Step 2: Cache-line-friendly strip pack (strips of 8 m's) into f_even / f_odd
             let pack_strip = |(strip_idx, (fe_strip, fo_strip)): (usize, (&mut [T], &mut [T]))| {
@@ -1423,6 +1726,18 @@ impl FullGridEngine {
         }
 
         let tables = self.tables::<T>()?;
+        if self.is_computed() && self.gridtype == GridType::Regular {
+            return self.getvrtdivspec_regular_computed(
+                tables,
+                ugrid,
+                vgrid,
+                out_vrt,
+                out_div,
+                ntrunc,
+                south_to_north,
+                mode,
+            );
+        }
         let imid = tables.imid;
         let imm1 = tables.imm1;
         // mmax = min0(nlat, (nlon+1)/2) for vectors (vhaec1), here also limited to ntrunc+1.
@@ -1430,7 +1745,6 @@ impl FullGridEngine {
         let nlat = self.nlat;
         let nlon = self.nlon;
         let nfreq = nlon / 2 + 1;
-        let is_odd_nlat = nlat % 2 == 1;
         // The 0.5 scale of twodtooned_vrtdiv.f (scale = 0.5) is absorbed by folding with 1/nlon instead of the Fortran tsn = 2/nlon.
         // For Gaussian grids, fold the northern-hemisphere quadrature weight directly into the row scale.
         let is_gaussian = self.gridtype == GridType::Gaussian;
@@ -1452,10 +1766,6 @@ impl FullGridEngine {
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let r2c = &fft_pair.r2c;
         let scratch_len = r2c.get_scratch_len();
-
-        let u_contig = ugrid.as_slice();
-        let v_contig = vgrid.as_slice();
-        let nthreads = rayon::current_num_threads().max(1);
 
         // Store FFT outputs for ve, vo, we, wo in (tk, i, m)
         let mut ve_ki = vec![T::complex_zero(); max_tile * imid * mmax];
@@ -1496,233 +1806,31 @@ impl FullGridEngine {
             let cols = col_mult * tile;
             let imm1_stride = padded_stride(imm1 * cols);
             let imid_stride = padded_stride(imid * cols);
-            let work_elems = tile * nlat * nlon;
             let par_m = mmax * imid * cols >= PAR_WORK_THRESHOLD;
 
-            let init_vec_fft = || {
-                (
-                    vec![T::ZERO; nlon],
-                    vec![T::ZERO; nlon],
-                    vec![T::ZERO; nlon],
-                    vec![T::ZERO; nlon],
-                    vec![T::complex_zero(); nfreq],
-                    vec![T::complex_zero(); scratch_len],
-                )
-            };
-
-            let fold_vec_pair = |k: usize,
-                                 i: usize,
-                                 r_ve: &mut [T],
-                                 r_vo: &mut [T],
-                                 r_we: &mut [T],
-                                 r_wo: &mut [T],
-                                 cpx_buf: &mut [Complex<T>],
-                                 scratch: &mut [Complex<T>],
-                                 ve_row: &mut [Complex<T>],
-                                 vo_row: &mut [Complex<T>],
-                                 we_row: &mut [Complex<T>],
-                                 wo_row: &mut [Complex<T>]|
-             -> Result<(), String> {
-                let r_n = if south_to_north { nlat - 1 - i } else { i };
-                let r_s = if south_to_north { i } else { nlat - 1 - i };
-                let scale = if is_gaussian {
-                    weights_scale[i]
-                } else {
-                    inv_nlon
-                };
-                if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                    let bu_n = (k * nlat + r_n) * nlon;
-                    let bu_s = (k * nlat + r_s) * nlon;
-                    let u_n = &usl[bu_n..bu_n + nlon];
-                    let u_s = &usl[bu_s..bu_s + nlon];
-                    let v_n = &vsl[bu_n..bu_n + nlon];
-                    let v_s = &vsl[bu_s..bu_s + nlon];
-                    for j in 0..nlon {
-                        let vn = -v_n[j];
-                        let vs = -v_s[j];
-                        let wn = u_n[j];
-                        let ws = u_s[j];
-                        r_ve[j] = (vn + vs) * scale;
-                        r_vo[j] = (vn - vs) * scale;
-                        r_we[j] = (wn + ws) * scale;
-                        r_wo[j] = (wn - ws) * scale;
-                    }
-                } else {
-                    for j in 0..nlon {
-                        let vn = -vgrid[[k, r_n, j]];
-                        let vs = -vgrid[[k, r_s, j]];
-                        let wn = ugrid[[k, r_n, j]];
-                        let ws = ugrid[[k, r_s, j]];
-                        r_ve[j] = (vn + vs) * scale;
-                        r_vo[j] = (vn - vs) * scale;
-                        r_we[j] = (wn + ws) * scale;
-                        r_wo[j] = (wn - ws) * scale;
-                    }
-                }
-                run_r2c(r2c.as_ref(), r_ve, cpx_buf, scratch, "r2c ve failed")?;
-                ve_row.copy_from_slice(&cpx_buf[..mmax]);
-
-                run_r2c(r2c.as_ref(), r_vo, cpx_buf, scratch, "r2c vo failed")?;
-                vo_row.copy_from_slice(&cpx_buf[..mmax]);
-
-                run_r2c(r2c.as_ref(), r_we, cpx_buf, scratch, "r2c we failed")?;
-                we_row.copy_from_slice(&cpx_buf[..mmax]);
-
-                run_r2c(r2c.as_ref(), r_wo, cpx_buf, scratch, "r2c wo failed")?;
-                wo_row.copy_from_slice(&cpx_buf[..mmax]);
-                Ok(())
-            };
-
-            let fold_vec_eq = |k: usize,
-                               r_ve: &mut [T],
-                               r_we: &mut [T],
-                               cpx_buf: &mut [Complex<T>],
-                               scratch: &mut [Complex<T>],
-                               ve_k: &mut [Complex<T>],
-                               we_k: &mut [Complex<T>]|
-             -> Result<(), String> {
-                let i = imid - 1;
-                let scale = if is_gaussian {
-                    weights_scale[i]
-                } else {
-                    inv_nlon
-                };
-                if let (Some(usl), Some(vsl)) = (u_contig, v_contig) {
-                    let b = (k * nlat + i) * nlon;
-                    let u_eq = &usl[b..b + nlon];
-                    let v_eq = &vsl[b..b + nlon];
-                    for j in 0..nlon {
-                        r_ve[j] = -v_eq[j] * scale;
-                        r_we[j] = u_eq[j] * scale;
-                    }
-                } else {
-                    for j in 0..nlon {
-                        r_ve[j] = -vgrid[[k, i, j]] * scale;
-                        r_we[j] = ugrid[[k, i, j]] * scale;
-                    }
-                }
-                run_r2c(r2c.as_ref(), r_ve, cpx_buf, scratch, "r2c ve eq failed")?;
-                ve_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-
-                run_r2c(r2c.as_ref(), r_we, cpx_buf, scratch, "r2c we eq failed")?;
-                we_k[i * mmax..(i + 1) * mmax].copy_from_slice(&cpx_buf[..mmax]);
-                Ok(())
-            };
-
             // Step 1: fold (v = -v_geo, w = +u_geo) and run r2c
-            if work_elems >= PAR_WORK_THRESHOLD {
-                if tile >= nthreads || tile >= 8 {
-                    ve_ki[..tile * imid * mmax]
-                        .par_chunks_mut(imid * mmax)
-                        .zip(vo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                        .zip(we_ki[..tile * imid * mmax].par_chunks_mut(imid * mmax))
-                        .zip(wo_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                        .enumerate()
-                        .try_for_each_init(
-                            init_vec_fft,
-                            |st, (tk, (((ve_k, vo_k), we_k), wo_k))| {
-                                let k = start + tk;
-                                let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
-                                for i in 0..imm1 {
-                                    fold_vec_pair(
-                                        k,
-                                        i,
-                                        r_ve,
-                                        r_vo,
-                                        r_we,
-                                        r_wo,
-                                        cpx_buf,
-                                        scratch,
-                                        &mut ve_k[i * mmax..(i + 1) * mmax],
-                                        &mut vo_k[i * mmax..(i + 1) * mmax],
-                                        &mut we_k[i * mmax..(i + 1) * mmax],
-                                        &mut wo_k[i * mmax..(i + 1) * mmax],
-                                    )?;
-                                }
-                                if is_odd_nlat {
-                                    fold_vec_eq(k, r_ve, r_we, cpx_buf, scratch, ve_k, we_k)?;
-                                }
-                                Ok::<(), String>(())
-                            },
-                        )?;
-                } else {
-                    for tk in 0..tile {
-                        let k = start + tk;
-                        let fe_k_unused = ();
-                        let _ = fe_k_unused;
-                        let ve_k = &mut ve_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                        let vo_k = &mut vo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                        let we_k = &mut we_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                        let wo_k = &mut wo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                        ve_k[..imm1 * mmax]
-                            .par_chunks_mut(mmax)
-                            .zip(vo_k[..imm1 * mmax].par_chunks_mut(mmax))
-                            .zip(we_k[..imm1 * mmax].par_chunks_mut(mmax))
-                            .zip(wo_k[..imm1 * mmax].par_chunks_mut(mmax))
-                            .enumerate()
-                            .try_for_each_init(
-                                init_vec_fft,
-                                |st, (i, (((ve_r, vo_r), we_r), wo_r))| {
-                                    let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
-                                    fold_vec_pair(
-                                        k, i, r_ve, r_vo, r_we, r_wo, cpx_buf, scratch, ve_r, vo_r,
-                                        we_r, wo_r,
-                                    )
-                                },
-                            )?;
-                        if is_odd_nlat {
-                            let (mut r_ve, _, mut r_we, _, mut cpx_buf, mut scratch) =
-                                init_vec_fft();
-                            fold_vec_eq(
-                                k,
-                                &mut r_ve,
-                                &mut r_we,
-                                &mut cpx_buf,
-                                &mut scratch,
-                                ve_k,
-                                we_k,
-                            )?;
-                        }
-                    }
-                }
-            } else {
-                let (mut r_ve, mut r_vo, mut r_we, mut r_wo, mut cpx_buf, mut scratch) =
-                    init_vec_fft();
-                for tk in 0..tile {
-                    let k = start + tk;
-                    let ve_k = &mut ve_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                    let vo_k = &mut vo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                    let we_k = &mut we_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
-                    let wo_k = &mut wo_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                    for i in 0..imm1 {
-                        fold_vec_pair(
-                            k,
-                            i,
-                            &mut r_ve,
-                            &mut r_vo,
-                            &mut r_we,
-                            &mut r_wo,
-                            &mut cpx_buf,
-                            &mut scratch,
-                            &mut ve_k[i * mmax..(i + 1) * mmax],
-                            &mut vo_k[i * mmax..(i + 1) * mmax],
-                            &mut we_k[i * mmax..(i + 1) * mmax],
-                            &mut wo_k[i * mmax..(i + 1) * mmax],
-                        )?;
-                    }
-                    if is_odd_nlat {
-                        fold_vec_eq(
-                            k,
-                            &mut r_ve,
-                            &mut r_we,
-                            &mut cpx_buf,
-                            &mut scratch,
-                            ve_k,
-                            we_k,
-                        )?;
-                    }
-                }
-            }
+            fold_fft_vector_tile(
+                r2c.as_ref(),
+                scratch_len,
+                ugrid,
+                vgrid,
+                start,
+                tile,
+                nlat,
+                nlon,
+                imid,
+                imm1,
+                0,
+                mmax,
+                south_to_north,
+                is_gaussian,
+                inv_nlon,
+                weights_scale,
+                &mut ve_ki,
+                &mut vo_ki,
+                &mut we_ki,
+                &mut wo_ki,
+            )?;
 
             // Step 2: Pack RHS matrices per 8-wavenumber strip (cache-line-friendly reads from *_ki)
             let pack_vec_strip = |(strip_idx, (((zve_s, zwe_s), zvo_s), zwo_s)): (
