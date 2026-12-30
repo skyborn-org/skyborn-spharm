@@ -71,6 +71,9 @@ use faer::Accum;
 use num_complex::Complex;
 use numpy::ndarray;
 use rayon::prelude::*;
+use spharm_math::alloc::{
+    try_vec_filled, try_vec_with_capacity, MAX_GAUSSIAN_NLAT, MAX_REDUCED_NPOINTS,
+};
 use spharm_math::ReducedRowBasis;
 
 use crate::engine::{
@@ -180,33 +183,57 @@ impl ReducedEngine {
         // Ring-pair bookkeeping, as in the Fortran `pair_count = nlat / 2` and the loop that clears
         // `symmetric_pl` when `pl(j) /= pl(nlat - j + 1)`.
         let nlat = pl.len();
+        if nlat > MAX_GAUSSIAN_NLAT {
+            return Err(format!(
+                "pl must contain at most {MAX_GAUSSIAN_NLAT} rows, got {nlat}"
+            ));
+        }
+        let offsets_cap = nlat
+            .checked_add(1)
+            .ok_or_else(|| format!("pl length is too large: {nlat}"))?;
         let pair_count = nlat / 2;
         let symmetric_pl = (0..pair_count).all(|j| pl[j] == pl[nlat - 1 - j]);
         let is_nh_monotonic = (1..pair_count).all(|j| pl[j] >= pl[j - 1]);
 
         // Packed-buffer offsets, same values as the Fortran `offsets(1) = 0; offsets(j + 1) = total`.
-        let mut offsets = Vec::with_capacity(nlat + 1);
+        let mut offsets = try_vec_with_capacity(offsets_cap)?;
         offsets.push(0);
         let mut total = 0usize;
         for &p in &pl {
-            total += p;
+            total = total
+                .checked_add(p)
+                .ok_or_else(|| "sum(pl) overflowed usize".to_string())?;
+            if total > MAX_REDUCED_NPOINTS {
+                return Err(format!(
+                    "sum(pl) exceeds maximum supported reduced grid size ({MAX_REDUCED_NPOINTS})"
+                ));
+            }
             offsets.push(total);
         }
 
         // Offsets for a south-to-north packed buffer (rings visited in reverse order).
         // No direct Fortran counterpart.
-        let mut s2n_offsets = Vec::with_capacity(nlat + 1);
+        let mut s2n_offsets = try_vec_with_capacity(offsets_cap)?;
         s2n_offsets.push(0);
         let mut s2n_total = 0usize;
         for &p in pl.iter().rev() {
-            s2n_total += p;
+            s2n_total = s2n_total
+                .checked_add(p)
+                .ok_or_else(|| "sum(pl) overflowed usize".to_string())?;
+            if s2n_total > MAX_REDUCED_NPOINTS {
+                return Err(format!(
+                    "sum(pl) exceeds maximum supported reduced grid size ({MAX_REDUCED_NPOINTS})"
+                ));
+            }
             s2n_offsets.push(s2n_total);
         }
 
         let first_pair_full = if symmetric_pl && is_nh_monotonic {
-            let mut fp = Vec::with_capacity(nlat);
+            let mut fp = try_vec_with_capacity(nlat)?;
             for m in 0..nlat {
-                let twom = 2 * m;
+                let twom = m
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("nlat is too large: {nlat}"))?;
                 let mut j = 0usize;
                 while j < pair_count && twom > pl[j] {
                     j += 1;
@@ -215,7 +242,7 @@ impl ReducedEngine {
             }
             fp
         } else {
-            vec![0; nlat]
+            try_vec_filled(0, nlat)?
         };
 
         Ok(Self {
@@ -3469,5 +3496,26 @@ mod tests {
             assert!((vrt[[0, i]] - vrt_b[i]).norm() < 1e-12);
             assert!((div[[0, i]] - div_b[i]).norm() < 1e-12);
         }
+    }
+
+    #[test]
+    fn test_reduced_engine_new_rejects_pl_overflow_and_oversized_grids() {
+        let overflow_pl = vec![4, usize::MAX, 4];
+        let err = ReducedEngine::new(overflow_pl, 6.3712e6, "computed".to_string())
+            .err()
+            .expect("expected overflow error");
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+
+        let large_pl = vec![1usize << 62; 4];
+        let err = ReducedEngine::new(large_pl, 6.3712e6, "computed".to_string())
+            .err()
+            .expect("expected oversized grid error");
+        assert!(err.contains("exceeds maximum"), "unexpected error: {err}");
+
+        let oversized_pl = vec![MAX_REDUCED_NPOINTS / 2; 3];
+        let err = ReducedEngine::new(oversized_pl, 6.3712e6, "computed".to_string())
+            .err()
+            .expect("expected oversized grid error");
+        assert!(err.contains("exceeds maximum"), "unexpected error: {err}");
     }
 }

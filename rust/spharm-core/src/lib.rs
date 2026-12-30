@@ -33,7 +33,7 @@ use numpy::{
     Complex32, Complex64, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use spharm_math::GridType;
 
@@ -92,9 +92,14 @@ fn slice_c64_mut<'a>(arr: &'a mut [Complex64]) -> &'a mut [Complex<f64>] {
     unsafe { std::slice::from_raw_parts_mut(arr.as_mut_ptr() as *mut Complex<f64>, arr.len()) }
 }
 
-/// Convert an engine error message into a Python `ValueError`. Replaces the Fortran `ierror` return code.
+/// Convert an engine error message into a Python `MemoryError` (for allocation failures) or
+/// `ValueError` (for invalid parameters). Replaces the Fortran `ierror` return code.
 fn to_py_err(msg: String) -> PyErr {
-    PyValueError::new_err(msg)
+    if spharm_math::alloc::is_alloc_error(&msg) {
+        PyMemoryError::new_err(msg)
+    } else {
+        PyValueError::new_err(msg)
+    }
 }
 
 /// Check that the sphere radius is positive and finite; otherwise raise `ValueError`.
