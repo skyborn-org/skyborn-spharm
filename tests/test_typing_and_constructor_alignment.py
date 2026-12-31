@@ -12,11 +12,11 @@ import skybornspharm
 from skybornspharm import (
     ReducedGaussianSpharmt,
     ReducedGaussianTransform,
-    SpherepackError,
     Spharmt,
+    SpherepackError,
     ValidationError,
+    spherical_harmonics,
 )
-from skybornspharm import spherical_harmonics
 
 
 def test_typing_metadata_files_present() -> None:

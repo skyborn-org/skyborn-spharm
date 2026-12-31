@@ -203,11 +203,7 @@ def sample_regression_data():
 
     data = np.zeros((n_time, n_lat, n_lon))
     for i in range(n_time):
-        data[i] = (
-            slope_field * predictor[i]
-            + intercept_field
-            + np.random.randn(n_lat, n_lon) * 0.1
-        )
+        data[i] = slope_field * predictor[i] + intercept_field + np.random.randn(n_lat, n_lon) * 0.1
 
     return data, predictor
 
@@ -224,16 +220,10 @@ def setup_matplotlib():
 # pytest markers
 def pytest_configure(config):
     """Configure custom pytest markers."""
-    config.addinivalue_line(
-        "markers", "mpl_image_compare: marks tests as matplotlib image comparison tests"
-    )
-    config.addinivalue_line(
-        "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
-    )
+    config.addinivalue_line("markers", "mpl_image_compare: marks tests as matplotlib image comparison tests")
+    config.addinivalue_line("markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')")
     config.addinivalue_line("markers", "integration: marks tests as integration tests")
-    config.addinivalue_line(
-        "markers", "requires_data: marks tests that require external data files"
-    )
+    config.addinivalue_line("markers", "requires_data: marks tests that require external data files")
 
 
 # Skip tests based on available dependencies

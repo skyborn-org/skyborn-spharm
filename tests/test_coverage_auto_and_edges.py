@@ -15,15 +15,16 @@ from skybornspharm import (
     GridFillPlan,
     ReducedGaussianSpharmt,
     ReducedGaussianTransform,
-    SpherepackError,
-    SpharmTransform,
     Spharmt,
+    SpharmTransform,
+    SpherepackError,
     ValidationError,
     gaussian_lats_wts,
     gridfill,
     gridfill_vector,
     regrid,
 )
+
 gf_mod = importlib.import_module("skybornspharm.gridfill")
 rg_mod = importlib.import_module("skybornspharm.reduced_gaussian")
 sh_mod = importlib.import_module("skybornspharm.spherical_harmonics")
@@ -92,11 +93,15 @@ class TestAutoSelectionAndMissingPolicy:
         geom_reg = gf_mod._resolve_grid_geometry(
             gridtype="regular", nlat=16, nlon=32, lat=None, pl=None, lat_order="auto"
         )
-        assert gf_mod._resolve_auto_method(
-            np.isnan(f2), np.isnan(f2),
-            geom_reg,
-            for_transform=True,
-        ) == "blend"
+        assert (
+            gf_mod._resolve_auto_method(
+                np.isnan(f2),
+                np.isnan(f2),
+                geom_reg,
+                for_transform=True,
+            )
+            == "blend"
+        )
 
         with pytest.raises(ValidationError, match="masked or non-finite"):
             tx.grdtospec(f2)
@@ -110,9 +115,7 @@ class TestAutoSelectionAndMissingPolicy:
         u, v = _make_smooth_wind(16, 32)
         u[6:12, 8:14] = np.nan
         v[6:12, 8:14] = np.nan
-        uf, vf, info = gridfill_vector(
-            u, v, method="auto", gridtype="regular", return_info=True
-        )
+        uf, vf, info = gridfill_vector(u, v, method="auto", gridtype="regular", return_info=True)
         assert info.method == "blend"
         assert np.isfinite(uf).all() and np.isfinite(vf).all()
 
@@ -244,7 +247,10 @@ class TestAutoSelectionAndMissingPolicy:
 
         # Explicitly overriding method inside gridfill_kwargs uses explicit method branch
         tx_poisson = Spharmt(
-            20, 10, gridtype="regular", missing_policy="fill",
+            20,
+            10,
+            gridtype="regular",
+            missing_policy="fill",
             gridfill_kwargs={"method": "poisson"},
         )
         assert np.isfinite(tx_poisson.grdtospec(f_nan)).all()
@@ -398,36 +404,79 @@ class TestGridfillEdgeCasesAndCoverage:
         with pytest.raises(ValidationError, match="gridtype must be"):
             gf_mod._resolve_grid_geometry(gridtype=123, nlat=8, nlon=16, lat=None, pl=None, lat_order="auto")  # type: ignore[arg-type]
         with pytest.raises(ValidationError, match="gridtype must be"):
-            gf_mod._resolve_grid_geometry(gridtype="curvilinear", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="curvilinear", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto"
+            )
         with pytest.raises(ValidationError, match="pl must be provided"):
-            gf_mod._resolve_grid_geometry(gridtype="reduced_gaussian", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="reduced_gaussian", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto"
+            )
         pl_ok = np.array([8, 12, 12, 8], dtype=np.int32)
         with pytest.raises(ValidationError, match="does not match nlat"):
-            gf_mod._resolve_grid_geometry(gridtype="reduced_gaussian", nlat=6, nlon=None, lat=None, pl=pl_ok, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="reduced_gaussian", nlat=6, nlon=None, lat=None, pl=pl_ok, lat_order="auto"
+            )
         with pytest.raises(ValidationError, match="when pl is provided"):
-            gf_mod._resolve_grid_geometry(gridtype="curvilinear", nlat=4, nlon=None, lat=None, pl=pl_ok, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="curvilinear", nlat=4, nlon=None, lat=None, pl=pl_ok, lat_order="auto"
+            )
         with pytest.raises(ValidationError, match="nlat must be >="):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=2, nlon=16, lat=None, pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular", nlat=2, nlon=16, lat=None, pl=None, lat_order="auto"
+            )
         with pytest.raises(ValidationError, match="nlon must be >="):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=8, nlon=2, lat=None, pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular", nlat=8, nlon=2, lat=None, pl=None, lat_order="auto"
+            )
 
         lat_s2n = np.linspace(-80.0, 80.0, 6)
         with pytest.raises(ValidationError, match="rank 1"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=np.zeros((6, 1)), pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular", nlat=6, nlon=12, lat=np.zeros((6, 1)), pl=None, lat_order="auto"
+            )
         with pytest.raises(ValidationError, match="finite"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=np.array([np.nan, 1, 2, 3, 4, 5]), pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular",
+                nlat=6,
+                nlon=12,
+                lat=np.array([np.nan, 1, 2, 3, 4, 5]),
+                pl=None,
+                lat_order="auto",
+            )
         with pytest.raises(ValidationError, match="monotonic"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=np.array([0, 2, 1, 3, 4, 5.0]), pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular",
+                nlat=6,
+                nlon=12,
+                lat=np.array([0, 2, 1, 3, 4, 5.0]),
+                pl=None,
+                lat_order="auto",
+            )
         with pytest.raises(ValidationError, match="north_to_south"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=lat_s2n, pl=None, lat_order="north_to_south")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular", nlat=6, nlon=12, lat=lat_s2n, pl=None, lat_order="north_to_south"
+            )
         with pytest.raises(ValidationError, match="south_to_north"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=lat_s2n[::-1], pl=None, lat_order="south_to_north")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular", nlat=6, nlon=12, lat=lat_s2n[::-1], pl=None, lat_order="south_to_north"
+            )
         with pytest.raises(ValidationError, match="within \\[-90, 90\\]"):
-            gf_mod._resolve_grid_geometry(gridtype="reduced_gaussian", nlat=4, nlon=None, lat=np.array([-100.0, -30.0, 30.0, 100.0]), pl=pl_ok, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="reduced_gaussian",
+                nlat=4,
+                nlon=None,
+                lat=np.array([-100.0, -30.0, 30.0, 100.0]),
+                pl=pl_ok,
+                lat_order="auto",
+            )
 
-        g_custom = gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=lat_s2n, pl=None, lat_order="auto")
+        g_custom = gf_mod._resolve_grid_geometry(
+            gridtype="regular", nlat=6, nlon=12, lat=lat_s2n, pl=None, lat_order="auto"
+        )
         assert g_custom.south_to_north is True
-        g_n2s = gf_mod._resolve_grid_geometry(gridtype="regular", nlat=6, nlon=12, lat=None, pl=None, lat_order="north_to_south")
+        g_n2s = gf_mod._resolve_grid_geometry(
+            gridtype="regular", nlat=6, nlon=12, lat=None, pl=None, lat_order="north_to_south"
+        )
         assert g_n2s.south_to_north is False
 
         # _compute_gap_radius_fallback
@@ -443,29 +492,62 @@ class TestGridfillEdgeCasesAndCoverage:
         assert empty_info.n_iter == 0 and empty_info.method == "harmonic"
 
         # Method/geometry constraints
-        g_reg = gf_mod._resolve_grid_geometry(gridtype="regular", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto")
-        g_red = gf_mod._resolve_grid_geometry(gridtype="reduced_gaussian", nlat=4, nlon=None, lat=None, pl=pl_ok, lat_order="auto")
+        g_reg = gf_mod._resolve_grid_geometry(
+            gridtype="regular", nlat=8, nlon=16, lat=None, pl=None, lat_order="auto"
+        )
+        g_red = gf_mod._resolve_grid_geometry(
+            gridtype="reduced_gaussian", nlat=4, nlon=None, lat=None, pl=pl_ok, lat_order="auto"
+        )
         with pytest.raises(ValidationError, match="poisson"):
             gf_mod._validate_method_geometry("poisson", "component", g_red, None)
         with pytest.raises(ValidationError, match="standard Gaussian"):
             g_red_badlat = gf_mod._resolve_grid_geometry(
-                gridtype="reduced_gaussian", nlat=4, nlon=None, lat=np.linspace(-60.0, 60.0, 4), pl=pl_ok, lat_order="auto"
+                gridtype="reduced_gaussian",
+                nlat=4,
+                nlon=None,
+                lat=np.linspace(-60.0, 60.0, 4),
+                pl=pl_ok,
+                lat_order="auto",
             )
             gf_mod._validate_method_geometry("spectral", "auto", g_red_badlat, None)
         with pytest.raises(ValidationError, match="pole-inclusive"):
             g_nonuni = gf_mod._resolve_grid_geometry(
-                gridtype="regular", nlat=6, nlon=12, lat=np.linspace(-75.0, 75.0, 6), pl=None, lat_order="auto"
+                gridtype="regular",
+                nlat=6,
+                nlon=12,
+                lat=np.linspace(-75.0, 75.0, 6),
+                pl=None,
+                lat_order="auto",
             )
             gf_mod._validate_method_geometry("spectral", "auto", g_nonuni, None)
         with pytest.raises(ValidationError, match="standard Gaussian"):
             g_ngauss = gf_mod._resolve_grid_geometry(
-                gridtype="gaussian", nlat=6, nlon=12, lat=np.linspace(-75.0, 75.0, 6), pl=None, lat_order="auto"
+                gridtype="gaussian",
+                nlat=6,
+                nlon=12,
+                lat=np.linspace(-75.0, 75.0, 6),
+                pl=None,
+                lat_order="auto",
             )
             gf_mod._validate_method_geometry("spectral", "auto", g_ngauss, None)
         with pytest.raises(ValidationError, match="within \\[-90, 90\\]"):
-            gf_mod._resolve_grid_geometry(gridtype="regular", nlat=4, nlon=8, lat=np.array([-95.0, -30.0, 30.0, 95.0]), pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="regular",
+                nlat=4,
+                nlon=8,
+                lat=np.array([-95.0, -30.0, 30.0, 95.0]),
+                pl=None,
+                lat_order="auto",
+            )
         with pytest.raises(ValidationError, match="within \\[-90, 90\\]"):
-            gf_mod._resolve_grid_geometry(gridtype="gaussian", nlat=4, nlon=8, lat=np.array([-95.0, -30.0, 30.0, 95.0]), pl=None, lat_order="auto")
+            gf_mod._resolve_grid_geometry(
+                gridtype="gaussian",
+                nlat=4,
+                nlon=8,
+                lat=np.array([-95.0, -30.0, 30.0, 95.0]),
+                pl=None,
+                lat_order="auto",
+            )
         with pytest.raises(ValidationError, match="ntrunc"):
             gf_mod._validate_method_geometry("spectral", "auto", g_reg, ntrunc=True)  # type: ignore[arg-type]
         with pytest.raises(ValidationError, match="ntrunc must be"):
@@ -479,28 +561,84 @@ class TestGridfillEdgeCasesAndCoverage:
         with pytest.raises(ValidationError, match="leading grid shape"):
             gf_mod._infer_2d_layout_and_shape(np.zeros((2, 4, 8)), "legacy", None, None, (4, 8), "op")
         f_sq = np.asfortranarray(np.zeros((6, 6, 6)))
-        assert gf_mod._infer_2d_layout_and_shape(f_sq, "auto", None, None, (6, 6), "op") == ("legacy", 6, 6, (6,))
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 6, 6)), "auto", None, None, (6, 6), "op") == ("c", 6, 6, (6,))
+        assert gf_mod._infer_2d_layout_and_shape(f_sq, "auto", None, None, (6, 6), "op") == (
+            "legacy",
+            6,
+            6,
+            (6,),
+        )
+        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 6, 6)), "auto", None, None, (6, 6), "op") == (
+            "c",
+            6,
+            6,
+            (6,),
+        )
         # expected_spatial=None branches
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "c", None, None, None, "op") == ("c", 6, 12, (2,))
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 12, 2)), "legacy", None, None, None, "op") == ("legacy", 6, 12, (2,))
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "auto", None, np.zeros((6, 12), dtype=bool), None, "op")[0] == "c"
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 12, 2)), "auto", None, np.zeros((6, 12), dtype=bool), None, "op")[0] == "legacy"
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "auto", np.linspace(-80, 80, 6), None, None, "op")[0] == "c"
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 12, 2)), "auto", np.linspace(-80, 80, 6), None, None, "op")[0] == "legacy"
-        assert gf_mod._infer_2d_layout_and_shape(np.asfortranarray(np.zeros((6, 12, 2))), "auto", None, None, None, "op")[0] == "legacy"
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "auto", None, None, None, "op")[0] == "c"
+        assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "c", None, None, None, "op") == (
+            "c",
+            6,
+            12,
+            (2,),
+        )
+        assert gf_mod._infer_2d_layout_and_shape(np.zeros((6, 12, 2)), "legacy", None, None, None, "op") == (
+            "legacy",
+            6,
+            12,
+            (2,),
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(
+                np.zeros((2, 6, 12)), "auto", None, np.zeros((6, 12), dtype=bool), None, "op"
+            )[0]
+            == "c"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(
+                np.zeros((6, 12, 2)), "auto", None, np.zeros((6, 12), dtype=bool), None, "op"
+            )[0]
+            == "legacy"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(
+                np.zeros((2, 6, 12)), "auto", np.linspace(-80, 80, 6), None, None, "op"
+            )[0]
+            == "c"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(
+                np.zeros((6, 12, 2)), "auto", np.linspace(-80, 80, 6), None, None, "op"
+            )[0]
+            == "legacy"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(
+                np.asfortranarray(np.zeros((6, 12, 2))), "auto", None, None, None, "op"
+            )[0]
+            == "legacy"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(np.zeros((2, 6, 12)), "auto", None, None, None, "op")[0] == "c"
+        )
         # Single-plane wrong shape & legacy auto branches
         with pytest.raises(ValidationError, match="needs shape"):
             gf_mod._infer_2d_layout_and_shape(np.zeros((3, 5)), "auto", None, None, (4, 8), "op")
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((4, 8, 2)), "auto", None, None, (4, 8), "op")[0] == "legacy"
-        assert gf_mod._infer_2d_layout_and_shape(np.zeros((4, 8, 2)), "legacy", None, None, (4, 8), "op")[0] == "legacy"
+        assert (
+            gf_mod._infer_2d_layout_and_shape(np.zeros((4, 8, 2)), "auto", None, None, (4, 8), "op")[0]
+            == "legacy"
+        )
+        assert (
+            gf_mod._infer_2d_layout_and_shape(np.zeros((4, 8, 2)), "legacy", None, None, (4, 8), "op")[0]
+            == "legacy"
+        )
         assert gf_mod._infer_2d_layout_and_shape(np.zeros((2, 4, 8)), "c", None, None, (4, 8), "op")[0] == "c"
         # Reduced layout branches (2D matching auto legacy & errors)
         with pytest.raises(ValidationError, match="needs packed size"):
             gf_mod._infer_reduced_layout_and_shape(np.zeros(5), "auto", 10, "op")
         assert gf_mod._infer_reduced_layout_and_shape(np.zeros((10, 2)), "auto", 10, "op") == ("legacy", (2,))
-        assert gf_mod._infer_reduced_layout_and_shape(np.zeros((10, 2)), "legacy", 10, "op") == ("legacy", (2,))
+        assert gf_mod._infer_reduced_layout_and_shape(np.zeros((10, 2)), "legacy", 10, "op") == (
+            "legacy",
+            (2,),
+        )
         # Bad inplace dtype & precision mismatch
         with pytest.raises(ValidationError, match="float32 or float64"):
             gf_mod._extract_raw_and_ma_mask(np.zeros((4, 8), dtype=np.int32), True, "auto", "data")
@@ -515,7 +653,9 @@ class TestGridfillEdgeCasesAndCoverage:
             gf_mod._infer_reduced_layout_and_shape(np.zeros((40, 2)), "c", 40, "op")
         with pytest.raises(ValidationError, match="leading"):
             gf_mod._infer_reduced_layout_and_shape(np.zeros((2, 40)), "legacy", 40, "op")
-        assert gf_mod._infer_reduced_layout_and_shape(np.asfortranarray(np.zeros((10, 10))), "auto", 10, "op") == ("legacy", (10,))
+        assert gf_mod._infer_reduced_layout_and_shape(
+            np.asfortranarray(np.zeros((10, 10))), "auto", 10, "op"
+        ) == ("legacy", (10,))
         with pytest.raises(ValidationError, match="needs packed dimension"):
             gf_mod._infer_reduced_layout_and_shape(np.zeros((3, 5)), "auto", 10, "op")
 
@@ -542,10 +682,18 @@ class TestGridfillEdgeCasesAndCoverage:
         # _normalize_mask_array with invalid explicit mask, full-shape mask, ma_mask union, & nt == 0
         work = np.zeros((2, 6, 12))
         with pytest.raises(ValidationError, match="must have shape"):
-            gf_mod._normalize_mask_array(np.zeros((3, 3), dtype=bool), None, work, "c", (6, 12), (2,), (2, 6, 12), "mask")
+            gf_mod._normalize_mask_array(
+                np.zeros((3, 3), dtype=bool), None, work, "c", (6, 12), (2,), (2, 6, 12), "mask"
+            )
         comb, sh_m = gf_mod._normalize_mask_array(
-            np.zeros((2, 6, 12), dtype=bool), np.ones((6, 12), dtype=bool),
-            work, "c", (6, 12), (2,), (2, 6, 12), "mask"
+            np.zeros((2, 6, 12), dtype=bool),
+            np.ones((6, 12), dtype=bool),
+            work,
+            "c",
+            (6, 12),
+            (2,),
+            (2, 6, 12),
+            "mask",
         )
         assert comb.all() and sh_m is not None
         # Mixed explicit full-shape mask (not all equal) yields shared_mask is None
@@ -568,8 +716,7 @@ class TestGridfillEdgeCasesAndCoverage:
         b_mix = np.stack([base, np.full_like(base, np.nan), base.copy()])
         b_mix[2, 5:7, 10:12] = np.nan
         out_mix, info_mix = gridfill(
-            b_mix, method="spectral", gridtype="regular", max_iter=1,
-            initial_value=2.5, return_info=True
+            b_mix, method="spectral", gridtype="regular", max_iter=1, initial_value=2.5, return_info=True
         )
         assert np.allclose(out_mix[1], 2.5)
         assert info_mix.n_missing > 0
@@ -583,15 +730,23 @@ class TestGridfillEdgeCasesAndCoverage:
         umix[2, 4:6, 8:10] = np.nan
         vmix[2, 4:6, 8:10] = np.nan
         uo, vo, vinfo = gridfill_vector(
-            umix, vmix, method="spectral", gridtype="regular",
-            max_iter=1, initial_value=-1.0, return_info=True
+            umix,
+            vmix,
+            method="spectral",
+            gridtype="regular",
+            max_iter=1,
+            initial_value=-1.0,
+            return_info=True,
         )
         assert np.allclose(uo[1], -1.0) and np.allclose(vo[1], -1.0)
         assert vinfo.method == "spectral"
 
         u0, v0, vi0 = gridfill_vector(
-            np.empty((0, 12, 24)), np.empty((0, 12, 24)),
-            method="spectral", gridtype="regular", return_info=True
+            np.empty((0, 12, 24)),
+            np.empty((0, 12, 24)),
+            method="spectral",
+            gridtype="regular",
+            return_info=True,
         )
         assert u0.shape == (0, 12, 24) and vi0.n_iter == 0
 
@@ -600,16 +755,20 @@ class TestGridfillEdgeCasesAndCoverage:
         up[3:5, 6:8] = np.nan
         vp[3:5, 6:8] = np.nan
         u_pc, v_pc, i_pc = gridfill_vector(
-            up, vp, method="poisson", vector_mode="cartesian",
-            init="global_mean", gridtype="regular", return_info=True
+            up,
+            vp,
+            method="poisson",
+            vector_mode="cartesian",
+            init="global_mean",
+            gridtype="regular",
+            return_info=True,
         )
         assert i_pc.method == "poisson"
         assert np.isfinite(u_pc).all() and np.isfinite(v_pc).all()
 
         # Vector component mode
         u_comp, v_comp, i_comp = gridfill_vector(
-            up, vp, method="harmonic", vector_mode="component",
-            gridtype="regular", return_info=True
+            up, vp, method="harmonic", vector_mode="component", gridtype="regular", return_info=True
         )
         assert i_comp.method == "harmonic"
         assert np.isfinite(u_comp).all() and np.isfinite(v_comp).all()
@@ -618,8 +777,11 @@ class TestGridfillEdgeCasesAndCoverage:
         p0, pi0 = gridfill(np.empty((0, 12, 24)), method="poisson", gridtype="regular", return_info=True)
         assert p0.shape == (0, 12, 24) and pi0.method == "poisson"
         up0, vp0, vpi0 = gridfill_vector(
-            np.empty((0, 12, 24)), np.empty((0, 12, 24)),
-            method="poisson", gridtype="regular", return_info=True
+            np.empty((0, 12, 24)),
+            np.empty((0, 12, 24)),
+            method="poisson",
+            gridtype="regular",
+            return_info=True,
         )
         assert up0.shape == (0, 12, 24) and vpi0.method == "poisson"
 
@@ -686,7 +848,9 @@ class TestGridfillEdgeCasesAndCoverage:
         u_in2, v_in2 = u.copy(), v.copy()
         plan_harm.fill_uv(u_in2, v_in2, inplace=True)
         assert np.isfinite(u_in2).all()
-        assert plan_harm.fill_uv(np.empty((0, 12, 24)), np.empty((0, 12, 24)), return_info=True)[2].n_iter == 0
+        assert (
+            plan_harm.fill_uv(np.empty((0, 12, 24)), np.empty((0, 12, 24)), return_info=True)[2].n_iter == 0
+        )
         with pytest.raises(ValidationError, match="same shape"):
             plan_harm.fill_uv(u, np.zeros((8, 16)))
         with pytest.raises(ValidationError, match="matching dtypes"):
@@ -727,7 +891,9 @@ class TestGridfillEdgeCasesAndCoverage:
         with pytest.raises(ValidationError, match="pl must be provided"):
             gridfill_vector(u, v, gridtype="reduced_gaussian")
         # mask_u preview branch in gridfill_vector
-        assert np.isfinite(gridfill_vector(u, v, mask_u=mask2, method="harmonic", gridtype="regular")[0]).all()
+        assert np.isfinite(
+            gridfill_vector(u, v, mask_u=mask2, method="harmonic", gridtype="regular")[0]
+        ).all()
 
         # Single non-finite slice in poisson batch triggers per-slice _slice_global_valid_mean
         b_p = np.stack([base, base.copy()])
@@ -779,7 +945,11 @@ class TestSpharmAndReducedEdgeCoverage:
         # _resolve_spectral_layout branches
         with pytest.raises(ValidationError, match="rank 1"):
             sh_mod._resolve_spectral_layout(np.array(1.0 + 0j), "auto", 5, "op")
-        assert sh_mod._resolve_spectral_layout(np.zeros((2, 10), dtype=np.complex128), "c", 5, "op") == ("c", 3, (2,))
+        assert sh_mod._resolve_spectral_layout(np.zeros((2, 10), dtype=np.complex128), "c", 5, "op") == (
+            "c",
+            3,
+            (2,),
+        )
         with pytest.raises(ValidationError, match="invalid triangular"):
             sh_mod._resolve_spectral_layout(np.zeros((2, 5), dtype=np.complex128), "c", 5, "op")
         with pytest.raises(ValidationError, match="ntrunc too large"):
@@ -788,9 +958,20 @@ class TestSpharmAndReducedEdgeCoverage:
             sh_mod._resolve_spectral_layout(np.zeros((5, 2), dtype=np.complex128), "legacy", 5, "op")
         with pytest.raises(ValidationError, match="ntrunc too large"):
             sh_mod._resolve_spectral_layout(np.zeros((28, 2), dtype=np.complex128), "legacy", 5, "op")
-        assert sh_mod._resolve_spectral_layout(np.zeros((21, 10), dtype=np.complex128), "auto", 5, "op")[0] == "legacy"
-        assert sh_mod._resolve_spectral_layout(np.zeros((10, 21), dtype=np.complex128), "auto", 5, "op")[0] == "c"
-        assert sh_mod._resolve_spectral_layout(np.asfortranarray(np.zeros((10, 10), dtype=np.complex128)), "auto", 5, "op")[0] == "legacy"
+        assert (
+            sh_mod._resolve_spectral_layout(np.zeros((21, 10), dtype=np.complex128), "auto", 5, "op")[0]
+            == "legacy"
+        )
+        assert (
+            sh_mod._resolve_spectral_layout(np.zeros((10, 21), dtype=np.complex128), "auto", 5, "op")[0]
+            == "c"
+        )
+        assert (
+            sh_mod._resolve_spectral_layout(
+                np.asfortranarray(np.zeros((10, 10), dtype=np.complex128)), "auto", 5, "op"
+            )[0]
+            == "legacy"
+        )
         with pytest.raises(ValidationError, match="ntrunc too large"):
             sh_mod._resolve_spectral_layout(np.zeros((28, 5), dtype=np.complex128), "auto", 5, "op")
         with pytest.raises(ValidationError, match="invalid triangular"):
@@ -804,6 +985,7 @@ class TestSpharmAndReducedEdgeCoverage:
         # _call_backend error wrapping
         def boom():
             raise ValueError("fail")
+
         with pytest.raises(SpherepackError, match="myop failed"):
             sh_mod._call_backend(boom, operation_name="myop")
 
@@ -889,9 +1071,13 @@ class TestSpharmAndReducedEdgeCoverage:
         with pytest.raises(ValidationError, match="same shape"):
             tx._prepare_paired_grid_inputs(np.zeros((8, 16)), np.zeros((2, 8, 16)), "op")
         with pytest.raises(ValidationError, match="same shape|same truncation"):
-            tx._prepare_paired_spectral_inputs(np.zeros(36, dtype=np.complex128), np.zeros(28, dtype=np.complex128), "op")
+            tx._prepare_paired_spectral_inputs(
+                np.zeros(36, dtype=np.complex128), np.zeros(28, dtype=np.complex128), "op"
+            )
         with pytest.raises(ValidationError, match="same shape|consistent batch"):
-            tx._prepare_paired_spectral_inputs(np.zeros((2, 36), dtype=np.complex128), np.zeros((3, 36), dtype=np.complex128), "op")
+            tx._prepare_paired_spectral_inputs(
+                np.zeros((2, 36), dtype=np.complex128), np.zeros((3, 36), dtype=np.complex128), "op"
+            )
 
     def test_reduced_gaussian_validation_empty_batches_and_wrappers(self):
         pl, lats, rg_f = _make_reduced_grid_spec(8)
@@ -920,10 +1106,15 @@ class TestSpharmAndReducedEdgeCoverage:
         with pytest.raises(ValidationError, match="same shape"):
             rg._prepare_paired_grid_inputs(np.zeros(npts), np.zeros((2, npts)), "op")
         with pytest.raises(ValidationError, match="consistent dimensions"):
-            rg._prepare_paired_grid_inputs(np.asfortranarray(np.zeros((npts, npts))), np.zeros((npts, npts)), "op")
-        assert rg._restore_grid_output(
-            np.zeros((2, npts), dtype=np.float64), "c", (2,), output_dtype=np.dtype(np.float32)
-        ).dtype == np.float32
+            rg._prepare_paired_grid_inputs(
+                np.asfortranarray(np.zeros((npts, npts))), np.zeros((npts, npts)), "op"
+            )
+        assert (
+            rg._restore_grid_output(
+                np.zeros((2, npts), dtype=np.float64), "c", (2,), output_dtype=np.dtype(np.float32)
+            ).dtype
+            == np.float32
+        )
         # Paired spectral with same shape (3, 6) but F-contiguous vs C-contiguous -> differing resolved dimensions
         with pytest.raises(ValidationError, match="consistent dimensions"):
             rg._validate_paired_spectral_data(
@@ -933,14 +1124,34 @@ class TestSpharmAndReducedEdgeCoverage:
             )
         # Legacy grid shape mismatch with auto vs C
         with pytest.raises(ValidationError, match="same shape"):
-            rg._validate_paired_spectral_data(np.zeros(10, dtype=np.complex128), np.zeros(15, dtype=np.complex128), "op")
+            rg._validate_paired_spectral_data(
+                np.zeros(10, dtype=np.complex128), np.zeros(15, dtype=np.complex128), "op"
+            )
         with pytest.raises(ValidationError, match="same shape|consistent dimensions"):
-            rg._validate_paired_spectral_data(np.zeros((2, 10), dtype=np.complex128), np.zeros((2, 15), dtype=np.complex128), "op")
+            rg._validate_paired_spectral_data(
+                np.zeros((2, 10), dtype=np.complex128), np.zeros((2, 15), dtype=np.complex128), "op"
+            )
 
-        assert rg._restore_spectral_shape(np.zeros((36, 2), dtype=np.complex64), (2,), output_dtype=None).dtype == np.complex128
-        assert rg_single._restore_spectral_shape(np.zeros((36, 2), dtype=np.complex128), (2,), output_dtype=None).dtype == np.complex64
-        assert rg._restore_grid_shape(np.zeros((npts, 2), dtype=np.float32), (2,), output_dtype=None).dtype == np.float64
-        assert rg_single._restore_grid_shape(np.zeros((npts, 2), dtype=np.float64), (2,), output_dtype=None).dtype == np.float32
+        assert (
+            rg._restore_spectral_shape(np.zeros((36, 2), dtype=np.complex64), (2,), output_dtype=None).dtype
+            == np.complex128
+        )
+        assert (
+            rg_single._restore_spectral_shape(
+                np.zeros((36, 2), dtype=np.complex128), (2,), output_dtype=None
+            ).dtype
+            == np.complex64
+        )
+        assert (
+            rg._restore_grid_shape(np.zeros((npts, 2), dtype=np.float32), (2,), output_dtype=None).dtype
+            == np.float64
+        )
+        assert (
+            rg_single._restore_grid_shape(
+                np.zeros((npts, 2), dtype=np.float64), (2,), output_dtype=None
+            ).dtype
+            == np.float32
+        )
 
         # Direct internal legacy helper wrappers (C and F layouts)
         g_2d = np.tile(rg_f[:, None], (1, 2))
@@ -981,8 +1192,10 @@ class TestSpharmAndReducedEdgeCoverage:
         # Standalone lap invalid rsphere & _call_backend ValidationError pass-through
         with pytest.raises(ValidationError, match="positive number"):
             ss.lap(np.zeros(6, dtype=np.complex128), rsphere="bad")  # type: ignore[arg-type]
+
         def raise_val():
             raise ValidationError("v")
+
         with pytest.raises(ValidationError, match="v"):
             sh_mod._call_backend(raise_val, operation_name="op")
 

@@ -77,9 +77,7 @@ class TestSpharmtInitialization:
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     def test_spharmt_with_custom_parameters(self):
         """Test Spharmt initialization with custom parameters."""
-        sht = Spharmt(
-            nlon=72, nlat=37, rsphere=7.0e6, gridtype="regular", legfunc="computed"
-        )
+        sht = Spharmt(nlon=72, nlat=37, rsphere=7.0e6, gridtype="regular", legfunc="computed")
         assert sht.nlon == 72
         assert sht.nlat == 37
         assert sht.rsphere == 7.0e6
@@ -202,9 +200,7 @@ class TestSpharmtGridOperations:
         np.testing.assert_allclose(spectral_4d, spectral_flat, rtol=0, atol=0)
 
         grid_back_4d = sht.spectogrd(spectral_4d)
-        grid_back_flat = sht.spectogrd(spectral_flat.reshape(190, 6)).reshape(
-            grid_back_4d.shape
-        )
+        grid_back_flat = sht.spectogrd(spectral_flat.reshape(190, 6)).reshape(grid_back_4d.shape)
 
         assert grid_back_4d.shape == grid_data_4d.shape
         np.testing.assert_allclose(grid_back_4d, grid_back_flat, rtol=0, atol=0)
@@ -275,12 +271,8 @@ class TestSpharmtVectorOperations:
 
         assert vrt_4d.shape == (190, 2, 3)
         assert div_4d.shape == (190, 2, 3)
-        np.testing.assert_allclose(
-            vrt_4d, vrt_flat.reshape(vrt_4d.shape), rtol=0, atol=0
-        )
-        np.testing.assert_allclose(
-            div_4d, div_flat.reshape(div_4d.shape), rtol=0, atol=0
-        )
+        np.testing.assert_allclose(vrt_4d, vrt_flat.reshape(vrt_4d.shape), rtol=0, atol=0)
+        np.testing.assert_allclose(div_4d, div_flat.reshape(div_4d.shape), rtol=0, atol=0)
 
         psi_4d, chi_4d = sht.getpsichi(u_4d, v_4d)
         psi_flat, chi_flat = sht.getpsichi(u_flat, v_flat)
@@ -312,9 +304,7 @@ class TestSpharmtVectorOperations:
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     @pytest.mark.parametrize("extra_shape", [(25,), (7, 7)])
-    def test_regular_stored_getdivspec_supports_more_than_one_workspace_block(
-        self, extra_shape
-    ):
+    def test_regular_stored_getdivspec_supports_more_than_one_workspace_block(self, extra_shape):
         """Divergence-only analysis should support arbitrary trailing field counts."""
         sht = Spharmt(nlon=36, nlat=19, gridtype="regular", legfunc="stored")
         rng = np.random.default_rng(20260721)
@@ -349,9 +339,7 @@ class TestSpharmtVectorOperations:
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     @pytest.mark.parametrize(("gridtype", "legfunc"), _VECTOR_BACKEND_CASES)
-    def test_even_nlon_vector_roundtrip_stays_stable_for_representable_spectra(
-        self, gridtype, legfunc
-    ):
+    def test_even_nlon_vector_roundtrip_stays_stable_for_representable_spectra(self, gridtype, legfunc):
         """Even-nlon vector analyze/synthesize roundtrip should stay numerically stable."""
         sht = Spharmt(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc)
         ntrunc = sht.nlat - 1
@@ -382,9 +370,7 @@ class TestSpharmtVectorOperations:
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     @pytest.mark.parametrize(("gridtype", "legfunc"), _VECTOR_BACKEND_CASES)
-    def test_even_nlon_vector_tail_cleanup_preserves_public_synthesis(
-        self, gridtype, legfunc
-    ):
+    def test_even_nlon_vector_tail_cleanup_preserves_public_synthesis(self, gridtype, legfunc):
         """Even-nlon vector analysis and synthesis must stay clean across batched grids."""
         sht = Spharmt(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc)
         rng = np.random.default_rng(20260522)
@@ -404,9 +390,7 @@ class TestSpharmtVectorOperations:
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     @pytest.mark.parametrize(("gridtype", "legfunc"), _VECTOR_BACKEND_CASES)
-    def test_single_vrtdiv_spec_helpers_select_half_analysis_ityp(
-        self, monkeypatch, gridtype, legfunc
-    ):
+    def test_single_vrtdiv_spec_helpers_select_half_analysis_ityp(self, monkeypatch, gridtype, legfunc):
         """Single-field spectral helpers should route through dedicated Rust methods."""
         sht = Spharmt(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc)
         rng = np.random.default_rng(20260502)
@@ -482,9 +466,7 @@ class TestSpharmtGradientOperations:
 
     @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
     @pytest.mark.parametrize(("gridtype", "legfunc"), VECTOR_BACKEND_CASES)
-    def test_getgrad_single_family_synthesis_matches_pair_output(
-        self, gridtype, legfunc
-    ):
+    def test_getgrad_single_family_synthesis_matches_pair_output(self, gridtype, legfunc):
         """getgrad() should match the legacy pair-spectrum synthesis exactly."""
         sht = Spharmt(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc)
         rng = np.random.default_rng(20260503)
@@ -512,9 +494,7 @@ class TestSpharmtGradientOperations:
             for component in ("div", "vrt")
         ],
     )
-    def test_getuv_spec_component_single_family_matches_pair_output(
-        self, gridtype, legfunc, component
-    ):
+    def test_getuv_spec_component_single_family_matches_pair_output(self, gridtype, legfunc, component):
         """Single-family synthesis wrappers should match the legacy paired getuv path."""
         sht = Spharmt(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc)
         rng = np.random.default_rng(20260503)
@@ -897,9 +877,7 @@ class TestSpharmtPerformance:
         sht = Spharmt(nlon=72, nlat=37)
 
         # Simple test pattern
-        original = np.cos(np.linspace(0, 2 * np.pi, 72))[np.newaxis, :] * np.ones(
-            (37, 1)
-        )
+        original = np.cos(np.linspace(0, 2 * np.pi, 72))[np.newaxis, :] * np.ones((37, 1))
         current = original.copy()
 
         # Perform several round-trip transforms
@@ -916,9 +894,7 @@ class TestSpharmtPerformance:
         sht = Spharmt(nlon=72, nlat=37)
 
         # Simple pattern that should transform well
-        field_64 = np.cos(np.linspace(0, 2 * np.pi, 72))[np.newaxis, :] * np.ones(
-            (37, 1)
-        )
+        field_64 = np.cos(np.linspace(0, 2 * np.pi, 72))[np.newaxis, :] * np.ones((37, 1))
         field_32 = field_64.astype(np.float32)
 
         # Transform both
@@ -1501,9 +1477,7 @@ class TestSpharmtAdditionalCoverage:
             sht,
             "getvrtdivspec",
             lambda *args, **kwargs: (_ for _ in ()).throw(
-                AssertionError(
-                    "single-field psi/chi path should not call getvrtdivspec"
-                )
+                AssertionError("single-field psi/chi path should not call getvrtdivspec")
             ),
         )
 
@@ -1525,17 +1499,13 @@ class TestSpharmtAdditionalCoverage:
             ("gaussian", "computed"),
         ],
     )
-    def test_getpsi_and_getchi_single_fused_core_call_and_parity(
-        self, monkeypatch, gridtype, legfunc
-    ):
+    def test_getpsi_and_getchi_single_fused_core_call_and_parity(self, monkeypatch, gridtype, legfunc):
         """getpsi/getchi should execute in 1 fused Rust core call and match getpsichi."""
         from skybornspharm import SpharmTransform
 
         rng = np.random.default_rng(20261206)
         for layout, shape in (("c", (3, 19, 36)), ("legacy", (19, 36, 3))):
-            sht = SpharmTransform(
-                nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc, layout=layout
-            )
+            sht = SpharmTransform(nlon=36, nlat=19, gridtype=gridtype, legfunc=legfunc, layout=layout)
             u64 = rng.standard_normal(shape)
             v64 = rng.standard_normal(shape)
             u32 = u64.astype(np.float32)
@@ -1566,18 +1536,12 @@ class TestSpharmtAdditionalCoverage:
             np.testing.assert_allclose(chi_only, chi_ref, rtol=1e-12, atol=1e-12)
 
             psi32_ref, chi32_ref = sht.getpsichi(u32, v32)
-            np.testing.assert_allclose(
-                sht.getpsi(u32, v32), psi32_ref, rtol=1e-6, atol=1e-6
-            )
-            np.testing.assert_allclose(
-                sht.getchi(u32, v32), chi32_ref, rtol=1e-6, atol=1e-6
-            )
+            np.testing.assert_allclose(sht.getpsi(u32, v32), psi32_ref, rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(sht.getchi(u32, v32), chi32_ref, rtol=1e-6, atol=1e-6)
 
             # Mixed dtype promotion
             psi_mix_ref, _ = sht.getpsichi(u64, v32)
-            np.testing.assert_allclose(
-                sht.getpsi(u64, v32), psi_mix_ref, rtol=1e-12, atol=1e-12
-            )
+            np.testing.assert_allclose(sht.getpsi(u64, v32), psi_mix_ref, rtol=1e-12, atol=1e-12)
 
             if layout == "c":
                 empty = np.empty((0, 19, 36), dtype=np.float64)
@@ -1594,9 +1558,7 @@ class TestSpharmtAdditionalCoverage:
             ("gaussian", "computed"),
         ],
     )
-    def test_getgrad_pair_parity_and_single_fused_call(
-        self, monkeypatch, gridtype, legfunc
-    ):
+    def test_getgrad_pair_parity_and_single_fused_call(self, monkeypatch, gridtype, legfunc):
         """getgrad_pair should match separate getgrad calls in 1 fused Rust call."""
         from skybornspharm import SpharmTransform
 
@@ -1789,12 +1751,8 @@ class TestSpharmtAdditionalCoverage:
         u = rng.standard_normal((nlat, nlon), dtype=np.float32)
         v = rng.standard_normal((nlat, nlon), dtype=np.float32)
 
-        sht_computed = Spharmt(
-            nlon=nlon, nlat=nlat, gridtype="gaussian", legfunc="computed"
-        )
-        sht_stored = Spharmt(
-            nlon=nlon, nlat=nlat, gridtype="gaussian", legfunc="stored"
-        )
+        sht_computed = Spharmt(nlon=nlon, nlat=nlat, gridtype="gaussian", legfunc="computed")
+        sht_stored = Spharmt(nlon=nlon, nlat=nlat, gridtype="gaussian", legfunc="stored")
 
         vrt_computed, div_computed = sht_computed.getvrtdivspec(u, v)
         vrt_stored, div_stored = sht_stored.getvrtdivspec(u, v)
@@ -1908,26 +1866,18 @@ class TestSpharmtAdditionalCoverage:
 
         u = np.zeros((19, 36), dtype=np.float32)
         v = np.zeros((18, 36), dtype=np.float32)
-        with pytest.raises(
-            ValidationError, match="ugrid and vgrid must have the same shape"
-        ):
+        with pytest.raises(ValidationError, match="ugrid and vgrid must have the same shape"):
             sht.getvrtdivspec(u, v)
 
         vrt = np.zeros(6, dtype=np.complex64)
         div = np.zeros(10, dtype=np.complex64)
-        with pytest.raises(
-            ValidationError, match="vrtspec and divspec must have the same shape"
-        ):
+        with pytest.raises(ValidationError, match="vrtspec and divspec must have the same shape"):
             sht.getuv(vrt, div)
 
-        with pytest.raises(
-            ValidationError, match="ugrid and vgrid must have the same shape"
-        ):
+        with pytest.raises(ValidationError, match="ugrid and vgrid must have the same shape"):
             sht.getpsichi(u, v)
 
-        with pytest.raises(
-            ValidationError, match="ugrid and vgrid must have the same shape"
-        ):
+        with pytest.raises(ValidationError, match="ugrid and vgrid must have the same shape"):
             sht.getpsi(u, v)
 
         smooth = np.ones((19, 1), dtype=np.float32)
@@ -1938,14 +1888,10 @@ class TestSpharmtAdditionalCoverage:
         with pytest.raises(ValidationError, match="regrid needs at least a rank 2"):
             regrid(sht, grid_out, np.zeros(19, dtype=np.float32))
 
-        with pytest.raises(
-            ValidationError, match="regrid needs an array of size 19 by 36"
-        ):
+        with pytest.raises(ValidationError, match="regrid needs an array of size 19 by 36"):
             regrid(sht, grid_out, np.zeros((18, 36), dtype=np.float32))
 
-        with pytest.raises(
-            ValidationError, match="smooth must be rank 1 with size grdout.nlat"
-        ):
+        with pytest.raises(ValidationError, match="smooth must be rank 1 with size grdout.nlat"):
             regrid(
                 sht,
                 grid_out,
@@ -2043,9 +1989,7 @@ class TestSpharmtAdditionalCoverage:
         sht.layout = "legacy"
         sht.south_to_north = False
 
-        with pytest.raises(
-            ValidationError, match="paired spectra must have the same shape"
-        ):
+        with pytest.raises(ValidationError, match="paired spectra must have the same shape"):
             sht._spectogrd_pair(
                 np.zeros(6, dtype=np.complex64),
                 np.zeros((6, 2), dtype=np.complex64),
@@ -2069,9 +2013,7 @@ class TestSpharmtAdditionalCoverage:
 
         calls = []
 
-        def fake_getpsichi_spec_component(
-            ugrid, vgrid, ntrunc, component, operation_name
-        ):
+        def fake_getpsichi_spec_component(ugrid, vgrid, ntrunc, component, operation_name):
             calls.append((component, operation_name))
             return np.zeros(190, dtype=np.complex64)
 
@@ -2123,9 +2065,7 @@ class TestSpharmtAdditionalCoverage:
         ):
             spharm_mod.getgeodesicpts(2)
 
-        with pytest.raises(
-            ValidationError, match="lat must be between -90 and 90 degrees"
-        ):
+        with pytest.raises(ValidationError, match="lat must be between -90 and 90 degrees"):
             spharm_mod.legendre(95.0, 4)
 
         with pytest.raises(ValidationError, match="ntrunc must be non-negative"):
@@ -2147,13 +2087,9 @@ class TestSpharmtAdditionalCoverage:
         monkeypatch.setattr(
             spharm_mod._spharm_rs,
             "specintrp",
-            lambda lon, spec, funcs: (_ for _ in ()).throw(
-                RuntimeError("interp backend")
-            ),
+            lambda lon, spec, funcs: (_ for _ in ()).throw(RuntimeError("interp backend")),
         )
-        with pytest.raises(
-            SpheremackError, match="Spectral interpolation failed: interp backend"
-        ):
+        with pytest.raises(SpheremackError, match="Spectral interpolation failed: interp backend"):
             spharm_mod.specintrp(45.0, dataspec, legfuncs)
 
 

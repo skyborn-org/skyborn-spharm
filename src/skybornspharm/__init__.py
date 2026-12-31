@@ -18,17 +18,18 @@ Example:
     >>> data_back = sht.spectogrd(spec)  # Spectral to grid transform
 """
 
-from importlib.metadata import PackageNotFoundError, version as _pkg_version
 import warnings
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import Any
 
 from .gridfill import GridFillInfo, GridFillPlan, gridfill, gridfill_vector
 from .reduced_gaussian import ReducedGaussianSpharmt, ReducedGaussianTransform
+from .spherical_harmonics import _WORKERS_VAR as _WORKERS_VAR
 from .spherical_harmonics import (
-    _WORKERS_VAR as _WORKERS_VAR,
-    SpherepackError,
     Spharmt,
     SpharmTransform,
+    SpherepackError,
     ValidationError,
     _register_worker_scope_hooks,
     gaussian_lats_wts,

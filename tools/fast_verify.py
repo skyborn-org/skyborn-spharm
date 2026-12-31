@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
-from dataclasses import dataclass
 import fnmatch
 import json
 import os
@@ -14,6 +12,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 sys.dont_write_bytecode = True
 
@@ -76,9 +76,7 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "macos-15", "python-version": "3.12"},
     {"os": "windows-latest", "python-version": "3.12"},
 )
-FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
-    {"os": "ubuntu-24.04", "python-version": "3.12"},
-)
+FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = ({"os": "ubuntu-24.04", "python-version": "3.12"},)
 
 
 @dataclass(frozen=True)
@@ -169,9 +167,7 @@ def build_verification_plan(
     pr_has_full_ci_label: bool = False,
 ) -> VerificationPlan:
     """Classify changed paths into selective crate CI and local verification gates."""
-    normalized = tuple(
-        norm for item in changed_files if (norm := _normalize_path(item))
-    )
+    normalized = tuple(norm for item in changed_files if (norm := _normalize_path(item)))
 
     full_ci = (
         event_name in {"push", "schedule"}
@@ -408,9 +404,7 @@ def build_local_commands(
                     "tools",
                 ]
             )
-        commands.append(
-            [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
-        )
+        commands.append([py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref])
         if run_pytest and plan.tier == "L1":
             commands.append(
                 [
@@ -501,13 +495,10 @@ def build_local_commands(
             test_flags = _pkg_flags(plan.rust_crates)
             if shutil.which("cargo-nextest"):
                 commands.append(
-                    prefix
-                    + ["cargo", "nextest", "run", "--cargo-profile", "fast-test", *test_flags]
+                    prefix + ["cargo", "nextest", "run", "--cargo-profile", "fast-test", *test_flags]
                 )
             else:
-                commands.append(
-                    prefix + ["cargo", "test", "--profile", "fast-test", *test_flags]
-                )
+                commands.append(prefix + ["cargo", "test", "--profile", "fast-test", *test_flags])
 
     return commands
 
@@ -578,9 +569,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         push_sha = os.environ.get("PUSH_SHA", "")
         repo_private = _parse_bool(os.environ.get("REPO_PRIVATE"), default=False)
         input_full_matrix = _parse_bool(os.environ.get("INPUT_FULL_MATRIX"), default=True)
-        pr_has_full_ci_label = _parse_bool(
-            os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False
-        )
+        pr_has_full_ci_label = _parse_bool(os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False)
         changed = (
             list(args.files)
             if args.files is not None
@@ -605,9 +594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     changed = (
-        list(args.files)
-        if args.files is not None
-        else collect_local_changed_files(REPO_ROOT, args.base_ref)
+        list(args.files) if args.files is not None else collect_local_changed_files(REPO_ROOT, args.base_ref)
     )
     plan = build_verification_plan(
         changed,

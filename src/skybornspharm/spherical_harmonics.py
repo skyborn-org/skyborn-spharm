@@ -43,14 +43,14 @@ Functions
 from __future__ import annotations
 
 import math
+import operator
+import os
 import sys
+import threading
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-import operator
-import os
-import threading
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -59,12 +59,10 @@ from numpy.typing import NDArray
 from . import _spharm_rs
 
 try:
-    from skybornbackend._workers import (
-        _WORKERS_VAR as _WORKERS_VAR,
-        _register_worker_scope_hooks as _register_worker_scope_hooks,
-        get_workers as get_workers,
-        set_workers as set_workers,
-    )
+    from skybornbackend._workers import _WORKERS_VAR as _WORKERS_VAR
+    from skybornbackend._workers import _register_worker_scope_hooks as _register_worker_scope_hooks
+    from skybornbackend._workers import get_workers as get_workers
+    from skybornbackend._workers import set_workers as set_workers
 except ImportError:  # pragma: no cover - fallback when standalone backend lacks _workers
     _WORKERS_VAR: ContextVar[int | None] = ContextVar(  # type: ignore[no-redef]
         "skyborn_workers", default=None
@@ -73,9 +71,7 @@ except ImportError:  # pragma: no cover - fallback when standalone backend lacks
     _SCOPE_HOOKS: list[tuple[Callable[[], None], Callable[[], None]]] = []
     _ACTIVE_DEPTH = 0
 
-    def _register_worker_scope_hooks(
-        on_enter: Callable[[], None], on_exit: Callable[[], None]
-    ) -> None:
+    def _register_worker_scope_hooks(on_enter: Callable[[], None], on_exit: Callable[[], None]) -> None:
         with _HOOK_LOCK:
             pair = (on_enter, on_exit)
             if pair in _SCOPE_HOOKS:
@@ -221,8 +217,7 @@ def _validate_precision(precision: str) -> str:
         normalized = PRECISION_ALIASES.get(str(precision).lower())
     if normalized is None:
         raise ValidationError(
-            'precision must be "auto", "single", "float32", "double", or "float64", '
-            f'got "{precision}"'
+            f'precision must be "auto", "single", "float32", "double", or "float64", got "{precision}"'
         )
     return normalized
 
@@ -233,9 +228,7 @@ def _validate_layout(layout: str) -> str:
     if normalized is None:
         normalized = LAYOUT_ALIASES.get(str(layout).lower())
     if normalized is None:
-        raise ValidationError(
-            f'layout must be "legacy", "c", or "auto", got "{layout}"'
-        )
+        raise ValidationError(f'layout must be "legacy", "c", or "auto", got "{layout}"')
     return normalized
 
 
@@ -257,15 +250,9 @@ _MISSING_POLICIES = ("ignore", "error", "fill")
 
 def _validate_missing_policy(missing_policy: str) -> MissingPolicy:
     """Validate and normalize missing-value handling policy."""
-    normalized = (
-        missing_policy.lower()
-        if type(missing_policy) is str
-        else str(missing_policy).lower()
-    )
+    normalized = missing_policy.lower() if type(missing_policy) is str else str(missing_policy).lower()
     if normalized not in _MISSING_POLICIES:
-        raise ValidationError(
-            f'missing_policy must be "ignore", "error", or "fill", got "{missing_policy}"'
-        )
+        raise ValidationError(f'missing_policy must be "ignore", "error", or "fill", got "{missing_policy}"')
     return cast(MissingPolicy, normalized)
 
 
@@ -286,11 +273,7 @@ def _has_missing_or_nonfinite(data: Any) -> bool:
     """Return True if array has masked entries or non-finite numeric values."""
     if np.ma.isMaskedArray(data) and np.ma.is_masked(data):
         return True
-    arr = (
-        data.data
-        if np.ma.isMaskedArray(data)
-        else (data if type(data) is np.ndarray else np.asarray(data))
-    )
+    arr = data.data if np.ma.isMaskedArray(data) else (data if type(data) is np.ndarray else np.asarray(data))
     if not np.issubdtype(arr.dtype, np.number):
         return False
     return not bool(np.isfinite(arr).all())
@@ -309,9 +292,7 @@ def _merge_gridfill_kwargs(
         if validated:
             merged.update(validated)
     if merged.get("return_info", False):
-        raise ValidationError(
-            "gridfill_kwargs cannot set return_info=True inside transform methods"
-        )
+        raise ValidationError("gridfill_kwargs cannot set return_info=True inside transform methods")
     merged["inplace"] = False
     merged["return_info"] = False
     return merged
@@ -332,9 +313,7 @@ def _apply_lap_operator_shared(
     operation_name: str,
 ) -> ComplexArray:
     """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
-    resolved_layout, nt, _, spec_2d, batch_shape = obj._prepare_spectral_input(
-        dataspec, operation_name
-    )
+    resolved_layout, nt, _, spec_2d, batch_shape = obj._prepare_spectral_input(dataspec, operation_name)
     if nt == 0:
         return obj._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
     out_2d = _call_backend(
@@ -368,9 +347,7 @@ def _preprocess_scalar_missing_shared(
                 "pass missing_policy='fill' to auto-fill gaps"
             )
         return datagrid
-    merged = _merge_gridfill_kwargs(
-        getattr(obj, "gridfill_kwargs", None), gridfill_kwargs
-    )
+    merged = _merge_gridfill_kwargs(getattr(obj, "gridfill_kwargs", None), gridfill_kwargs)
     if merged.get("mask") is None and not _has_missing_or_nonfinite(datagrid):
         return datagrid
     if "method" not in merged:
@@ -401,13 +378,9 @@ def _preprocess_uv_missing_shared(
                 "pass missing_policy='fill' to auto-fill gaps"
             )
         return ugrid, vgrid
-    merged = _merge_gridfill_kwargs(
-        getattr(obj, "gridfill_kwargs", None), gridfill_kwargs
-    )
+    merged = _merge_gridfill_kwargs(getattr(obj, "gridfill_kwargs", None), gridfill_kwargs)
     has_explicit_mask = (
-        merged.get("mask") is not None
-        or merged.get("mask_u") is not None
-        or merged.get("mask_v") is not None
+        merged.get("mask") is not None or merged.get("mask_u") is not None or merged.get("mask_v") is not None
     )
     if (
         not has_explicit_mask
@@ -420,9 +393,7 @@ def _preprocess_uv_missing_shared(
     return obj.fill_missing_uv(ugrid, vgrid, **merged)
 
 
-def _resolve_lat_order(
-    nlat: int, lat_order: str, lat: FloatArray | None
-) -> tuple[str, bool]:
+def _resolve_lat_order(nlat: int, lat_order: str, lat: FloatArray | None) -> tuple[str, bool]:
     """Validate optional latitude coordinates and resolve south-to-north flag."""
     normalized_order = _validate_lat_order(lat_order)
     if lat is None:
@@ -430,9 +401,7 @@ def _resolve_lat_order(
 
     lat_arr = np.asarray(lat, dtype=np.float64)
     if lat_arr.ndim != 1 or lat_arr.size != nlat:
-        raise ValidationError(
-            f"lat must be rank 1 with length {nlat}, got shape {lat_arr.shape}"
-        )
+        raise ValidationError(f"lat must be rank 1 with length {nlat}, got shape {lat_arr.shape}")
     if not np.isfinite(lat_arr).all():
         raise ValidationError("lat must contain only finite values")
 
@@ -444,13 +413,9 @@ def _resolve_lat_order(
 
     detected_s2n = bool(lat_arr[0] < lat_arr[-1])
     if normalized_order == "north_to_south" and detected_s2n:
-        raise ValidationError(
-            'lat increases south-to-north but lat_order="north_to_south" was specified'
-        )
+        raise ValidationError('lat increases south-to-north but lat_order="north_to_south" was specified')
     if normalized_order == "south_to_north" and not detected_s2n:
-        raise ValidationError(
-            'lat decreases north-to-south but lat_order="south_to_north" was specified'
-        )
+        raise ValidationError('lat decreases north-to-south but lat_order="south_to_north" was specified')
     return normalized_order, detected_s2n
 
 
@@ -480,16 +445,10 @@ def _resolve_public_real_dtype(precision: str, *arrays: np.ndarray) -> np.dtype:
 
 def _resolve_public_complex_dtype(precision: str, *arrays: np.ndarray) -> np.dtype:
     """Resolve the public complex dtype given precision policy and input arrays."""
-    return (
-        _DTYPE_C128
-        if _resolve_public_real_dtype(precision, *arrays) == _DTYPE_F64
-        else _DTYPE_C64
-    )
+    return _DTYPE_C128 if _resolve_public_real_dtype(precision, *arrays) == _DTYPE_F64 else _DTYPE_C64
 
 
-def _infer_ntrunc_from_spec_size(
-    size: int, max_ntrunc: int, check_bounds: bool = True
-) -> int | None:
+def _infer_ntrunc_from_spec_size(size: int, max_ntrunc: int, check_bounds: bool = True) -> int | None:
     """Infer triangular truncation ntrunc from a 1D spectral length, or None."""
     if size < 1:
         return None
@@ -506,53 +465,33 @@ def _resolve_spectral_layout(
 ) -> tuple[str, int, tuple[int, ...]]:
     """Resolve spectral axis position ('c' vs 'legacy'), ntrunc, and batch shape."""
     if data.ndim < 1:
-        raise ValidationError(
-            f"{operation_name} needs at least a rank 1 array, got rank {data.ndim}"
-        )
+        raise ValidationError(f"{operation_name} needs at least a rank 1 array, got rank {data.ndim}")
 
     if data.ndim == 1:
         size = data.shape[0]
-        ntrunc_unbounded = _infer_ntrunc_from_spec_size(
-            size, max_ntrunc, check_bounds=False
-        )
+        ntrunc_unbounded = _infer_ntrunc_from_spec_size(size, max_ntrunc, check_bounds=False)
         if ntrunc_unbounded is None:
-            raise ValidationError(
-                f"{operation_name} got invalid triangular spectral size {size}"
-            )
+            raise ValidationError(f"{operation_name} got invalid triangular spectral size {size}")
         if ntrunc_unbounded > max_ntrunc:
-            raise ValidationError(
-                f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}"
-            )
+            raise ValidationError(f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}")
         return "c", ntrunc_unbounded, ()
 
     if layout == "c":
         size = data.shape[-1]
-        ntrunc_unbounded = _infer_ntrunc_from_spec_size(
-            size, max_ntrunc, check_bounds=False
-        )
+        ntrunc_unbounded = _infer_ntrunc_from_spec_size(size, max_ntrunc, check_bounds=False)
         if ntrunc_unbounded is None:
-            raise ValidationError(
-                f"{operation_name} got invalid triangular spectral size {size}"
-            )
+            raise ValidationError(f"{operation_name} got invalid triangular spectral size {size}")
         if ntrunc_unbounded > max_ntrunc:
-            raise ValidationError(
-                f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}"
-            )
+            raise ValidationError(f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}")
         return "c", ntrunc_unbounded, tuple(data.shape[:-1])
 
     if layout == "legacy":
         size = data.shape[0]
-        ntrunc_unbounded = _infer_ntrunc_from_spec_size(
-            size, max_ntrunc, check_bounds=False
-        )
+        ntrunc_unbounded = _infer_ntrunc_from_spec_size(size, max_ntrunc, check_bounds=False)
         if ntrunc_unbounded is None:
-            raise ValidationError(
-                f"{operation_name} got invalid triangular spectral size {size}"
-            )
+            raise ValidationError(f"{operation_name} got invalid triangular spectral size {size}")
         if ntrunc_unbounded > max_ntrunc:
-            raise ValidationError(
-                f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}"
-            )
+            raise ValidationError(f"ntrunc too large - can be max of {max_ntrunc}, got {ntrunc_unbounded}")
         return "legacy", ntrunc_unbounded, tuple(data.shape[1:])
 
     # layout == "auto"
@@ -578,12 +517,8 @@ def _resolve_spectral_layout(
     for size in (data.shape[0], data.shape[-1]):
         unbounded = _infer_ntrunc_from_spec_size(size, max_ntrunc, check_bounds=False)
         if unbounded is not None and unbounded > max_ntrunc:
-            raise ValidationError(
-                f"ntrunc too large - can be max of {max_ntrunc}, got {unbounded}"
-            )
-    raise ValidationError(
-        f"{operation_name} got invalid triangular spectral shape {data.shape}"
-    )
+            raise ValidationError(f"ntrunc too large - can be max of {max_ntrunc}, got {unbounded}")
+    raise ValidationError(f"{operation_name} got invalid triangular spectral shape {data.shape}")
 
 
 def _restore_spectral_nd(
@@ -613,15 +548,11 @@ def _prepare_spectral_2d(
 ) -> tuple[str, int, int, ComplexArray, tuple[int, ...]]:
     """Validate and normalize spectral input to C-contiguous (nt, nmdim)."""
     arr = data if type(data) is np.ndarray else np.asarray(data)
-    resolved_layout, ntrunc, batch_shape = _resolve_spectral_layout(
-        arr, layout, max_ntrunc, operation_name
-    )
+    resolved_layout, ntrunc, batch_shape = _resolve_spectral_layout(arr, layout, max_ntrunc, operation_name)
     compute_dtype = (
         _resolve_public_complex_dtype(precision, arr)
         if target_dtype is None
-        else (
-            target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype)
-        )
+        else (target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype))
     )
     nt = 1 if not batch_shape else math.prod(batch_shape)
 
@@ -665,25 +596,14 @@ def _prepare_paired_spectral_2d(
         raise ValidationError("paired spectra must have the same shape")
 
     compute_dtype = _resolve_public_complex_dtype(precision, a_arr, b_arr)
-    layout_a, nt_a, ntrunc_a, a_2d, batch_a = prepare_single(
-        a_arr, operation_name, compute_dtype
-    )
-    layout_b, nt_b, ntrunc_b, b_2d, batch_b = prepare_single(
-        b_arr, operation_name, compute_dtype
-    )
-    if (
-        layout_a != layout_b
-        or nt_a != nt_b
-        or ntrunc_a != ntrunc_b
-        or batch_a != batch_b
-    ):
+    layout_a, nt_a, ntrunc_a, a_2d, batch_a = prepare_single(a_arr, operation_name, compute_dtype)
+    layout_b, nt_b, ntrunc_b, b_2d, batch_b = prepare_single(b_arr, operation_name, compute_dtype)
+    if layout_a != layout_b or nt_a != nt_b or ntrunc_a != ntrunc_b or batch_a != batch_b:
         raise ValidationError("paired spectra must have consistent dimensions")
     return layout_a, nt_a, ntrunc_a, a_2d, b_2d, batch_a
 
 
-def _call_backend(
-    func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any
-) -> Any:
+def _call_backend(func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any) -> Any:
     """Invoke a Rust backend function, wrapping unexpected errors as SpherepackError."""
     try:
         return func(*args, **kwargs)
@@ -720,21 +640,13 @@ class _TransformCommonMixin:
         operation_name: str,
     ) -> ComplexArray:
         """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
-        return _apply_lap_operator_shared(
-            self, dataspec, backend_fn, backend_op_name, operation_name
-        )
+        return _apply_lap_operator_shared(self, dataspec, backend_fn, backend_op_name, operation_name)
 
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
-    ) -> ComplexArray:
+    def _invlapspec(self, dataspec: ComplexArray, operation_name: str = "_invlapspec") -> ComplexArray:
         """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
-        return self._apply_lap_operator(
-            dataspec, _spharm_rs.invlap, "invlap", operation_name
-        )
+        return self._apply_lap_operator(dataspec, _spharm_rs.invlap, "invlap", operation_name)
 
-    def _lapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
-    ) -> ComplexArray:
+    def _lapspec(self, dataspec: ComplexArray, operation_name: str = "_lapspec") -> ComplexArray:
         """Apply the forward Laplacian to a scalar spectrum and preserve shape."""
         return self._apply_lap_operator(dataspec, _spharm_rs.lap, "lap", operation_name)
 
@@ -1014,9 +926,7 @@ class Spharmt(_TransformCommonMixin):
         self.max_ntrunc = self._validate_max_ntrunc(self.nlat, max_ntrunc)
         self.precision = self._validate_precision(precision)
         self.layout = _validate_layout(layout)
-        self.lat_order, self.south_to_north = _resolve_lat_order(
-            self.nlat, lat_order, lat
-        )
+        self.lat_order, self.south_to_north = _resolve_lat_order(self.nlat, lat_order, lat)
         self.missing_policy = _validate_missing_policy(missing_policy)
         self.gridfill_kwargs = _validate_gridfill_kwargs(gridfill_kwargs)
 
@@ -1031,9 +941,7 @@ class Spharmt(_TransformCommonMixin):
             operation_name="RustSpharmCore initialization",
         )
 
-    def _validate_inputs(
-        self, nlon: int, nlat: int, rsphere: float, gridtype: str, legfunc: str
-    ) -> None:
+    def _validate_inputs(self, nlon: int, nlat: int, rsphere: float, gridtype: str, legfunc: str) -> None:
         """Validate all constructor parameters with descriptive error messages."""
         validators = [
             (
@@ -1061,8 +969,7 @@ class Spharmt(_TransformCommonMixin):
         plane = int(nlat) * int(nlon)
         if plane > MAX_GRID_POINTS:
             raise ValidationError(
-                f"grid size nlat * nlon ({plane}) must be <= {MAX_GRID_POINTS} "
-                f"(nlat={nlat}, nlon={nlon})"
+                f"grid size nlat * nlon ({plane}) must be <= {MAX_GRID_POINTS} (nlat={nlat}, nlon={nlon})"
             )
 
     @staticmethod
@@ -1070,17 +977,11 @@ class Spharmt(_TransformCommonMixin):
         """Validate optional maximum truncation degree against grid resolution."""
         if max_ntrunc is None:
             return nlat - 1
-        if isinstance(max_ntrunc, bool) or not isinstance(
-            max_ntrunc, (int, np.integer)
-        ):
-            raise ValidationError(
-                f"max_ntrunc must be an integer or None, got {type(max_ntrunc).__name__}"
-            )
+        if isinstance(max_ntrunc, bool) or not isinstance(max_ntrunc, (int, np.integer)):
+            raise ValidationError(f"max_ntrunc must be an integer or None, got {type(max_ntrunc).__name__}")
         val = int(max_ntrunc)
         if val < 0 or val > nlat - 1:
-            raise ValidationError(
-                f"max_ntrunc must be between 0 and {nlat - 1}, got {val}"
-            )
+            raise ValidationError(f"max_ntrunc must be between 0 and {nlat - 1}, got {val}")
         return val
 
     @staticmethod
@@ -1099,9 +1000,7 @@ class Spharmt(_TransformCommonMixin):
 
     def _public_complex_dtype(self, *arrays: np.ndarray) -> np.dtype:
         """Resolve the public complex output dtype for this instance."""
-        return _resolve_public_complex_dtype(
-            getattr(self, "precision", "auto"), *arrays
-        )
+        return _resolve_public_complex_dtype(getattr(self, "precision", "auto"), *arrays)
 
     def __setattr__(self, key: str, val: Any) -> None:
         """Prevent modification of read-only instance variables."""
@@ -1128,21 +1027,16 @@ class Spharmt(_TransformCommonMixin):
             f"max_ntrunc={self.max_ntrunc:d})"
         )
 
-    def _resolve_grid_layout(
-        self, data: np.ndarray, operation_name: str
-    ) -> tuple[str, tuple[int, ...]]:
+    def _resolve_grid_layout(self, data: np.ndarray, operation_name: str) -> tuple[str, tuple[int, ...]]:
         """Validate grid rank/dimensions and resolve 'c' vs 'legacy' layout."""
         if data.ndim < 2:
-            raise ValidationError(
-                f"{operation_name} needs at least a rank 2 array, got rank {data.ndim}"
-            )
+            raise ValidationError(f"{operation_name} needs at least a rank 2 array, got rank {data.ndim}")
 
         layout = getattr(self, "layout", "auto")
         if layout == "c":
             if data.shape[-2:] != (self.nlat, self.nlon):
                 raise ValidationError(
-                    f"{operation_name} needs trailing grid shape ({self.nlat}, {self.nlon}), "
-                    f"got {data.shape}"
+                    f"{operation_name} needs trailing grid shape ({self.nlat}, {self.nlon}), got {data.shape}"
                 )
             return "c", data.shape[:-2]
 
@@ -1175,8 +1069,7 @@ class Spharmt(_TransformCommonMixin):
             return "c", data.shape[:-2]
 
         raise ValidationError(
-            f"{operation_name} needs an array of size {self.nlat} by {self.nlon}, "
-            f"got {data.shape}"
+            f"{operation_name} needs an array of size {self.nlat} by {self.nlon}, got {data.shape}"
         )
 
     def _prepare_grid_input(
@@ -1191,11 +1084,7 @@ class Spharmt(_TransformCommonMixin):
         compute_dtype = (
             self._public_real_dtype(arr)
             if target_dtype is None
-            else (
-                target_dtype
-                if type(target_dtype) is np.dtype
-                else np.dtype(target_dtype)
-            )
+            else (target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype))
         )
         nt = 1 if not batch_shape else math.prod(batch_shape)
 
@@ -1207,9 +1096,7 @@ class Spharmt(_TransformCommonMixin):
                 c_3d = np.ascontiguousarray(reshaped, dtype=compute_dtype)
         else:
             reshaped = arr.reshape(self.nlat, self.nlon, nt)
-            c_3d = np.ascontiguousarray(
-                np.moveaxis(reshaped, -1, 0), dtype=compute_dtype
-            )
+            c_3d = np.ascontiguousarray(np.moveaxis(reshaped, -1, 0), dtype=compute_dtype)
 
         return resolved_layout, nt, c_3d, batch_shape
 
@@ -1286,9 +1173,7 @@ class Spharmt(_TransformCommonMixin):
         output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
         """Restore (nt, nmdim) Rust output to caller's shape and dtype."""
-        return _restore_spectral_nd(
-            spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype
-        )
+        return _restore_spectral_nd(spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype)
 
     def _validate_ntrunc(self, ntrunc: int | None, max_allowed: int) -> int:
         """Validate and return appropriate ntrunc value."""
@@ -1296,9 +1181,7 @@ class Spharmt(_TransformCommonMixin):
             return max_allowed
         ntrunc = int(ntrunc)
         if ntrunc < 0 or ntrunc > max_allowed:
-            raise ValidationError(
-                f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}"
-            )
+            raise ValidationError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
         return ntrunc
 
     # Legacy internal validation/restoration compatibility helpers
@@ -1313,9 +1196,7 @@ class Spharmt(_TransformCommonMixin):
         self, data: ComplexArray, operation_name: str
     ) -> tuple[int, int, ComplexArray, tuple[int, ...]]:
         """Validate spectral data and return flattened C-order (nt, nmdim) array."""
-        _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(
-            data, operation_name
-        )
+        _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(data, operation_name)
         return nt, ntrunc, c_2d, batch_shape
 
     def _restore_grid_shape(
@@ -1338,23 +1219,17 @@ class Spharmt(_TransformCommonMixin):
         mode = "c" if getattr(self, "layout", "auto") == "c" else "legacy"
         return self._restore_spectral_output(dataspec, mode, extra_shape, output_dtype)
 
-    def _spectogrd_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> tuple[FloatArray, FloatArray]:
+    def _spectogrd_pair(self, spec_a: ComplexArray, spec_b: ComplexArray) -> tuple[FloatArray, FloatArray]:
         """Synthesize two scalar spectra together through one batched call."""
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "_spectogrd_pair")
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            spec_a, spec_b, "_spectogrd_pair"
         )
         if nt == 0:
-            real_dtype = np.dtype(
-                np.float64 if a_2d.dtype == np.complex128 else np.float32
-            )
+            real_dtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=real_dtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
             )
 
         stacked = np.concatenate((a_2d, b_2d), axis=0)
@@ -1384,19 +1259,13 @@ class Spharmt(_TransformCommonMixin):
                 f'{operation_name} invalid component "{component}"; expected "div" or "vrt"'
             )
 
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            dataspec, operation_name
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(dataspec, operation_name)
         if nt == 0:
-            real_dtype = np.dtype(
-                np.float64 if spec_2d.dtype == np.complex128 else np.float32
-            )
+            real_dtype = np.dtype(np.float64 if spec_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=real_dtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
             )
 
         zeros = np.zeros_like(spec_2d)
@@ -1451,18 +1320,12 @@ class Spharmt(_TransformCommonMixin):
                     missing_policy=missing_policy,
                     gridfill_kwargs=gridfill_kwargs,
                 )
-        datagrid = self._preprocess_scalar_missing(
-            datagrid, "grdtospec", missing_policy, gridfill_kwargs
-        )
-        resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(
-            datagrid, "grdtospec"
-        )
+        datagrid = self._preprocess_scalar_missing(datagrid, "grdtospec", missing_policy, gridfill_kwargs)
+        resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(datagrid, "grdtospec")
         ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if grid_3d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if grid_3d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -1476,9 +1339,7 @@ class Spharmt(_TransformCommonMixin):
         )
         return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
 
-    def spectogrd(
-        self, dataspec: ComplexArray, *, workers: int | None = None
-    ) -> FloatArray:
+    def spectogrd(self, dataspec: ComplexArray, *, workers: int | None = None) -> FloatArray:
         """
         Spectral to grid transform (spherical harmonic synthesis).
 
@@ -1492,13 +1353,9 @@ class Spharmt(_TransformCommonMixin):
         if workers is not None:
             with _set_workers(workers):
                 return self.spectogrd(dataspec)
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            dataspec, "spectogrd"
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(dataspec, "spectogrd")
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if spec_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if spec_2d.dtype == np.complex128 else np.float32)
             return self._restore_grid_output(
                 np.empty((0, self.nlat, self.nlon), dtype=rdtype),
                 resolved_layout,
@@ -1542,15 +1399,11 @@ class Spharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_3d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_3d.dtype == np.float64 else np.complex64)
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(
-                    empty.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -1595,9 +1448,7 @@ class Spharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_3d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_3d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -1641,9 +1492,7 @@ class Spharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_3d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_3d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -1671,19 +1520,15 @@ class Spharmt(_TransformCommonMixin):
                 return self.getuv(vrtspec, divspec)
         if np.shape(vrtspec) != np.shape(divspec):
             raise ValidationError("vrtspec and divspec must have the same shape")
-        resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(vrtspec, divspec, "getuv")
+        resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            vrtspec, divspec, "getuv"
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if vrt_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if vrt_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
             )
 
         u_3d, v_3d = _call_backend(
@@ -1839,9 +1684,7 @@ class Spharmt(_TransformCommonMixin):
         if "getvrtdivspec" in self.__dict__:
             vrtspec, divspec = self.getvrtdivspec(ugrid, vgrid, ntrunc)
             if np.shape(vrtspec) != np.shape(divspec):
-                raise ValidationError(
-                    "vorticity and divergence spectra have inconsistent dimensions"
-                )
+                raise ValidationError("vorticity and divergence spectra have inconsistent dimensions")
             return (
                 self._invlapspec(vrtspec, "getpsichispec"),
                 self._invlapspec(divspec, "getpsichispec"),
@@ -1853,15 +1696,11 @@ class Spharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc, self.max_ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_3d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_3d.dtype == np.float64 else np.complex64)
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(
-                    empty.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -1872,12 +1711,8 @@ class Spharmt(_TransformCommonMixin):
             south_to_north=self.south_to_north,
             operation_name="getpsichispec transform",
         )
-        psi_2d = _call_backend(
-            _spharm_rs.invlap, vrt_2d, self.rsphere, operation_name="invlap"
-        )
-        chi_2d = _call_backend(
-            _spharm_rs.invlap, div_2d, self.rsphere, operation_name="invlap"
-        )
+        psi_2d = _call_backend(_spharm_rs.invlap, vrt_2d, self.rsphere, operation_name="invlap")
+        chi_2d = _call_backend(_spharm_rs.invlap, div_2d, self.rsphere, operation_name="invlap")
         return (
             self._restore_spectral_output(psi_2d, resolved_layout, batch_shape),
             self._restore_spectral_output(chi_2d, resolved_layout, batch_shape),
@@ -1904,9 +1739,7 @@ class Spharmt(_TransformCommonMixin):
                     gridfill_kwargs=gridfill_kwargs,
                 )
         if missing_policy is None and gridfill_kwargs is None:
-            return self.getpsichi_component(
-                ugrid, vgrid, ntrunc, component="psi", operation_name="getpsi"
-            )
+            return self.getpsichi_component(ugrid, vgrid, ntrunc, component="psi", operation_name="getpsi")
         return self.getpsichi_component(
             ugrid,
             vgrid,
@@ -1938,9 +1771,7 @@ class Spharmt(_TransformCommonMixin):
                     gridfill_kwargs=gridfill_kwargs,
                 )
         if missing_policy is None and gridfill_kwargs is None:
-            return self.getpsichi_component(
-                ugrid, vgrid, ntrunc, component="chi", operation_name="getchi"
-            )
+            return self.getpsichi_component(ugrid, vgrid, ntrunc, component="chi", operation_name="getchi")
         return self.getpsichi_component(
             ugrid,
             vgrid,
@@ -1971,9 +1802,7 @@ class Spharmt(_TransformCommonMixin):
                     missing_policy=missing_policy,
                     gridfill_kwargs=gridfill_kwargs,
                 )
-        ugrid, vgrid = self._preprocess_uv_missing(
-            ugrid, vgrid, "getpsichi", missing_policy, gridfill_kwargs
-        )
+        ugrid, vgrid = self._preprocess_uv_missing(ugrid, vgrid, "getpsichi", missing_policy, gridfill_kwargs)
         resolved_layout, nt, u_3d, v_3d, batch_shape = self._prepare_paired_grid_inputs(
             ugrid, vgrid, "getpsichi"
         )
@@ -1998,26 +1827,18 @@ class Spharmt(_TransformCommonMixin):
             self._restore_grid_output(chi_3d, resolved_layout, batch_shape),
         )
 
-    def getgrad(
-        self, chispec: ComplexArray, *, workers: int | None = None
-    ) -> tuple[FloatArray, FloatArray]:
+    def getgrad(self, chispec: ComplexArray, *, workers: int | None = None) -> tuple[FloatArray, FloatArray]:
         """Compute vector gradient from spectral coefficients."""
         if workers is not None:
             with _set_workers(workers):
                 return self.getgrad(chispec)
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            chispec, "getgrad"
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(chispec, "getgrad")
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if spec_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if spec_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
             )
 
         u_3d, v_3d = _call_backend(
@@ -2042,23 +1863,17 @@ class Spharmt(_TransformCommonMixin):
         if workers is not None:
             with _set_workers(workers):
                 return self.getgrad_pair(spec_a, spec_b)
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            spec_a, spec_b, "getgrad_pair"
         )
         if nt == 0:
             rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
             empty_3d = np.empty((0, self.nlat, self.nlon), dtype=rdtype)
             return (
                 self._restore_grid_output(empty_3d, resolved_layout, batch_shape),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
-                self._restore_grid_output(
-                    empty_3d.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
+                self._restore_grid_output(empty_3d.copy(), resolved_layout, batch_shape),
             )
 
         au, av, bu, bv = _call_backend(
@@ -2084,12 +1899,8 @@ class Spharmt(_TransformCommonMixin):
         gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply isotropic spectral smoothing to grid data."""
-        datagrid = self._preprocess_scalar_missing(
-            datagrid, "specsmooth", missing_policy, gridfill_kwargs
-        )
-        resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(
-            datagrid, "specsmooth"
-        )
+        datagrid = self._preprocess_scalar_missing(datagrid, "specsmooth", missing_policy, gridfill_kwargs)
+        resolved_layout, nt, grid_3d, batch_shape = self._prepare_grid_input(datagrid, "specsmooth")
         smooth_arr = np.asarray(smooth)
         if smooth_arr.ndim != 1 or smooth_arr.shape[0] != self.nlat:
             raise ValidationError(
@@ -2184,9 +1995,7 @@ def regrid(
     datagrid_arr = np.asarray(datagrid)
 
     if datagrid_arr.ndim < 2:
-        raise ValidationError(
-            f"regrid needs at least a rank 2 array, got rank {datagrid_arr.ndim}"
-        )
+        raise ValidationError(f"regrid needs at least a rank 2 array, got rank {datagrid_arr.ndim}")
 
     # Validate horizontal shape according to grdin.layout
     grdin._resolve_grid_layout(datagrid_arr, "regrid")
@@ -2204,15 +2013,11 @@ def regrid(
             getattr(grdin, "max_ntrunc", grdin.nlat - 1),
         )
 
-    datagrid = grdin._preprocess_scalar_missing(
-        datagrid, "regrid", missing_policy, gridfill_kwargs
-    )
+    datagrid = grdin._preprocess_scalar_missing(datagrid, "regrid", missing_policy, gridfill_kwargs)
     dataspec = grdin.grdtospec(datagrid, ntrunc, missing_policy="ignore")
 
     if smooth_arr is not None:
-        resolved_layout, nt, _, spec_2d, batch_shape = grdin._prepare_spectral_input(
-            dataspec, "regrid"
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = grdin._prepare_spectral_input(dataspec, "regrid")
         if nt > 0:
             smooth_dtype = np.float64 if spec_2d.dtype == np.complex128 else np.float32
             smoothed_2d = _call_backend(
@@ -2221,9 +2026,7 @@ def regrid(
                 np.ascontiguousarray(smooth_arr, dtype=smooth_dtype),
                 operation_name="regrid multsmoothfact",
             )
-            dataspec = grdin._restore_spectral_output(
-                smoothed_2d, resolved_layout, batch_shape
-            )
+            dataspec = grdin._restore_spectral_output(smoothed_2d, resolved_layout, batch_shape)
 
     return grdout.spectogrd(dataspec)
 
@@ -2239,9 +2042,7 @@ def _apply_standalone_lap_like(
     try:
         rsphere_val = float(rsphere)
     except (TypeError, ValueError) as exc:
-        raise ValidationError(
-            f"rsphere must be a positive number, got {rsphere!r}"
-        ) from exc
+        raise ValidationError(f"rsphere must be a positive number, got {rsphere!r}") from exc
     if not math.isfinite(rsphere_val) or rsphere_val <= 0.0:
         raise ValidationError(f"rsphere must be positive, got {rsphere}")
 
@@ -2288,9 +2089,7 @@ def invlap(
     Supports 1D ``(nmdim,)``, C-order ``(..., nmdim)``, and legacy ``(nmdim, ...)``
     arrays while preserving ``complex64``/``complex128`` precision and input layout.
     """
-    return _apply_standalone_lap_like(
-        dataspec, rsphere, layout, _spharm_rs.invlap, "invlap"
-    )
+    return _apply_standalone_lap_like(dataspec, rsphere, layout, _spharm_rs.invlap, "invlap")
 
 
 def gaussian_lats_wts(nlat: int) -> tuple[FloatArray, FloatArray]:
@@ -2347,9 +2146,7 @@ def legendre(lat: float, ntrunc: int) -> FloatArray:
         raise SpherepackError(f"Failed to compute Legendre functions: {exc}") from exc
 
 
-def specintrp(
-    lon: float, dataspec: ComplexArray, legfuncs: FloatArray
-) -> float | complex:
+def specintrp(lon: float, dataspec: ComplexArray, legfuncs: FloatArray) -> float | complex:
     """Spectral interpolation to arbitrary point on sphere."""
     spec_arr = np.asarray(dataspec)
     leg_arr = np.asarray(legfuncs)

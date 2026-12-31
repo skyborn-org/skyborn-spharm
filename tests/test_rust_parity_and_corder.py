@@ -24,9 +24,7 @@ from skybornspharm import (  # noqa: E402
     specintrp,
 )
 
-ORACLE_PATH = (
-    Path(__file__).resolve().parent / "_fortran_ref" / "_spherepack.cpython-314-darwin.so"
-)
+ORACLE_PATH = Path(__file__).resolve().parent / "_fortran_ref" / "_spherepack.cpython-314-darwin.so"
 
 
 def _load_fortran_oracle():
@@ -72,12 +70,7 @@ class _FortranSpharmOracle:
             self.wvhses, e4 = oracle_mod.vhsesi(nlat, nlon, lvhaes, lwork_v, 2 * (nlat + 1))
             assert (e1, e2, e3, e4) == (0, 0, 0, 0)
         elif (gridtype, legfunc) == ("regular", "computed"):
-            lshaec = (
-                2 * nlat * n2
-                + 3 * ((n1 - 2) * (nlat + nlat - n1 - 1)) // 2
-                + nlon
-                + 15
-            )
+            lshaec = 2 * nlat * n2 + 3 * ((n1 - 2) * (nlat + nlat - n1 - 1)) // 2 + nlon + 15
             self.wshaec, e1 = oracle_mod.shaeci(nlat, nlon, lshaec, 2 * (nlat + 1))
             self.wshsec, e2 = oracle_mod.shseci(nlat, nlon, lshaec, 2 * (nlat + 1))
             lvhaec = 4 * nlat * n2 + 3 * max(n1 - 2, 0) * (2 * nlat - n1 - 1) + nlon + 15
@@ -85,12 +78,7 @@ class _FortranSpharmOracle:
             self.wvhsec, e4 = oracle_mod.vhseci(nlat, nlon, lvhaec, 2 * (nlat + 1))
             assert (e1, e2, e3, e4) == (0, 0, 0, 0)
         elif (gridtype, legfunc) == ("gaussian", "stored"):
-            lshags = (
-                nlat * (3 * (n1 + n2) - 2)
-                + (n1 - 1) * (n2 * (2 * nlat - n1) - 3 * n1) // 2
-                + nlon
-                + 15
-            )
+            lshags = nlat * (3 * (n1 + n2) - 2) + (n1 - 1) * (n2 * (2 * nlat - n1) - 3 * n1) // 2 + nlon + 15
             self.wshags, e1 = oracle_mod.shagsi(
                 nlat, nlon, lshags, 4 * nlat * (nlat + 2) + 2, nlat * (nlat + 4)
             )
@@ -102,24 +90,14 @@ class _FortranSpharmOracle:
             self.wvhsgs, e4 = oracle_mod.vhsgsi(nlat, nlon, lvhsgs, ldwork_v)
             assert (e1, e3, e4) == (0, 0, 0)
         elif (gridtype, legfunc) == ("gaussian", "computed"):
-            lshagc = (
-                nlat * (2 * n2 + 3 * n1 - 2) + 3 * n1 * (1 - n1) // 2 + nlon + 15
-            )
+            lshagc = nlat * (2 * n2 + 3 * n1 - 2) + 3 * n1 * (1 - n1) // 2 + nlon + 15
             ldwork = nlat * (nlat + 4)
             self.wshagc, e1 = oracle_mod.shagci(nlat, nlon, lshagc, ldwork)
             self.wshsgc = self.wshagc
-            lvhagc = (
-                4 * nlat * n2
-                + 3 * max(n1 - 2, 0) * (2 * nlat - n1 - 1)
-                + nlon
-                + n2
-                + 15
-            )
+            lvhagc = 4 * nlat * n2 + 3 * max(n1 - 2, 0) * (2 * nlat - n1 - 1) + nlon + n2 + 15
             ldwork_v = 2 * nlat * (nlat + 1) + 1
             self.wvhagc, e3 = oracle_mod.vhagci(nlat, nlon, lvhagc, ldwork_v)
-            lvhsgc = (
-                4 * nlat * n2 + 3 * max(n1 - 2, 0) * (2 * nlat - n1 - 1) + nlon + 15
-            )
+            lvhsgc = 4 * nlat * n2 + 3 * max(n1 - 2, 0) * (2 * nlat - n1 - 1) + nlon + 15
             self.wvhsgc, e4 = oracle_mod.vhsgci(nlat, nlon, lvhsgc, ldwork_v)
             assert (e1, e3, e4) == (0, 0, 0)
         else:
@@ -204,17 +182,13 @@ class _FortranSpharmOracle:
             return vrt[:, 0], div[:, 0]
         return vrt.reshape((vrt.shape[0],) + extra), div.reshape((div.shape[0],) + extra)
 
-    def getvrtspec(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
-    ) -> np.ndarray:
+    def getvrtspec(self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None) -> np.ndarray:
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         _, _, cr, ci, extra = self._vha(u, v, 2)
         vrt = self.mod.twodtooned_vrt(cr, ci, ntrunc, self.rsphere)
         return vrt[:, 0] if not extra else vrt.reshape((vrt.shape[0],) + extra)
 
-    def getdivspec(
-        self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None
-    ) -> np.ndarray:
+    def getdivspec(self, u: np.ndarray, v: np.ndarray, ntrunc: int | None = None) -> np.ndarray:
         ntrunc = self.nlat - 1 if ntrunc is None else ntrunc
         br, bi, _, _, extra = self._vha(u, v, 1)
         div = self.mod.twodtooned_div(br, bi, ntrunc, self.rsphere)
@@ -302,18 +276,14 @@ class _FortranReducedOracle:
     def grdtospec(self, grid: np.ndarray, ntrunc: int) -> np.ndarray:
         b, _, _ = self._basis(ntrunc)
         g2d = np.asfortranarray(grid[:, np.newaxis] if grid.ndim == 1 else grid, dtype=np.float32)
-        spec, ierr = self.mod.reduced_gaussian_grdtospec(
-            g2d, self.pl, self.weights, b, ntrunc
-        )
+        spec, ierr = self.mod.reduced_gaussian_grdtospec(g2d, self.pl, self.weights, b, ntrunc)
         assert ierr == 0
         return spec[:, 0] if grid.ndim == 1 else spec
 
     def spectogrd(self, spec: np.ndarray, ntrunc: int) -> np.ndarray:
         _, b_t, _ = self._basis(ntrunc)
         s2d = np.asfortranarray(spec[:, np.newaxis] if spec.ndim == 1 else spec, dtype=np.complex64)
-        grid, ierr = self.mod.reduced_gaussian_spectogrd(
-            s2d, self.pl, b_t, ntrunc, self.npoints
-        )
+        grid, ierr = self.mod.reduced_gaussian_spectogrd(s2d, self.pl, b_t, ntrunc, self.npoints)
         assert ierr == 0
         return grid[:, 0] if spec.ndim == 1 else grid
 
@@ -401,9 +371,7 @@ def test_utilities_and_spectral_operators_differential_parity(oracle_mod):
     rng = np.random.default_rng(20261128)
     ntrunc = 12
     nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-    spec_1d = (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)).astype(
-        np.complex64
-    )
+    spec_1d = (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)).astype(np.complex64)
     spec_1d[: ntrunc + 1] = spec_1d[: ntrunc + 1].real.astype(np.complex64)
 
     f_leg = oracle_mod.getlegfunc(37.5, ntrunc)
@@ -413,9 +381,9 @@ def test_utilities_and_spectral_operators_differential_parity(oracle_mod):
     np.testing.assert_allclose(r_val, f_val, rtol=1e-5, atol=1e-5)
 
     # Batch complex64 and complex128 lap / invlap / multsmoothfact
-    spec_batch_c64 = (
-        rng.standard_normal((5, nmdim)) + 1j * rng.standard_normal((5, nmdim))
-    ).astype(np.complex64)
+    spec_batch_c64 = (rng.standard_normal((5, nmdim)) + 1j * rng.standard_normal((5, nmdim))).astype(
+        np.complex64
+    )
     smooth_f32 = np.linspace(1.0, 0.2, ntrunc + 1, dtype=np.float32)
     rsphere = 6.3712e6
     f_spec_for = np.asfortranarray(spec_batch_c64.T)
@@ -452,17 +420,11 @@ def test_utilities_and_spectral_operators_differential_parity(oracle_mod):
 @pytest.mark.parametrize("gridtype", ["regular", "gaussian"])
 @pytest.mark.parametrize("legfunc", ["stored", "computed"])
 @pytest.mark.parametrize(("nlat", "nlon"), [(19, 36), (32, 64)])
-def test_spharmt_differential_parity_float32_and_float64(
-    oracle_mod, gridtype, legfunc, nlat, nlon
-):
+def test_spharmt_differential_parity_float32_and_float64(oracle_mod, gridtype, legfunc, nlat, nlon):
     """Verify full transform parity against Fortran oracle in float32 and float64."""
     rng = np.random.default_rng(100 + nlat + (1 if gridtype == "gaussian" else 0))
-    oracle = _FortranSpharmOracle(
-        oracle_mod, nlon=nlon, nlat=nlat, gridtype=gridtype, legfunc=legfunc
-    )
-    rust_legacy = Spharmt(
-        nlon=nlon, nlat=nlat, gridtype=gridtype, legfunc=legfunc, layout="legacy"
-    )
+    oracle = _FortranSpharmOracle(oracle_mod, nlon=nlon, nlat=nlat, gridtype=gridtype, legfunc=legfunc)
+    rust_legacy = Spharmt(nlon=nlon, nlat=nlat, gridtype=gridtype, legfunc=legfunc, layout="legacy")
     rust_c = SpharmTransform(nlon=nlon, nlat=nlat, gridtype=gridtype, legfunc=legfunc)
 
     # Create smooth bandlimited scalar and vector fields so even float32 roundtrip is crisp
@@ -568,12 +530,8 @@ def test_reduced_gaussian_differential_parity_float32_and_float64(oracle_mod):
     r_vrt, r_div = rust_leg.getvrtdivspec(u_f, v_f, ntrunc=ntrunc)
     np.testing.assert_allclose(r_vrt, f_vrt, rtol=2e-5, atol=1e-11)
     np.testing.assert_allclose(r_div, f_div, rtol=2e-5, atol=1e-11)
-    np.testing.assert_allclose(
-        rust_leg.getvrtspec(u_f, v_f, ntrunc=ntrunc), r_vrt, rtol=1e-6, atol=1e-12
-    )
-    np.testing.assert_allclose(
-        rust_leg.getdivspec(u_f, v_f, ntrunc=ntrunc), r_div, rtol=1e-6, atol=1e-12
-    )
+    np.testing.assert_allclose(rust_leg.getvrtspec(u_f, v_f, ntrunc=ntrunc), r_vrt, rtol=1e-6, atol=1e-12)
+    np.testing.assert_allclose(rust_leg.getdivspec(u_f, v_f, ntrunc=ntrunc), r_div, rtol=1e-6, atol=1e-12)
 
     f_u, f_v = oracle.getuv(f_vrt, f_div, ntrunc)
     r_u, r_v = rust_leg.getuv(r_vrt, r_div)
@@ -592,14 +550,10 @@ def test_reduced_gaussian_differential_parity_float32_and_float64(oracle_mod):
     r_spec_c = rust_c.grdtospec(s_c64, ntrunc=ntrunc)
     assert r_spec_c.shape == (2, 2, (ntrunc + 1) * (ntrunc + 2) // 2)
     assert r_spec_c.dtype == np.complex128
-    np.testing.assert_allclose(
-        r_spec_c.reshape(4, -1).T, f_spec, rtol=2e-5, atol=2e-5
-    )
+    np.testing.assert_allclose(r_spec_c.reshape(4, -1).T, f_spec, rtol=2e-5, atol=2e-5)
     r_grd_c = rust_c.spectogrd(r_spec_c)
     assert r_grd_c.shape == (2, 2, npts) and r_grd_c.dtype == np.float64
-    np.testing.assert_allclose(
-        rust_c.grdtospec(r_grd_c, ntrunc=ntrunc), r_spec_c, rtol=1e-11, atol=1e-11
-    )
+    np.testing.assert_allclose(rust_c.grdtospec(r_grd_c, ntrunc=ntrunc), r_spec_c, rtol=1e-11, atol=1e-11)
     r_vrt_c, r_div_c = rust_c.getvrtdivspec(u_c64, v_c64, ntrunc=ntrunc)
     r_u_c, r_v_c = rust_c.getuv(r_vrt_c, r_div_c)
     assert r_u_c.shape == (2, 2, npts) and r_v_c.shape == (2, 2, npts)
@@ -723,13 +677,9 @@ def test_south_to_north_autodetect_and_zero_copy(gridtype, dtype):
 
     # Validation errors on contradictory lat / lat_order or non-monotonic lat
     with pytest.raises(ValidationError):
-        SpharmTransform(
-            nlon=nlon, nlat=nlat, gridtype=gridtype, lat=lat_s2n, lat_order="N2S"
-        )
+        SpharmTransform(nlon=nlon, nlat=nlat, gridtype=gridtype, lat=lat_s2n, lat_order="N2S")
     with pytest.raises(ValidationError):
-        SpharmTransform(
-            nlon=nlon, nlat=nlat, gridtype=gridtype, lat=lat_n2s, lat_order="S2N"
-        )
+        SpharmTransform(nlon=nlon, nlat=nlat, gridtype=gridtype, lat=lat_n2s, lat_order="S2N")
     bad_lat = lat_n2s.copy()
     bad_lat[3] = bad_lat[4]
     with pytest.raises(ValidationError):
@@ -785,8 +735,8 @@ def test_canonical_aliases_and_reduced_psi_chi_parity():
     """Verify SpherepackError, ReducedGaussianTransform, and ReducedGaussianSpharmt psi/chi."""
     from skybornspharm import (
         ReducedGaussianTransform,
-        SpherepackError,
         SpheremackError,
+        SpherepackError,
         getspecindx,
     )
 
@@ -860,22 +810,14 @@ def test_4d_and_5d_zero_copy_reshape_and_exact_parity():
         rec_3d = sp_c.spectogrd(spec_3d)
         assert rec_nd.shape == batch_shape + (nlat, nlon)
         assert rec_nd.dtype == dtype
-        np.testing.assert_allclose(
-            rec_nd, rec_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0
-        )
+        np.testing.assert_allclose(rec_nd, rec_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0)
 
         psi_nd, chi_nd = sp_c.getpsichi(u_nd, v_nd, ntrunc=11)
-        psi_3d, chi_3d = sp_c.getpsichi(
-            u_nd.reshape(nt, nlat, nlon), v_nd.reshape(nt, nlat, nlon), ntrunc=11
-        )
+        psi_3d, chi_3d = sp_c.getpsichi(u_nd.reshape(nt, nlat, nlon), v_nd.reshape(nt, nlat, nlon), ntrunc=11)
         assert psi_nd.shape == batch_shape + (nlat, nlon)
         assert chi_nd.shape == batch_shape + (nlat, nlon)
-        np.testing.assert_allclose(
-            psi_nd, psi_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0
-        )
-        np.testing.assert_allclose(
-            chi_nd, chi_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0
-        )
+        np.testing.assert_allclose(psi_nd, psi_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0)
+        np.testing.assert_allclose(chi_nd, chi_3d.reshape(batch_shape + (nlat, nlon)), rtol=0, atol=0)
 
     # Legacy 4D shape (nlat, nlon, 4, 3) also roundtrips identically to flattened 3D
     u_4d = rng.standard_normal((4, 3, nlat, nlon)).astype(np.float32)
@@ -929,9 +871,7 @@ def test_public_invlap_and_invlapspec_apis():
     expected_scale[nonzero] = -(rsphere**2) / (indxn[nonzero] * (indxn[nonzero] + 1))
 
     # 1. Exact analytical values, n=0 zeroing, and 1D / 3D / 4D C-order & legacy layouts
-    spec_1d_64 = (
-        rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)
-    ).astype(np.complex128)
+    spec_1d_64 = (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)).astype(np.complex128)
     spec_1d_64[0] = 5.0 + 2.0j
     inv_1d_64 = invlap(spec_1d_64, rsphere=rsphere)
     assert inv_1d_64.shape == (nmdim,)
@@ -951,10 +891,9 @@ def test_public_invlap_and_invlapspec_apis():
         atol=1e-6,
     )
 
-    spec_4d_c = (
-        rng.standard_normal((2, 3, 4, nmdim))
-        + 1j * rng.standard_normal((2, 3, 4, nmdim))
-    ).astype(np.complex64)
+    spec_4d_c = (rng.standard_normal((2, 3, 4, nmdim)) + 1j * rng.standard_normal((2, 3, 4, nmdim))).astype(
+        np.complex64
+    )
     inv_4d_c = invlap(spec_4d_c, rsphere=rsphere, layout="c")
     assert inv_4d_c.shape == (2, 3, 4, nmdim)
     assert inv_4d_c.dtype == np.complex64
@@ -1023,4 +962,3 @@ def test_public_invlap_and_invlapspec_apis():
         invlap(np.zeros(7, dtype=np.complex128))
     with pytest.raises(ValidationError, match="invalid triangular spectral"):
         invlap(np.zeros((2, 7), dtype=np.complex128), layout="c")
-

@@ -35,7 +35,7 @@ pip install skyborn
 from skyborn.spharm import Spharmt
 
 # Create spherical harmonic transform instance
-sht = Spharmt(nlon=144, nlat=73, gridtype='gaussian')
+sht = Spharmt(nlon=144, nlat=73, gridtype="gaussian")
 
 # Perform grid to spectral transform
 spectral_coeffs = sht.grdtospec(grid_data)

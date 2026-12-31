@@ -20,9 +20,7 @@ except Exception:
     Spharmt = None
     SPHARM_AVAILABLE = False
 
-pytestmark = pytest.mark.skipif(
-    not SPHARM_AVAILABLE, reason="spharm module not available"
-)
+pytestmark = pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
 
 
 def _grid_and_pl(variant):

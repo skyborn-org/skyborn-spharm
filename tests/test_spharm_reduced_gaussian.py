@@ -51,9 +51,7 @@ def test_reduced_gaussian_low_truncation_roundtrip_on_varying_pl():
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
     rng = np.random.default_rng(20260509)
-    spec = (
-        rng.standard_normal((nspec, 3)) + 1j * rng.standard_normal((nspec, 3))
-    ).astype(np.complex64)
+    spec = (rng.standard_normal((nspec, 3)) + 1j * rng.standard_normal((nspec, 3))).astype(np.complex64)
     spec[: ntrunc + 1] = spec[: ntrunc + 1].real.astype(np.complex64)
 
     reduced = ReducedGaussianSpharmt(pl)
@@ -92,12 +90,8 @@ def test_reduced_gaussian_matches_full_gaussian_vector_analysis_and_synthesis():
     vrt_reduced, div_reduced = reduced.getvrtdivspec(
         u.reshape(nlat * nlon, 2), v.reshape(nlat * nlon, 2), ntrunc=6
     )
-    vrt_only = reduced.getvrtspec(
-        u.reshape(nlat * nlon, 2), v.reshape(nlat * nlon, 2), ntrunc=6
-    )
-    div_only = reduced.getdivspec(
-        u.reshape(nlat * nlon, 2), v.reshape(nlat * nlon, 2), ntrunc=6
-    )
+    vrt_only = reduced.getvrtspec(u.reshape(nlat * nlon, 2), v.reshape(nlat * nlon, 2), ntrunc=6)
+    div_only = reduced.getdivspec(u.reshape(nlat * nlon, 2), v.reshape(nlat * nlon, 2), ntrunc=6)
 
     np.testing.assert_allclose(vrt_reduced, vrt_regular, rtol=2e-6, atol=1e-12)
     np.testing.assert_allclose(div_reduced, div_regular, rtol=2e-6, atol=1e-12)
@@ -107,12 +101,8 @@ def test_reduced_gaussian_matches_full_gaussian_vector_analysis_and_synthesis():
     u_regular, v_regular = regular.getuv(vrt_regular, div_regular)
     u_reduced, v_reduced = reduced.getuv(vrt_regular, div_regular)
 
-    np.testing.assert_allclose(
-        u_reduced, u_regular.reshape(nlat * nlon, 2), rtol=2e-6, atol=1e-6
-    )
-    np.testing.assert_allclose(
-        v_reduced, v_regular.reshape(nlat * nlon, 2), rtol=2e-6, atol=1e-6
-    )
+    np.testing.assert_allclose(u_reduced, u_regular.reshape(nlat * nlon, 2), rtol=2e-6, atol=1e-6)
+    np.testing.assert_allclose(v_reduced, v_regular.reshape(nlat * nlon, 2), rtol=2e-6, atol=1e-6)
 
 
 @pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
@@ -121,12 +111,8 @@ def test_reduced_gaussian_vector_low_truncation_roundtrip_on_varying_pl():
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
     rng = np.random.default_rng(20260510)
-    vrt = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
-    div = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
+    vrt = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
+    div = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
     vrt[: ntrunc + 1] = vrt[: ntrunc + 1].real.astype(np.complex64)
     div[: ntrunc + 1] = div[: ntrunc + 1].real.astype(np.complex64)
     vrt[0] = 0.0
@@ -177,12 +163,8 @@ def test_reduced_gaussian_getgrad_pair_matches_individual_calls():
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
     rng = np.random.default_rng(20260511)
-    spec_a = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
-    spec_b = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
+    spec_a = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
+    spec_b = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
     spec_a[: ntrunc + 1] = spec_a[: ntrunc + 1].real.astype(np.complex64)
     spec_b[: ntrunc + 1] = spec_b[: ntrunc + 1].real.astype(np.complex64)
 
@@ -203,9 +185,7 @@ def test_reduced_gaussian_getgrad_prefers_single_component_kernel(monkeypatch):
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
     rng = np.random.default_rng(20260518)
-    spec = (
-        rng.standard_normal((nspec, 1)) + 1j * rng.standard_normal((nspec, 1))
-    ).astype(np.complex64)
+    spec = (rng.standard_normal((nspec, 1)) + 1j * rng.standard_normal((nspec, 1))).astype(np.complex64)
     spec[: ntrunc + 1] = spec[: ntrunc + 1].real.astype(np.complex64)
 
     reduced = ReducedGaussianSpharmt(pl)
@@ -237,12 +217,8 @@ def test_reduced_gaussian_spectogrd_pair_matches_individual_calls():
     ntrunc = 5
     nspec = (ntrunc + 1) * (ntrunc + 2) // 2
     rng = np.random.default_rng(20260512)
-    spec_a = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
-    spec_b = (
-        rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))
-    ).astype(np.complex64)
+    spec_a = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
+    spec_b = (rng.standard_normal((nspec, 2)) + 1j * rng.standard_normal((nspec, 2))).astype(np.complex64)
     spec_a[: ntrunc + 1] = spec_a[: ntrunc + 1].real.astype(np.complex64)
     spec_b[: ntrunc + 1] = spec_b[: ntrunc + 1].real.astype(np.complex64)
 
@@ -306,31 +282,19 @@ def test_reduced_gaussian_validation_cache_and_restore_branches(monkeypatch):
     assert reduced._restore_spectral_shape(spec, (), None).dtype == np.complex64
     assert reduced._restore_grid_shape(grid, (), None).dtype == np.float32
 
-    reduced_single = ReducedGaussianSpharmt(
-        np.array([8, 10, 8], dtype=np.int32), precision="single"
-    )
-    assert reduced_single._public_real_dtype(np.ones(1, dtype=np.float64)) == np.dtype(
-        np.float32
-    )
+    reduced_single = ReducedGaussianSpharmt(np.array([8, 10, 8], dtype=np.int32), precision="single")
+    assert reduced_single._public_real_dtype(np.ones(1, dtype=np.float64)) == np.dtype(np.float32)
     assert reduced_single._restore_spectral_shape(spec, (), None).dtype == np.complex64
     assert reduced_single._restore_grid_shape(grid, (), None).dtype == np.float32
 
-    reduced_double = ReducedGaussianSpharmt(
-        np.array([8, 10, 8], dtype=np.int32), precision="double"
-    )
+    reduced_double = ReducedGaussianSpharmt(np.array([8, 10, 8], dtype=np.int32), precision="double")
     assert reduced_double._restore_spectral_shape(spec, (), None).dtype == np.complex128
     assert reduced_double._restore_grid_shape(grid, (), None).dtype == np.float64
-    assert reduced_double._public_real_dtype(np.ones(1, dtype=np.float32)) == np.dtype(
-        np.float64
-    )
+    assert reduced_double._public_real_dtype(np.ones(1, dtype=np.float32)) == np.dtype(np.float64)
 
     reduced_auto = ReducedGaussianSpharmt(np.array([8, 10, 8], dtype=np.int32))
-    assert reduced_auto._public_real_dtype(np.ones(1, dtype=np.complex128)) == np.dtype(
-        np.float64
-    )
-    assert reduced_auto._public_complex_dtype(
-        np.ones(1, dtype=np.complex128)
-    ) == np.dtype(np.complex128)
+    assert reduced_auto._public_real_dtype(np.ones(1, dtype=np.complex128)) == np.dtype(np.float64)
+    assert reduced_auto._public_complex_dtype(np.ones(1, dtype=np.complex128)) == np.dtype(np.complex128)
 
     original_validate = reduced._validate_grid_data
 
@@ -359,9 +323,7 @@ def test_reduced_gaussian_validation_cache_and_restore_branches(monkeypatch):
 
     def mismatched_spec_extra(data, operation_name):
         spec_validate_calls["count"] += 1
-        nt, ntrunc, normalized, extra_shape = original_validate_spec(
-            data, operation_name
-        )
+        nt, ntrunc, normalized, extra_shape = original_validate_spec(data, operation_name)
         if spec_validate_calls["count"] == 2:
             extra_shape = extra_shape + (1,)
         return nt, ntrunc, normalized, extra_shape
@@ -437,9 +399,7 @@ def test_reduced_gaussian_native_wrapper_error_branches(monkeypatch):
         class FailingCore:
             def __getattr__(self, name):
                 if name == method_name:
-                    return lambda *args, **kwargs: (_ for _ in ()).throw(
-                        RuntimeError("boom")
-                    )
+                    return lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom"))
                 return getattr(real_core, name)
 
         monkeypatch.setattr(reduced, "_core", FailingCore())
@@ -555,11 +515,8 @@ def test_reduced_gaussian_synthesis_empty_batch_and_fallible_alloc():
 
     # Overflowing nt * npoints on 64-bit must raise ValueError.
     overflow_nt = (1 << 62) // npoints + 1
-    overflow_spec = np.broadcast_to(
-        np.zeros((1, 1), dtype=np.complex128), (overflow_nt, 1)
-    )
+    overflow_spec = np.broadcast_to(np.zeros((1, 1), dtype=np.complex128), (overflow_nt, 1))
     with pytest.raises((ValueError, MemoryError)):
         core.spectogrd(overflow_spec)
     with pytest.raises((ValueError, MemoryError)):
         core.getgrad_pair(overflow_spec, overflow_spec)
-

@@ -3,29 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import os
 import pickle
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
-
 from skybornbackend import _backend_rs as _backend_rs
+
 from skybornspharm import (
     GridFillPlan,
     ReducedGaussianSpharmt,
     ReducedGaussianTransform,
     Spharmt,
     SpharmTransform,
+    _spharm_rs,
     get_workers,
     gridfill,
     regrid,
     set_workers,
 )
-from skybornspharm import _spharm_rs
 
 
 def _sample_full_grid(nlat: int = 16, nlon: int = 32):
@@ -42,9 +42,7 @@ def _sample_reduced_pl(nlat: int = 16) -> np.ndarray:
 @pytest.mark.parametrize("protocol", [4, 5])
 @pytest.mark.parametrize("gridtype", ["regular", "gaussian"])
 @pytest.mark.parametrize("legfunc", ["stored", "computed"])
-def test_rust_spharm_core_pickle_roundtrip(
-    protocol: int, gridtype: str, legfunc: str
-) -> None:
+def test_rust_spharm_core_pickle_roundtrip(protocol: int, gridtype: str, legfunc: str) -> None:
     core = _spharm_rs.RustSpharmCore(32, 16, 6.3712e6, gridtype, legfunc, 10)
     data = _sample_full_grid(16, 32)
     spec_orig = core.grdtospec(data, ntrunc=10)
