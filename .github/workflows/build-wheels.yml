@@ -2,9 +2,7 @@ name: Build and publish wheels
 
 on:
   push:
-    branches: [main]
-    tags:
-      - "v*"
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -45,7 +43,7 @@ jobs:
           INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
           PR_HAS_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
-          if [ "$EVENT_NAME" = "release" ] || [[ "$REF" == refs/tags/v* ]] || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FULL_MATRIX" = "true" ]; } || [ "$PR_HAS_FULL_CI" = "true" ]; then
+          if [ "$EVENT_NAME" = "release" ] || [[ "$REF" == refs/tags/v* ]] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FULL_MATRIX" = "true" ]; } || [ "$PR_HAS_FULL_CI" = "true" ]; then
             echo "full_matrix=true" >> "$GITHUB_OUTPUT"
           else
             echo "full_matrix=false" >> "$GITHUB_OUTPUT"
