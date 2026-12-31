@@ -16,17 +16,14 @@ from .spherical_harmonics import (
     FloatArray,
     MissingPolicy,
     ValidationError,
-    _apply_lap_operator_shared,
     _call_backend,
-    _gridfill_module,
     _prepare_paired_spectral_2d,
     _prepare_spectral_2d,
-    _preprocess_scalar_missing_shared,
-    _preprocess_uv_missing_shared,
     _resolve_lat_order,
     _resolve_public_complex_dtype,
     _resolve_public_real_dtype,
     _restore_spectral_nd,
+    _TransformCommonMixin,
     _validate_gridfill_kwargs,
     _validate_layout,
     _validate_missing_policy,
@@ -55,7 +52,7 @@ _private_vars = (
 )
 
 
-class ReducedGaussianSpharmt:
+class ReducedGaussianSpharmt(_TransformCommonMixin):
     """
     Spherical harmonic transforms for packed reduced Gaussian grids.
 
@@ -580,211 +577,11 @@ class ReducedGaussianSpharmt:
         )
         return inv if c_order else inv.T
 
-    def _apply_lap_operator(
-        self,
-        dataspec: ComplexArray,
-        backend_fn: Any,
-        backend_op_name: str,
-        operation_name: str,
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, backend_fn, backend_op_name, operation_name
-        )
+    def _gridfill_pl(self) -> IntArray | None:
+        return self.pl
 
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, _spharm_rs.invlap, "invlap", operation_name
-        )
-
-    def _lapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, _spharm_rs.lap, "lap", operation_name
-        )
-
-    def _preprocess_scalar_missing(
-        self,
-        datagrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> FloatArray:
-        return _preprocess_scalar_missing_shared(
-            self, datagrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def _preprocess_uv_missing(
-        self,
-        ugrid: FloatArray,
-        vgrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> tuple[FloatArray, FloatArray]:
-        return _preprocess_uv_missing_shared(
-            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def fill_missing(
-        self,
-        data: FloatArray,
-        *,
-        mask: Any | None = None,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in a packed reduced Gaussian scalar field."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_impl(
-            data,
-            mask=mask,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _for_transform=_for_transform,
-        )
-
-    def fill_missing_uv(
-        self,
-        u: FloatArray,
-        v: FloatArray,
-        *,
-        mask: Any | None = None,
-        mask_u: Any | None = None,
-        mask_v: Any | None = None,
-        method: str = "auto",
-        vector_mode: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in packed reduced Gaussian vector winds ``(u, v)``."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_vector_impl(
-            u,
-            v,
-            mask=mask,
-            mask_u=mask_u,
-            mask_v=mask_v,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            vector_mode=vector_mode,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _for_transform=_for_transform,
-        )
-
-    def gridfill_plan(
-        self,
-        mask: Any,
-        *,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        vector_mode: str = "auto",
-    ) -> Any:
-        """Build a reusable `GridFillPlan` bound to this reduced Gaussian transform."""
-        mask_arr = np.asarray(mask, dtype=bool)
-        if mask_arr.shape != (self.npoints,):
-            raise ValidationError(
-                f"gridfill_plan mask must have shape ({self.npoints},), got {mask_arr.shape}"
-            )
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf.GridFillPlan(
-            mask_arr,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            vector_mode=vector_mode,
-            _core=self._core,
-        )
+    def _gridfill_plan_mask_shape(self) -> tuple[int, ...]:
+        return (self.npoints,)
 
     # Public API
     def grdtospec(
@@ -1071,22 +868,6 @@ class ReducedGaussianSpharmt:
             self._restore_grid_output(bu, resolved_layout, batch_shape),
             self._restore_grid_output(bv, resolved_layout, batch_shape),
         )
-
-    def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlapspec")
-
-    def invlap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlap")
-
-    def lapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lapspec")
-
-    def lap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lap")
 
     def _psichi_spec_2d(
         self,
