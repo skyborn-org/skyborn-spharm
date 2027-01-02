@@ -13,6 +13,7 @@ fixed-mask plans (``GridFillPlan``), and convergence metadata
 
 from __future__ import annotations
 
+import importlib
 import math
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -675,17 +676,39 @@ def _normalize_mask_array(
     return combined, None
 
 
-def _compute_gap_radius_fallback(mask_slice: np.ndarray, is_reduced: bool) -> int:
-    """Lightweight O(N) Python BFS fallback for spectral gap_radius when info is requested."""
+def _compute_gap_radius_fallback(
+    mask_slice: np.ndarray,
+    is_reduced: bool,
+    *,
+    max_radius: int | None = None,
+) -> int:
+    """Compute 2D 4-connected zonal-cyclic gap radius, with optional early-exit bound."""
     if not np.any(mask_slice):
         return 0
     if np.all(mask_slice):
         return int(max(mask_slice.shape))
     if is_reduced:
         return 1
+    if max_radius is not None and max_radius <= 0:
+        return max_radius + 1
+
+    if max_radius is None:
+        try:
+            ndimage = importlib.import_module("scipy.ndimage")
+        except ImportError:
+            pass
+        else:
+            nlon = mask_slice.shape[1]
+            if nlon > 1:
+                pad = nlon // 2
+                padded = np.concatenate([mask_slice[:, -pad:], mask_slice, mask_slice[:, :pad]], axis=1)
+                dt = ndimage.distance_transform_cdt(padded, metric="taxicab")
+                return int(np.max(dt[:, pad : pad + nlon]))
+            dt = ndimage.distance_transform_cdt(mask_slice, metric="taxicab")
+            return int(np.max(dt))
+
     # 2D 4-connected + zonal cyclic multi-source BFS via NumPy wave expansion
     valid = ~mask_slice
-    dist = np.zeros(mask_slice.shape, dtype=np.int32)
     frontier = mask_slice & (
         np.roll(valid, 1, axis=1)
         | np.roll(valid, -1, axis=1)
@@ -693,12 +716,15 @@ def _compute_gap_radius_fallback(mask_slice: np.ndarray, is_reduced: bool) -> in
         | np.vstack([valid[1:], np.zeros((1, mask_slice.shape[1]), dtype=bool)])
     )
     cur_d = 1
+    max_d = 0
     remaining = mask_slice.copy()
     while np.any(frontier):
-        dist[frontier] = cur_d
+        max_d = cur_d
         remaining &= ~frontier
         if not np.any(remaining):
             break
+        if max_radius is not None and cur_d >= max_radius:
+            return max_radius + 1
         frontier = remaining & (
             np.roll(frontier, 1, axis=1)
             | np.roll(frontier, -1, axis=1)
@@ -706,7 +732,7 @@ def _compute_gap_radius_fallback(mask_slice: np.ndarray, is_reduced: bool) -> in
             | np.vstack([frontier[1:], np.zeros((1, mask_slice.shape[1]), dtype=bool)])
         )
         cur_d += 1
-    return int(np.max(dist))
+    return max_d
 
 
 def _estimate_reduced_gap_radius(mask_1d: np.ndarray, pl: np.ndarray) -> int:
@@ -761,6 +787,7 @@ def _resolve_auto_method(
     known_gap_radius: int | None = None,
 ) -> str:
     """Choose concrete PDE method ('harmonic' or 'blend') when `method='auto'`."""
+    cutoff = 1 if for_transform else 2
     if known_gap_radius is not None:
         radius = int(known_gap_radius)
     else:
@@ -778,9 +805,8 @@ def _resolve_auto_method(
         radius = (
             _estimate_reduced_gap_radius(rep_mask, geom.pl_data)
             if geom.is_reduced and geom.pl_data is not None
-            else _compute_gap_radius_fallback(rep_mask, is_reduced=False)
+            else _compute_gap_radius_fallback(rep_mask, is_reduced=False, max_radius=cutoff)
         )
-    cutoff = 1 if for_transform else 2
     return "harmonic" if radius <= cutoff else "blend"
 
 
@@ -1274,6 +1300,7 @@ def _run_pde_or_poisson_scalar(
     length_scale_rad: float | None,
     blend_alpha: float,
     blend_length: float,
+    return_info: bool = True,
 ) -> GridFillInfo:
     """Dispatch scalar PDE or planar Poisson SOR fill to `skybornbackend.gridfill._gridfill`."""
     nt = work_c.shape[0]
@@ -1303,9 +1330,11 @@ def _run_pde_or_poisson_scalar(
 
         scales = np.empty(nt, dtype=np.float64)
         n_missings = np.empty(nt, dtype=np.int64)
-        gap_radii = np.empty(nt, dtype=np.int64)
+        gap_radii = np.zeros(nt, dtype=np.int64)
         shared_gap = (
-            _compute_gap_radius_fallback(shared_mask, is_reduced=False) if shared_mask is not None else None
+            _compute_gap_radius_fallback(shared_mask, is_reduced=False)
+            if (return_info and shared_mask is not None)
+            else None
         )
         for k in range(nt):
             mk = shared_mask if shared_mask is not None else mask_c[k]
@@ -1318,9 +1347,12 @@ def _run_pde_or_poisson_scalar(
             else:
                 v64 = np.asarray(valid_vals, dtype=np.float64)
                 scales[k] = max(float(np.std(v64)), 1e-12 * float(np.max(np.abs(v64))), 1e-30)
-            gap_radii[k] = (
-                shared_gap if shared_gap is not None else _compute_gap_radius_fallback(mk, is_reduced=False)
-            )
+            if return_info:
+                gap_radii[k] = (
+                    shared_gap
+                    if shared_gap is not None
+                    else _compute_gap_radius_fallback(mk, is_reduced=False)
+                )
 
         relaxc_used = 0.6 if relax_val is None else relax_val
         itermax_used = 500 if max_iter_val is None else max_iter_val
@@ -1504,6 +1536,7 @@ def _run_pde_or_poisson_vector(
     length_scale_rad: float | None,
     blend_alpha: float,
     blend_length: float,
+    return_info: bool = True,
 ) -> GridFillInfo:
     """Dispatch vector PDE or planar Poisson SOR fill to `skybornbackend.gridfill._gridfill`."""
     if u_c.shape[0] == 0:
@@ -1532,6 +1565,7 @@ def _run_pde_or_poisson_vector(
             length_scale_rad=length_scale_rad,
             blend_alpha=blend_alpha,
             blend_length=blend_length,
+            return_info=return_info,
         )
         info_v = _run_pde_or_poisson_scalar(
             v_c,
@@ -1547,6 +1581,7 @@ def _run_pde_or_poisson_vector(
             length_scale_rad=length_scale_rad,
             blend_alpha=blend_alpha,
             blend_length=blend_length,
+            return_info=return_info,
         )
         return GridFillInfo(
             converged=info_u.converged and info_v.converged,
@@ -1580,6 +1615,7 @@ def _run_pde_or_poisson_vector(
                     length_scale_rad=length_scale_rad,
                     blend_alpha=blend_alpha,
                     blend_length=blend_length,
+                    return_info=return_info,
                 )
             )
         u_out, v_out = _cartesian_to_uv_batch(vx, vy, vz, geom)
@@ -1886,6 +1922,7 @@ class GridFillPlan:
                 length_scale_rad=self.length_scale_rad,
                 blend_alpha=self.blend_alpha,
                 blend_length=self.blend_length,
+                return_info=return_info,
             )
         else:
             assert self._rust_plan is not None
@@ -2098,6 +2135,7 @@ class GridFillPlan:
                 length_scale_rad=self.length_scale_rad,
                 blend_alpha=self.blend_alpha,
                 blend_length=self.blend_length,
+                return_info=return_info,
             )
 
         if inplace:
@@ -2356,6 +2394,7 @@ def _gridfill_impl(
             length_scale_rad=length_scale_rad,
             blend_alpha=ba,
             blend_length=bl,
+            return_info=return_info,
         )
 
     if inplace:
@@ -2588,6 +2627,7 @@ def _gridfill_vector_impl(
             length_scale_rad=length_scale_rad,
             blend_alpha=ba,
             blend_length=bl,
+            return_info=return_info,
         )
 
     if inplace:

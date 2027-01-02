@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import inspect
 import os
@@ -915,3 +916,214 @@ def test_gridfill_plan_and_parameter_validation_messages():
 
     with pytest.raises(ValidationError, match=r"^vector_mode must be one of"):
         gridfill_vector(data, data, method="harmonic", vector_mode="bad_vm", init="bad_init")  # type: ignore[arg-type]
+
+
+def test_gap_radius_fallback_bounded_and_exact_parity():
+    gf_mod = importlib.import_module("skybornspharm.gridfill")
+
+    empty = np.zeros((8, 16), dtype=bool)
+    assert gf_mod._compute_gap_radius_fallback(empty, False) == 0
+    assert gf_mod._compute_gap_radius_fallback(empty, False, max_radius=1) == 0
+    assert gf_mod._compute_gap_radius_fallback(empty, False, max_radius=2) == 0
+
+    full = np.ones((8, 16), dtype=bool)
+    assert gf_mod._compute_gap_radius_fallback(full, False) == 16
+    assert gf_mod._compute_gap_radius_fallback(full, False, max_radius=2) == 16
+
+    reduced = np.array([True, False, True], dtype=bool)
+    assert gf_mod._compute_gap_radius_fallback(reduced, True) == 1
+    assert gf_mod._compute_gap_radius_fallback(reduced, True, max_radius=2) == 1
+
+    # nlon == 1 masks (edge case where nlon // 2 == 0)
+    nlon1_small = np.array([[True], [True], [False], [True], [True], [True], [False]], dtype=bool)
+    nlon1_large = np.array([[True], [True], [True], [True], [True], [False], [False], [False]], dtype=bool)
+
+    # Zonal-seam masks wrapping across longitude 0 / nlon - 1
+    seam_r2 = np.zeros((12, 16), dtype=bool)
+    seam_r2[3:9, 14:16] = True
+    seam_r2[3:9, 0:2] = True
+
+    seam_r3 = np.zeros((12, 16), dtype=bool)
+    seam_r3[2:10, 13:16] = True
+    seam_r3[2:10, 0:3] = True
+
+    # Small interior gaps with known radii 1, 2, 3
+    small_r1 = np.zeros((10, 12), dtype=bool)
+    small_r1[4:6, 5:7] = True
+
+    small_r2 = np.zeros((12, 16), dtype=bool)
+    small_r2[4:8, 6:10] = True
+
+    small_r3 = np.zeros((14, 18), dtype=bool)
+    small_r3[4:9, 6:11] = True
+
+    continental, _ = _realistic_wind_masks(36, 72)
+
+    cases = [
+        (nlon1_small, 2),
+        (nlon1_large, 5),
+        (seam_r2, 2),
+        (seam_r3, 3),
+        (small_r1, 1),
+        (small_r2, 2),
+        (small_r3, 3),
+        (continental, None),
+    ]
+    for mask, expected in cases:
+        exact = gf_mod._compute_gap_radius_fallback(mask, False)
+        if expected is not None:
+            assert exact == expected
+        else:
+            assert exact > 2
+        assert gf_mod._compute_gap_radius_fallback(mask, False, max_radius=0) == 1
+        for bound in (1, 2, 3, exact, exact + 1):
+            bounded = gf_mod._compute_gap_radius_fallback(mask, False, max_radius=bound)
+            assert bounded == (exact if exact <= bound else bound + 1)
+
+
+def test_gap_radius_fallback_without_scipy(monkeypatch):
+    gf_mod = importlib.import_module("skybornspharm.gridfill")
+
+    nlon1 = np.array([[True], [True], [True], [False], [True], [False]], dtype=bool)
+    seam = np.zeros((12, 16), dtype=bool)
+    seam[2:10, 13:16] = True
+    seam[2:10, 0:3] = True
+    small = np.zeros((12, 16), dtype=bool)
+    small[4:8, 6:10] = True
+    continental, _ = _realistic_wind_masks(36, 72)
+
+    masks = [
+        np.zeros((8, 16), dtype=bool),
+        np.ones((8, 16), dtype=bool),
+        nlon1,
+        seam,
+        small,
+        continental,
+    ]
+    expected = [gf_mod._compute_gap_radius_fallback(m, False) for m in masks]
+
+    monkeypatch.setitem(sys.modules, "scipy.ndimage", None)
+    fallback_vals = [gf_mod._compute_gap_radius_fallback(m, False) for m in masks]
+    assert fallback_vals == expected
+
+
+def test_resolve_auto_method_cutoff_parity(monkeypatch):
+    gf_mod = importlib.import_module("skybornspharm.gridfill")
+
+    geom = gf_mod._resolve_grid_geometry(
+        gridtype="regular", nlat=36, nlon=72, lat=None, pl=None, lat_order="auto"
+    )
+    m0 = np.zeros((36, 72), dtype=bool)
+    m1 = np.zeros((36, 72), dtype=bool)
+    m1[10:12, 20:22] = True
+    m2 = np.zeros((36, 72), dtype=bool)
+    m2[10:14, 20:24] = True
+    m3 = np.zeros((36, 72), dtype=bool)
+    m3[10:15, 20:25] = True
+    continental, _ = _realistic_wind_masks(36, 72)
+
+    seen_bounds: list[int | None] = []
+    orig = gf_mod._compute_gap_radius_fallback
+
+    def spy(mask_slice: np.ndarray, is_reduced: bool, *, max_radius: int | None = None) -> int:
+        seen_bounds.append(max_radius)
+        return orig(mask_slice, is_reduced, max_radius=max_radius)
+
+    monkeypatch.setattr(gf_mod, "_compute_gap_radius_fallback", spy)
+
+    for mask in (m0, m1, m2, m3, continental):
+        exact = orig(mask, False)
+        for for_transform in (False, True):
+            seen_bounds.clear()
+            resolved = gf_mod._resolve_auto_method(None, mask, geom, for_transform=for_transform)
+            expected = gf_mod._resolve_auto_method(
+                None, mask, geom, for_transform=for_transform, known_gap_radius=exact
+            )
+            assert resolved == expected
+            if np.any(mask):
+                assert seen_bounds == [1 if for_transform else 2]
+            else:
+                assert seen_bounds == []
+
+
+def test_poisson_skips_gap_radius_when_return_info_false(monkeypatch):
+    gf_mod = importlib.import_module("skybornspharm.gridfill")
+
+    nlat, nlon = 16, 32
+    truth, _ = _smooth_field(nlat, nlon)
+    mask1 = np.zeros((nlat, nlon), dtype=bool)
+    mask1[4:10, 8:14] = True
+    mask2 = np.zeros((nlat, nlon), dtype=bool)
+    mask2[3:11, 28:32] = True
+    mask2[3:11, 0:4] = True
+
+    exact_r1 = gf_mod._compute_gap_radius_fallback(mask1, False)
+    exact_r2 = gf_mod._compute_gap_radius_fallback(mask2, False)
+
+    calls: list[int] = []
+    orig = gf_mod._compute_gap_radius_fallback
+
+    def spy(mask_slice: np.ndarray, is_reduced: bool, *, max_radius: int | None = None) -> int:
+        calls.append(1)
+        return orig(mask_slice, is_reduced, max_radius=max_radius)
+
+    monkeypatch.setattr(gf_mod, "_compute_gap_radius_fallback", spy)
+
+    # Scalar shared mask: return_info=False skips gap radius
+    arr1 = truth.copy()
+    arr1[mask1] = np.nan
+    out_no_info = gridfill(arr1, method="poisson", return_info=False)
+    assert calls == []
+    assert np.all(np.isfinite(out_no_info))
+
+    out_with_info, info = gridfill(arr1, method="poisson", return_info=True)
+    assert len(calls) == 1
+    assert info.gap_radius == exact_r1
+    assert np.allclose(out_no_info, out_with_info)
+
+    # Scalar varying multi-slice masks: return_info=False skips gap radius
+    calls.clear()
+    arr_var = np.stack([truth, truth * 1.1], axis=0)
+    arr_var[0, mask1] = np.nan
+    arr_var[1, mask2] = np.nan
+    out_var_no_info = gridfill(arr_var, method="poisson", layout="c", return_info=False)
+    assert calls == []
+    assert np.all(np.isfinite(out_var_no_info))
+
+    out_var_info, info_var = gridfill(arr_var, method="poisson", layout="c", return_info=True)
+    assert len(calls) == 2
+    assert info_var.gap_radius == max(exact_r1, exact_r2)
+    assert np.allclose(out_var_no_info, out_var_info)
+
+    # Vector poisson (component and cartesian): return_info=False skips gap radius
+    u = arr1.copy()
+    v = (truth * 0.5).copy()
+    v[mask1] = np.nan
+    for vm in ("component", "cartesian"):
+        calls.clear()
+        u_f, v_f = gridfill_vector(u, v, method="poisson", vector_mode=vm, return_info=False)
+        assert calls == []
+        assert np.all(np.isfinite(u_f)) and np.all(np.isfinite(v_f))
+
+        u_fi, v_fi, vinfo = gridfill_vector(u, v, method="poisson", vector_mode=vm, return_info=True)
+        assert len(calls) >= 1
+        assert vinfo.gap_radius == exact_r1
+        assert np.allclose(u_f, u_fi) and np.allclose(v_f, v_fi)
+
+    # GridFillPlan.fill and fill_uv with method="poisson"
+    plan = GridFillPlan(mask1, method="poisson")
+    calls.clear()
+    p_out = plan.fill(arr1, return_info=False)
+    assert calls == []
+    p_out_i, p_info = plan.fill(arr1, return_info=True)
+    assert len(calls) == 1
+    assert p_info.gap_radius == exact_r1
+    assert np.allclose(p_out, p_out_i)
+
+    calls.clear()
+    pu, pv = plan.fill_uv(u, v, return_info=False)
+    assert calls == []
+    pu_i, pv_i, pv_info = plan.fill_uv(u, v, return_info=True)
+    assert len(calls) >= 1
+    assert pv_info.gap_radius == exact_r1
+    assert np.allclose(pu, pu_i) and np.allclose(pv, pv_i)
