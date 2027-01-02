@@ -3,6 +3,8 @@
 //! Extracted into its own module with `#[inline(never)]` entry points so the default `stored`
 //! hot paths in `engine.rs` retain compact instruction-cache locality and minimal `.text` size.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Mutex;
 
 use faer::Accum;
@@ -16,9 +18,95 @@ use spharm_math::regular_weights::{
 };
 use spharm_math::{GridType, ParityHarmonicTables};
 
-use crate::engine::{FullGridEngine, TypedTables, VectorMode};
+use crate::engine::{
+    compute_tile_size, fold_fft_scalar_tile, fold_fft_vector_tile, padded_stride, FullGridEngine,
+    TypedTables, VectorMode, MAX_SCRATCH_BYTES, MAX_TILE_SIZE, PAR_WORK_THRESHOLD,
+};
 use crate::precision::ShtFloat;
 use crate::spectral::spectral_offset;
+
+#[cfg(test)]
+thread_local! {
+    static REGULAR_SCALAR_STREAM_CALLS: Cell<usize> = const { Cell::new(0) };
+    static REGULAR_VECTOR_STREAM_CALLS: Cell<usize> = const { Cell::new(0) };
+    static TEST_FOURIER_BUDGET_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn regular_fourier_budget_bytes() -> usize {
+    #[cfg(test)]
+    {
+        if let Some(limit) = TEST_FOURIER_BUDGET_OVERRIDE.with(Cell::get) {
+            return limit;
+        }
+    }
+    MAX_SCRATCH_BYTES
+}
+
+/// Thread-safe RAII scratch pool that lets Rayon workers reuse per-worker buffers
+/// across multiple `m`-windows (and across V/W phases) without per-window heap allocations.
+struct ScratchPool<S> {
+    free: Mutex<Vec<S>>,
+}
+
+struct PooledScratch<'a, S: Default> {
+    pool: &'a ScratchPool<S>,
+    value: S,
+}
+
+impl<S> ScratchPool<S> {
+    fn new() -> Self {
+        Self {
+            free: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn checkout<F: FnOnce() -> S>(&self, init: F) -> PooledScratch<'_, S>
+    where
+        S: Default,
+    {
+        let existing = self
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        PooledScratch {
+            pool: self,
+            value: existing.unwrap_or_else(init),
+        }
+    }
+}
+
+impl<S: Default> Drop for PooledScratch<'_, S> {
+    fn drop(&mut self) {
+        let val = std::mem::take(&mut self.value);
+        self.pool
+            .free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(val);
+    }
+}
+
+/// Partition a window-local triangular workspace for `m in m_start..m_end` into
+/// per-wavenumber mutable slices `(m, slice_of_len_(ntrunc + 1 - m) * cols)`.
+fn split_window_triangular_mut<T>(
+    buf: &mut [T],
+    m_start: usize,
+    m_end: usize,
+    ntrunc: usize,
+    cols: usize,
+) -> Vec<(usize, &mut [T])> {
+    let mut blocks = Vec::with_capacity(m_end.saturating_sub(m_start));
+    let mut rem = buf;
+    for m in m_start..m_end {
+        let len = (ntrunc + 1 - m) * cols;
+        let (head, tail) = rem.split_at_mut(len);
+        blocks.push((m, head));
+        rem = tail;
+    }
+    blocks
+}
 
 /// Latitude strip length used by L1-fused on-the-fly Legendre loops (`cols <= 4`).
 const OTF_STRIP: usize = 64;
@@ -748,7 +836,7 @@ fn flush_uv_panel<T: TypedTables>(
 }
 
 impl FullGridEngine {
-    /// On-the-fly scalar spherical harmonic analysis (Step 3).
+    /// On-the-fly scalar spherical harmonic analysis (Step 3, Gaussian grid).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn grdtospec_computed<T: TypedTables>(
@@ -758,7 +846,7 @@ impl FullGridEngine {
         f_odd: &[T],
         fe_m_stride: usize,
         fo_m_stride: usize,
-        mmax: usize,
+        _mmax: usize,
         ntrunc: usize,
         cols: usize,
         par_m: bool,
@@ -766,10 +854,11 @@ impl FullGridEngine {
     ) {
         let imid = tables.imid;
         let imm1 = tables.imm1;
-        let nlat = self.nlat;
-        let max_rows_even = rows_even_for_m(0, ntrunc).max(1);
 
-        if self.gridtype == GridType::Gaussian {
+        if self.gridtype != GridType::Gaussian {
+            return;
+        }
+        {
             if cols <= 4 {
                 let max_d = ntrunc + 1;
                 let run_otf_strip_m =
@@ -921,50 +1010,289 @@ impl FullGridEngine {
                 };
                 exec_tri_m(par_m, tri_blocks, &init_panel_scratch, &run_otf_panel_m);
             }
+        }
+    }
+
+    /// Dedicated regular-grid on-the-fly scalar analysis with inverted loop nesting:
+    /// streams the Clenshaw-Curtis basis once across all `nt` fields and reuses per-worker GEMM scratch.
+    #[inline(never)]
+    pub(crate) fn grdtospec_regular_computed<T: TypedTables>(
+        &self,
+        tables: &ParityHarmonicTables<T>,
+        grid: &ndarray::ArrayView3<'_, T>,
+        out_spec: &mut [Complex<T>],
+        ntrunc: usize,
+        south_to_north: bool,
+    ) -> Result<(), String> {
+        let nt = grid.shape()[0];
+        let nmdim = crate::spectral::nmdim_from_ntrunc(ntrunc);
+        let imid = tables.imid;
+        let imm1 = tables.imm1;
+        let mmax = tables.mmax_scalar.min(ntrunc + 1);
+        if nt == 0 || mmax == 0 {
+            return Ok(());
+        }
+
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let has_nyquist = nlon % 2 == 0 && (nlon / 2) < mmax;
+        let inv_nlon = T::from_real(1.0 / (nlon as f64));
+        let weights_scale = &tables.weights_div_nlon;
+
+        let fft_pair = self.fft::<T>().get_or_plan(nlon);
+        let r2c = fft_pair.r2c.as_ref();
+        let scratch_len = r2c.get_scratch_len();
+
+        let window_m = regular_window_m(ntrunc, imid);
+        let max_win_m = window_m.max(2) + (window_m.max(2) % 2);
+        let max_rows_even = rows_even_for_m(0, ntrunc).max(1);
+
+        let budget = regular_fourier_budget_bytes();
+        let compact_fourier_bytes = nt
+            .saturating_mul((imid + imm1).saturating_mul(mmax))
+            .saturating_mul(2 * T::BYTES);
+        let win_per_field_bytes =
+            (2 * max_win_m * (imid + imm1) + 2 * max_win_m * (ntrunc + 1)) * T::BYTES;
+        let precompute_fourier =
+            compact_fourier_bytes.saturating_add(win_per_field_bytes) <= budget;
+
+        let max_win_tile = if precompute_fourier {
+            let rem = budget.saturating_sub(compact_fourier_bytes);
+            (rem / win_per_field_bytes.max(1))
+                .clamp(1, MAX_TILE_SIZE)
+                .min(nt)
         } else {
-            let window_m = regular_window_m(ntrunc, imid);
-            stream_regular_scalar_z_windowed(
+            let tiled_win_per_field =
+                win_per_field_bytes + 2 * max_win_m * (imid + imm1) * T::BYTES;
+            compute_tile_size(tiled_win_per_field, nt)
+        };
+
+        let mut fft_even_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imid * mmax]
+        } else {
+            Vec::new()
+        };
+        let mut fft_odd_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imm1 * mmax]
+        } else {
+            Vec::new()
+        };
+
+        if precompute_fourier {
+            fold_fft_scalar_tile(
+                r2c,
+                scratch_len,
+                grid,
+                0,
+                nt,
                 nlat,
-                ntrunc,
+                nlon,
+                imid,
+                imm1,
+                0,
                 mmax,
-                &tables.colats_nh,
-                window_m,
-                |m_start, m_end, n_stride, z_buf| {
-                    let tri_win = &mut tri_blocks[m_start..m_end];
+                has_nyquist,
+                south_to_north,
+                false,
+                inv_nlon,
+                weights_scale,
+                &mut fft_even_all,
+                &mut fft_odd_all,
+            )?;
+        }
+
+        let max_cols = 2 * max_win_tile;
+        // padded_stride(s) adds at most 8, so s + 8 upper-bounds any partial-tile padded stride.
+        let max_fe_stride = imid * max_cols + 8;
+        let max_fo_stride = imm1 * max_cols + 8;
+        let max_win_tri_len = max_win_m * (ntrunc + 1);
+
+        let mut f_even_win = vec![T::ZERO; max_win_m * max_fe_stride];
+        let mut f_odd_win = vec![T::ZERO; max_win_m * max_fo_stride];
+        let mut spec_win = vec![T::ZERO; max_win_tri_len * max_cols];
+        let mut fft_even_win = if precompute_fourier {
+            Vec::new()
+        } else {
+            vec![T::complex_zero(); max_win_tile * imid * max_win_m]
+        };
+        let mut fft_odd_win = if precompute_fourier {
+            Vec::new()
+        } else {
+            vec![T::complex_zero(); max_win_tile * imm1 * max_win_m]
+        };
+        let scratch_pool: ScratchPool<(Vec<T>, Vec<T>)> = ScratchPool::new();
+        let mut first_err: Option<String> = None;
+
+        #[cfg(test)]
+        REGULAR_SCALAR_STREAM_CALLS.with(|c| c.set(c.get() + 1));
+
+        stream_regular_scalar_z_windowed(
+            nlat,
+            ntrunc,
+            mmax,
+            &tables.colats_nh,
+            window_m,
+            |m_start, m_end, n_stride, z_buf| {
+                if first_err.is_some() || m_start >= m_end {
+                    return;
+                }
+                let w_m = m_end - m_start;
+                let m_win_base = spectral_offset(m_start, ntrunc);
+                let win_tri_len = spectral_offset(m_end, ntrunc) - m_win_base;
+
+                let mut start = 0usize;
+                while start < nt {
+                    let tile = (nt - start).min(max_win_tile);
+                    let cols = 2 * tile;
+                    let fe_m_stride = padded_stride(imid * cols);
+                    let fo_m_stride = padded_stride(imm1 * cols);
+                    let par_m = w_m >= 2 && mmax * imid * cols >= PAR_WORK_THRESHOLD;
+
+                    if !precompute_fourier {
+                        if let Err(err) = fold_fft_scalar_tile(
+                            r2c,
+                            scratch_len,
+                            grid,
+                            start,
+                            tile,
+                            nlat,
+                            nlon,
+                            imid,
+                            imm1,
+                            m_start,
+                            m_end,
+                            has_nyquist,
+                            south_to_north,
+                            false,
+                            inv_nlon,
+                            weights_scale,
+                            &mut fft_even_win,
+                            &mut fft_odd_win,
+                        ) {
+                            first_err = Some(err);
+                            return;
+                        }
+                    }
+
+                    let (src_even, src_odd, field_off, src_m_stride, src_m_off) =
+                        if precompute_fourier {
+                            (
+                                fft_even_all.as_slice(),
+                                fft_odd_all.as_slice(),
+                                start,
+                                mmax,
+                                m_start,
+                            )
+                        } else {
+                            (fft_even_win.as_slice(), fft_odd_win.as_slice(), 0, w_m, 0)
+                        };
+
+                    let pack_win_m = |(dm, (fe_m, fo_m)): (usize, (&mut [T], &mut [T]))| {
+                        let m_idx = src_m_off + dm;
+                        for i in 0..imid {
+                            for tk in 0..tile {
+                                let c =
+                                    src_even[((field_off + tk) * imid + i) * src_m_stride + m_idx];
+                                let dst_idx = i * cols + 2 * tk;
+                                fe_m[dst_idx] = c.re;
+                                fe_m[dst_idx + 1] = c.im;
+                            }
+                        }
+                        for i in 0..imm1 {
+                            for tk in 0..tile {
+                                let c =
+                                    src_odd[((field_off + tk) * imm1 + i) * src_m_stride + m_idx];
+                                let dst_idx = i * cols + 2 * tk;
+                                fo_m[dst_idx] = c.re;
+                                fo_m[dst_idx + 1] = c.im;
+                            }
+                        }
+                    };
+                    if par_m {
+                        f_even_win[..w_m * fe_m_stride]
+                            .par_chunks_mut(fe_m_stride)
+                            .zip(f_odd_win[..w_m * fo_m_stride].par_chunks_mut(fo_m_stride))
+                            .enumerate()
+                            .for_each(pack_win_m);
+                    } else {
+                        f_even_win[..w_m * fe_m_stride]
+                            .chunks_mut(fe_m_stride)
+                            .zip(f_odd_win[..w_m * fo_m_stride].chunks_mut(fo_m_stride))
+                            .enumerate()
+                            .for_each(pack_win_m);
+                    }
+
+                    let mut tri_win = split_window_triangular_mut(
+                        &mut spec_win[..win_tri_len * cols],
+                        m_start,
+                        m_end,
+                        ntrunc,
+                        cols,
+                    );
                     let run_win_m =
-                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
+                        |st: &mut PooledScratch<'_, (Vec<T>, Vec<T>)>,
                          (m, tri_m): &mut (usize, &mut [T])| {
                             let m = *m;
-                            let m_off = (m - m_start) * n_stride * imid;
-                            let buf_m = &z_buf[m_off..];
+                            let dm = m - m_start;
+                            let (z_blk, gemm_tmp) = &mut st.value;
+                            let buf_m = &z_buf[dm * n_stride * imid..];
                             let ne = rows_even_for_m(m, ntrunc);
-                            let fe_m = &f_even[m * fe_m_stride..m * fe_m_stride + imid * cols];
+                            let fe_m =
+                                &f_even_win[dm * fe_m_stride..dm * fe_m_stride + imid * cols];
                             gemm_regular_parity(
                                 ne, imid, imid, cols, m, 0, nlat, false, false, buf_m, fe_m, z_blk,
                                 gemm_tmp, tri_m,
                             );
                             let no = rows_odd_for_m(m, ntrunc);
-                            let fo_m = &f_odd[m * fo_m_stride..m * fo_m_stride + imm1 * cols];
+                            let fo_m = &f_odd_win[dm * fo_m_stride..dm * fo_m_stride + imm1 * cols];
                             gemm_regular_parity(
                                 no, imm1, imid, cols, m, 1, nlat, false, false, buf_m, fo_m, z_blk,
                                 gemm_tmp, tri_m,
                             );
                         };
-
                     exec_tri_m(
                         par_m,
-                        tri_win,
+                        &mut tri_win,
                         &|| {
-                            (
-                                vec![T::ZERO; max_rows_even * imid],
-                                vec![T::ZERO; max_rows_even * cols],
-                            )
+                            scratch_pool.checkout(|| {
+                                (
+                                    vec![T::ZERO; max_rows_even * imid],
+                                    vec![T::ZERO; max_rows_even * max_cols],
+                                )
+                            })
                         },
                         &run_win_m,
                     );
-                },
-            );
+
+                    let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
+                    let scatter_win = |(tk, out_row): (usize, &mut [Complex<T>])| {
+                        let dst = &mut out_row[m_win_base..m_win_base + win_tri_len];
+                        for (local_nm, out_c) in dst.iter_mut().enumerate() {
+                            let idx = local_nm * cols + 2 * tk;
+                            *out_c = Complex::new(spec_win[idx], spec_win[idx + 1]);
+                        }
+                    };
+                    if tile >= 2 && tile * win_tri_len >= PAR_WORK_THRESHOLD {
+                        out_slice
+                            .par_chunks_mut(nmdim)
+                            .enumerate()
+                            .for_each(scatter_win);
+                    } else {
+                        out_slice
+                            .chunks_mut(nmdim)
+                            .enumerate()
+                            .for_each(scatter_win);
+                    }
+
+                    start += tile;
+                }
+            },
+        );
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
+        Ok(())
     }
 
     /// On-the-fly scalar spherical harmonic synthesis (Steps 1 & 2).
@@ -1210,7 +1538,7 @@ impl FullGridEngine {
         }
     }
 
-    /// On-the-fly vector spherical harmonic analysis (Step 3).
+    /// On-the-fly vector spherical harmonic analysis (Step 3, Gaussian grid).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn getvrtdivspec_computed<T: TypedTables>(
@@ -1222,7 +1550,7 @@ impl FullGridEngine {
         rhs_zw_odd: &[T],
         imm1_stride: usize,
         imid_stride: usize,
-        mmax: usize,
+        _mmax: usize,
         ntrunc: usize,
         tile: usize,
         cols: usize,
@@ -1234,11 +1562,11 @@ impl FullGridEngine {
         let imid = tables.imid;
         let imm1 = tables.imm1;
         let nlat = self.nlat;
-        let max_rows = rows_even_for_m(0, ntrunc)
-            .max(rows_odd_for_m(0, ntrunc))
-            .max(1);
 
-        if self.gridtype == GridType::Gaussian {
+        if self.gridtype != GridType::Gaussian {
+            return;
+        }
+        {
             if cols <= 4 {
                 let max_d = ntrunc + 1;
                 let run_vec_strip_m =
@@ -1543,128 +1871,598 @@ impl FullGridEngine {
                 };
                 exec_tri_m(par_m, tri_blocks, &init_vec_panel, &run_vec_panel_m);
             }
+        }
+    }
+
+    /// Dedicated regular-grid on-the-fly vector analysis with inverted loop nesting:
+    /// streams the Clenshaw-Curtis V and W bases once across all `nt` fields, reuses per-worker
+    /// GEMM scratch, writes V-window results directly into output spectra, accumulates W-window
+    /// results, and applies `n_factors` scaling and boundary zeroing once at the end.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn getvrtdivspec_regular_computed<T: TypedTables>(
+        &self,
+        tables: &ParityHarmonicTables<T>,
+        ugrid: &ndarray::ArrayView3<'_, T>,
+        vgrid: &ndarray::ArrayView3<'_, T>,
+        out_vrt: Option<&mut [Complex<T>]>,
+        out_div: Option<&mut [Complex<T>]>,
+        ntrunc: usize,
+        south_to_north: bool,
+        mode: VectorMode,
+    ) -> Result<(), String> {
+        let nt = ugrid.shape()[0];
+        let nmdim = crate::spectral::nmdim_from_ntrunc(ntrunc);
+        let imid = tables.imid;
+        let imm1 = tables.imm1;
+        let mmax = tables.mmax_vector.min(ntrunc + 1);
+        if nt == 0 || mmax == 0 {
+            return Ok(());
+        }
+
+        let nlat = self.nlat;
+        let nlon = self.nlon;
+        let inv_nlon = T::from_real(1.0 / (nlon as f64));
+        let weights_scale = &tables.weights_div_nlon;
+        let inv_r = 1.0 / self.rsphere;
+
+        let mut n_factors = vec![T::ZERO; ntrunc + 1];
+        for n in 1..=ntrunc {
+            let nf = n as f64;
+            n_factors[n] = T::from_real((nf * (nf + 1.0)).sqrt() * inv_r);
+        }
+
+        let col_mult = match mode {
+            VectorMode::VrtDiv => 4,
+            VectorMode::DivOnly | VectorMode::VrtOnly => 2,
+        };
+
+        let fft_pair = self.fft::<T>().get_or_plan(nlon);
+        let r2c = fft_pair.r2c.as_ref();
+        let scratch_len = r2c.get_scratch_len();
+
+        let window_m = regular_window_m(ntrunc, imid);
+        let win_m = window_m.max(2) + (window_m.max(2) % 2);
+        // ZW seed window covers m = 0..m_cap.min(3), so width can be up to 3 even if win_m == 2.
+        let max_win_m = win_m.max(3);
+        let max_rows = rows_even_for_m(0, ntrunc)
+            .max(rows_odd_for_m(0, ntrunc))
+            .max(1);
+
+        let budget = regular_fourier_budget_bytes();
+        let compact_fourier_bytes = nt
+            .saturating_mul(2 * (imid + imm1).saturating_mul(mmax))
+            .saturating_mul(2 * T::BYTES);
+        let win_per_field_bytes = max_win_m
+            .saturating_mul(imid + imm1 + ntrunc + 1)
+            .saturating_mul(col_mult * T::BYTES);
+        let precompute_fourier =
+            compact_fourier_bytes.saturating_add(win_per_field_bytes) <= budget;
+
+        let max_win_tile = if precompute_fourier {
+            let rem = budget.saturating_sub(compact_fourier_bytes);
+            (rem / win_per_field_bytes.max(1))
+                .clamp(1, MAX_TILE_SIZE)
+                .min(nt)
         } else {
-            let window_m = regular_window_m(ntrunc, imid);
-            let tri_cell = Mutex::new(&mut *tri_blocks);
-            stream_regular_vector_zw_windowed(
+            let tiled_win_per_field =
+                win_per_field_bytes + 4 * max_win_m * (imid + imm1) * T::BYTES;
+            compute_tile_size(tiled_win_per_field, nt)
+        };
+
+        let mut ve_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imid * mmax]
+        } else {
+            Vec::new()
+        };
+        let mut vo_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imm1 * mmax]
+        } else {
+            Vec::new()
+        };
+        let mut we_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imid * mmax]
+        } else {
+            Vec::new()
+        };
+        let mut wo_all = if precompute_fourier {
+            vec![T::complex_zero(); nt * imm1 * mmax]
+        } else {
+            Vec::new()
+        };
+
+        if precompute_fourier {
+            fold_fft_vector_tile(
+                r2c,
+                scratch_len,
+                ugrid,
+                vgrid,
+                0,
+                nt,
                 nlat,
-                ntrunc,
+                nlon,
+                imid,
+                imm1,
+                0,
                 mmax,
-                &tables.colats_nh,
-                window_m,
-                |m_start, m_end, n_stride, v_buf| {
-                    let mut guard = tri_cell
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let tri_win = &mut guard[m_start..m_end];
-                    let run_v_win =
-                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
-                         (m, tri_m): &mut (usize, &mut [T])| {
-                            let m = *m;
-                            let m_off = (m - m_start) * n_stride * imid;
-                            let buf_m = &v_buf[m_off..];
-                            let ne = rows_even_for_m(m, ntrunc);
-                            let zve_m =
-                                &rhs_zv_even[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                            gemm_regular_parity(
-                                ne, imm1, imid, cols, m, 0, nlat, true, false, buf_m, zve_m, z_blk,
-                                gemm_tmp, tri_m,
-                            );
-                            let no = rows_odd_for_m(m, ntrunc);
-                            let zvo_m = &rhs_zv_odd[m * imid_stride..m * imid_stride + imid * cols];
-                            gemm_regular_parity(
-                                no, imid, imid, cols, m, 1, nlat, true, false, buf_m, zvo_m, z_blk,
-                                gemm_tmp, tri_m,
-                            );
-                        };
-                    exec_tri_m(
-                        par_m,
-                        tri_win,
-                        &|| {
-                            (
-                                vec![T::ZERO; max_rows * imid],
-                                vec![T::ZERO; max_rows * cols],
-                            )
-                        },
-                        &run_v_win,
-                    );
-                },
-                |m_start, m_end, n_stride, w_buf| {
-                    let mut guard = tri_cell
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let tri_win = &mut guard[m_start..m_end];
-                    let run_w_win =
-                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
-                         (m, tri_m): &mut (usize, &mut [T])| {
-                            let m = *m;
-                            if m == 0 {
-                                return;
-                            }
-                            let m_off = (m - m_start) * n_stride * imid;
-                            let buf_m = &w_buf[m_off..];
-                            let ne = rows_even_for_m(m, ntrunc);
-                            let zwe_m =
-                                &rhs_zw_even[m * imid_stride..m * imid_stride + imid * cols];
-                            gemm_regular_parity(
-                                ne, imid, imid, cols, m, 0, nlat, true, true, buf_m, zwe_m, z_blk,
-                                gemm_tmp, tri_m,
-                            );
-                            let no = rows_odd_for_m(m, ntrunc);
-                            let zwo_m = &rhs_zw_odd[m * imm1_stride..m * imm1_stride + imm1 * cols];
-                            gemm_regular_parity(
-                                no, imm1, imid, cols, m, 1, nlat, true, true, buf_m, zwo_m, z_blk,
-                                gemm_tmp, tri_m,
-                            );
-                        };
-                    exec_tri_m(
-                        par_m,
-                        tri_win,
-                        &|| {
-                            (
-                                vec![T::ZERO; max_rows * imid],
-                                vec![T::ZERO; max_rows * cols],
-                            )
-                        },
-                        &run_w_win,
-                    );
-                },
-            );
-            let scale_tri_m = |(m, tri_m): &mut (usize, &mut [T])| {
-                let m = *m;
-                let d_count = ntrunc + 1 - m;
-                for d in 0..d_count {
-                    let n = m + d;
-                    let row = &mut tri_m[d * cols..(d + 1) * cols];
-                    if n == 0 || (n == nlat - 1 && m % 2 == 0) {
-                        row.fill(T::ZERO);
-                        continue;
+                south_to_north,
+                false,
+                inv_nlon,
+                weights_scale,
+                &mut ve_all,
+                &mut vo_all,
+                &mut we_all,
+                &mut wo_all,
+            )?;
+        }
+
+        let max_cols = col_mult * max_win_tile;
+        // padded_stride(s) adds at most 8, so imid * max_cols + 8 upper-bounds both imid and imm1
+        // strides across full and partial tiles (even when imm1 * cols is a multiple of 64).
+        let max_rhs_stride = imid * max_cols + 8;
+        let max_win_tri_len = max_win_m * (ntrunc + 1);
+
+        struct RegularVecWinState<'a, T> {
+            out_vrt: Option<&'a mut [Complex<T>]>,
+            out_div: Option<&'a mut [Complex<T>]>,
+            rhs_even_win: Vec<T>,
+            rhs_odd_win: Vec<T>,
+            spec_win: Vec<T>,
+            ve_win: Vec<Complex<T>>,
+            vo_win: Vec<Complex<T>>,
+            we_win: Vec<Complex<T>>,
+            wo_win: Vec<Complex<T>>,
+            first_err: Option<String>,
+        }
+
+        let state_cell = Mutex::new(RegularVecWinState {
+            out_vrt,
+            out_div,
+            rhs_even_win: vec![T::ZERO; max_win_m * max_rhs_stride],
+            rhs_odd_win: vec![T::ZERO; max_win_m * max_rhs_stride],
+            spec_win: vec![T::ZERO; max_win_tri_len * max_cols],
+            ve_win: if precompute_fourier {
+                Vec::new()
+            } else {
+                vec![T::complex_zero(); max_win_tile * imid * max_win_m]
+            },
+            vo_win: if precompute_fourier {
+                Vec::new()
+            } else {
+                vec![T::complex_zero(); max_win_tile * imm1 * max_win_m]
+            },
+            we_win: if precompute_fourier {
+                Vec::new()
+            } else {
+                vec![T::complex_zero(); max_win_tile * imid * max_win_m]
+            },
+            wo_win: if precompute_fourier {
+                Vec::new()
+            } else {
+                vec![T::complex_zero(); max_win_tile * imm1 * max_win_m]
+            },
+            first_err: None,
+        });
+
+        let scratch_pool: ScratchPool<(Vec<T>, Vec<T>)> = ScratchPool::new();
+
+        let process_window =
+            |is_w: bool, m_start: usize, m_end: usize, n_stride: usize, zw_buf: &[f64]| {
+                let m_eff_start = if is_w { m_start.max(1) } else { m_start };
+                if m_eff_start >= m_end {
+                    return;
+                }
+                let mut st = state_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if st.first_err.is_some() {
+                    return;
+                }
+                let w_m = m_end - m_eff_start;
+                let m_win_base = spectral_offset(m_eff_start, ntrunc);
+                let win_tri_len = spectral_offset(m_end, ntrunc) - m_win_base;
+
+                let mut start = 0usize;
+                while start < nt {
+                    let tile = (nt - start).min(max_win_tile);
+                    let cols = col_mult * tile;
+                    let imm1_stride = padded_stride(imm1 * cols);
+                    let imid_stride = padded_stride(imid * cols);
+                    let (e_rows, e_stride, o_rows, o_stride) = if is_w {
+                        (imid, imid_stride, imm1, imm1_stride)
+                    } else {
+                        (imm1, imm1_stride, imid, imid_stride)
+                    };
+                    let par_m = w_m >= 2 && mmax * imid * cols >= PAR_WORK_THRESHOLD;
+
+                    if !precompute_fourier {
+                        let RegularVecWinState {
+                            ve_win,
+                            vo_win,
+                            we_win,
+                            wo_win,
+                            first_err,
+                            ..
+                        } = &mut *st;
+                        if let Err(err) = fold_fft_vector_tile(
+                            r2c,
+                            scratch_len,
+                            ugrid,
+                            vgrid,
+                            start,
+                            tile,
+                            nlat,
+                            nlon,
+                            imid,
+                            imm1,
+                            m_eff_start,
+                            m_end,
+                            south_to_north,
+                            false,
+                            inv_nlon,
+                            weights_scale,
+                            ve_win,
+                            vo_win,
+                            we_win,
+                            wo_win,
+                        ) {
+                            *first_err = Some(err);
+                            return;
+                        }
                     }
-                    let nf = n_factors[n];
+
+                    let RegularVecWinState {
+                        out_vrt,
+                        out_div,
+                        rhs_even_win,
+                        rhs_odd_win,
+                        spec_win,
+                        ve_win,
+                        vo_win,
+                        we_win,
+                        wo_win,
+                        ..
+                    } = &mut *st;
+
+                    let (src_ve, src_vo, src_we, src_wo, field_off, src_m_stride, src_m_off) =
+                        if precompute_fourier {
+                            (
+                                ve_all.as_slice(),
+                                vo_all.as_slice(),
+                                we_all.as_slice(),
+                                wo_all.as_slice(),
+                                start,
+                                mmax,
+                                m_eff_start,
+                            )
+                        } else {
+                            (
+                                ve_win.as_slice(),
+                                vo_win.as_slice(),
+                                we_win.as_slice(),
+                                wo_win.as_slice(),
+                                0,
+                                w_m,
+                                0,
+                            )
+                        };
+
+                    let pack_vec_m = |(dm, (rhs_e_m, rhs_o_m)): (usize, (&mut [T], &mut [T]))| {
+                        let m_idx = src_m_off + dm;
+                        if !is_w {
+                            for i in 0..imm1 {
+                                for tk in 0..tile {
+                                    let base = ((field_off + tk) * imm1 + i) * src_m_stride + m_idx;
+                                    let vo = src_vo[base];
+                                    let wo = src_wo[base];
+                                    let off = i * cols;
+                                    match mode {
+                                        VectorMode::VrtDiv => {
+                                            rhs_e_m[off + 4 * tk] = vo.re;
+                                            rhs_e_m[off + 4 * tk + 1] = vo.im;
+                                            rhs_e_m[off + 4 * tk + 2] = -wo.re;
+                                            rhs_e_m[off + 4 * tk + 3] = -wo.im;
+                                        }
+                                        VectorMode::DivOnly => {
+                                            rhs_e_m[off + 2 * tk] = vo.re;
+                                            rhs_e_m[off + 2 * tk + 1] = vo.im;
+                                        }
+                                        VectorMode::VrtOnly => {
+                                            rhs_e_m[off + 2 * tk] = -wo.re;
+                                            rhs_e_m[off + 2 * tk + 1] = -wo.im;
+                                        }
+                                    }
+                                }
+                            }
+                            for i in 0..imid {
+                                for tk in 0..tile {
+                                    let base = ((field_off + tk) * imid + i) * src_m_stride + m_idx;
+                                    let ve = src_ve[base];
+                                    let we = src_we[base];
+                                    let off = i * cols;
+                                    match mode {
+                                        VectorMode::VrtDiv => {
+                                            rhs_o_m[off + 4 * tk] = ve.re;
+                                            rhs_o_m[off + 4 * tk + 1] = ve.im;
+                                            rhs_o_m[off + 4 * tk + 2] = -we.re;
+                                            rhs_o_m[off + 4 * tk + 3] = -we.im;
+                                        }
+                                        VectorMode::DivOnly => {
+                                            rhs_o_m[off + 2 * tk] = ve.re;
+                                            rhs_o_m[off + 2 * tk + 1] = ve.im;
+                                        }
+                                        VectorMode::VrtOnly => {
+                                            rhs_o_m[off + 2 * tk] = -we.re;
+                                            rhs_o_m[off + 2 * tk + 1] = -we.im;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for i in 0..imid {
+                                for tk in 0..tile {
+                                    let base = ((field_off + tk) * imid + i) * src_m_stride + m_idx;
+                                    let ve = src_ve[base];
+                                    let we = src_we[base];
+                                    let off = i * cols;
+                                    match mode {
+                                        VectorMode::VrtDiv => {
+                                            rhs_e_m[off + 4 * tk] = we.im;
+                                            rhs_e_m[off + 4 * tk + 1] = -we.re;
+                                            rhs_e_m[off + 4 * tk + 2] = ve.im;
+                                            rhs_e_m[off + 4 * tk + 3] = -ve.re;
+                                        }
+                                        VectorMode::DivOnly => {
+                                            rhs_e_m[off + 2 * tk] = we.im;
+                                            rhs_e_m[off + 2 * tk + 1] = -we.re;
+                                        }
+                                        VectorMode::VrtOnly => {
+                                            rhs_e_m[off + 2 * tk] = ve.im;
+                                            rhs_e_m[off + 2 * tk + 1] = -ve.re;
+                                        }
+                                    }
+                                }
+                            }
+                            for i in 0..imm1 {
+                                for tk in 0..tile {
+                                    let base = ((field_off + tk) * imm1 + i) * src_m_stride + m_idx;
+                                    let vo = src_vo[base];
+                                    let wo = src_wo[base];
+                                    let off = i * cols;
+                                    match mode {
+                                        VectorMode::VrtDiv => {
+                                            rhs_o_m[off + 4 * tk] = wo.im;
+                                            rhs_o_m[off + 4 * tk + 1] = -wo.re;
+                                            rhs_o_m[off + 4 * tk + 2] = vo.im;
+                                            rhs_o_m[off + 4 * tk + 3] = -vo.re;
+                                        }
+                                        VectorMode::DivOnly => {
+                                            rhs_o_m[off + 2 * tk] = wo.im;
+                                            rhs_o_m[off + 2 * tk + 1] = -wo.re;
+                                        }
+                                        VectorMode::VrtOnly => {
+                                            rhs_o_m[off + 2 * tk] = vo.im;
+                                            rhs_o_m[off + 2 * tk + 1] = -vo.re;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if par_m {
+                        rhs_even_win[..w_m * e_stride]
+                            .par_chunks_mut(e_stride)
+                            .zip(rhs_odd_win[..w_m * o_stride].par_chunks_mut(o_stride))
+                            .enumerate()
+                            .for_each(pack_vec_m);
+                    } else {
+                        rhs_even_win[..w_m * e_stride]
+                            .chunks_mut(e_stride)
+                            .zip(rhs_odd_win[..w_m * o_stride].chunks_mut(o_stride))
+                            .enumerate()
+                            .for_each(pack_vec_m);
+                    }
+
+                    let mut tri_win = split_window_triangular_mut(
+                        &mut spec_win[..win_tri_len * cols],
+                        m_eff_start,
+                        m_end,
+                        ntrunc,
+                        cols,
+                    );
+                    let run_win_m =
+                        |scratch_guard: &mut PooledScratch<'_, (Vec<T>, Vec<T>)>,
+                         (m, tri_m): &mut (usize, &mut [T])| {
+                            let m = *m;
+                            let dm = m - m_eff_start;
+                            let (z_blk, gemm_tmp) = &mut scratch_guard.value;
+                            let buf_m = &zw_buf[(m - m_start) * n_stride * imid..];
+                            let ne = rows_even_for_m(m, ntrunc);
+                            let rhs_e_m =
+                                &rhs_even_win[dm * e_stride..dm * e_stride + e_rows * cols];
+                            gemm_regular_parity(
+                                ne, e_rows, imid, cols, m, 0, nlat, true, false, buf_m, rhs_e_m,
+                                z_blk, gemm_tmp, tri_m,
+                            );
+                            let no = rows_odd_for_m(m, ntrunc);
+                            let rhs_o_m =
+                                &rhs_odd_win[dm * o_stride..dm * o_stride + o_rows * cols];
+                            gemm_regular_parity(
+                                no, o_rows, imid, cols, m, 1, nlat, true, false, buf_m, rhs_o_m,
+                                z_blk, gemm_tmp, tri_m,
+                            );
+                        };
+                    exec_tri_m(
+                        par_m,
+                        &mut tri_win,
+                        &|| {
+                            scratch_pool.checkout(|| {
+                                (
+                                    vec![T::ZERO; max_rows * imid],
+                                    vec![T::ZERO; max_rows * max_cols],
+                                )
+                            })
+                        },
+                        &run_win_m,
+                    );
+
+                    let par_scatter = tile >= 2 && tile * win_tri_len >= PAR_WORK_THRESHOLD;
                     match mode {
                         VectorMode::VrtDiv => {
-                            for tk in 0..tile {
-                                row[4 * tk] = -nf * row[4 * tk];
-                                row[4 * tk + 1] = -nf * row[4 * tk + 1];
-                                row[4 * tk + 2] = nf * row[4 * tk + 2];
-                                row[4 * tk + 3] = nf * row[4 * tk + 3];
+                            if let (Some(vrt_all), Some(div_all)) =
+                                (out_vrt.as_deref_mut(), out_div.as_deref_mut())
+                            {
+                                let v_tile = &mut vrt_all[start * nmdim..(start + tile) * nmdim];
+                                let d_tile = &mut div_all[start * nmdim..(start + tile) * nmdim];
+                                let scatter_both = |(tk, (v_row, d_row)): (
+                                    usize,
+                                    (&mut [Complex<T>], &mut [Complex<T>]),
+                                )| {
+                                    let v_dst = &mut v_row[m_win_base..m_win_base + win_tri_len];
+                                    let d_dst = &mut d_row[m_win_base..m_win_base + win_tri_len];
+                                    if is_w {
+                                        for local_nm in 0..win_tri_len {
+                                            let idx = local_nm * cols + 4 * tk;
+                                            d_dst[local_nm].re += spec_win[idx];
+                                            d_dst[local_nm].im += spec_win[idx + 1];
+                                            v_dst[local_nm].re += spec_win[idx + 2];
+                                            v_dst[local_nm].im += spec_win[idx + 3];
+                                        }
+                                    } else {
+                                        for local_nm in 0..win_tri_len {
+                                            let idx = local_nm * cols + 4 * tk;
+                                            d_dst[local_nm] =
+                                                Complex::new(spec_win[idx], spec_win[idx + 1]);
+                                            v_dst[local_nm] =
+                                                Complex::new(spec_win[idx + 2], spec_win[idx + 3]);
+                                        }
+                                    }
+                                };
+                                if par_scatter {
+                                    v_tile
+                                        .par_chunks_mut(nmdim)
+                                        .zip(d_tile.par_chunks_mut(nmdim))
+                                        .enumerate()
+                                        .for_each(scatter_both);
+                                } else {
+                                    v_tile
+                                        .chunks_mut(nmdim)
+                                        .zip(d_tile.chunks_mut(nmdim))
+                                        .enumerate()
+                                        .for_each(scatter_both);
+                                }
                             }
                         }
-                        VectorMode::DivOnly => {
-                            for v in row.iter_mut() {
-                                *v = -nf * *v;
-                            }
-                        }
-                        VectorMode::VrtOnly => {
-                            for v in row.iter_mut() {
-                                *v = nf * *v;
+                        VectorMode::DivOnly | VectorMode::VrtOnly => {
+                            let target = if mode == VectorMode::DivOnly {
+                                out_div.as_deref_mut()
+                            } else {
+                                out_vrt.as_deref_mut()
+                            };
+                            if let Some(out_all) = target {
+                                let o_tile = &mut out_all[start * nmdim..(start + tile) * nmdim];
+                                let scatter_one = |(tk, o_row): (usize, &mut [Complex<T>])| {
+                                    let dst = &mut o_row[m_win_base..m_win_base + win_tri_len];
+                                    if is_w {
+                                        for (local_nm, c_dst) in dst.iter_mut().enumerate() {
+                                            let idx = local_nm * cols + 2 * tk;
+                                            c_dst.re += spec_win[idx];
+                                            c_dst.im += spec_win[idx + 1];
+                                        }
+                                    } else {
+                                        for (local_nm, c_dst) in dst.iter_mut().enumerate() {
+                                            let idx = local_nm * cols + 2 * tk;
+                                            *c_dst = Complex::new(spec_win[idx], spec_win[idx + 1]);
+                                        }
+                                    }
+                                };
+                                if par_scatter {
+                                    o_tile
+                                        .par_chunks_mut(nmdim)
+                                        .enumerate()
+                                        .for_each(scatter_one);
+                                } else {
+                                    o_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
+                                }
                             }
                         }
                     }
+
+                    start += tile;
                 }
             };
-            exec_tri_m(par_m, tri_blocks, &|| (), &|_, blk| scale_tri_m(blk));
+
+        #[cfg(test)]
+        REGULAR_VECTOR_STREAM_CALLS.with(|c| c.set(c.get() + 1));
+
+        stream_regular_vector_zw_windowed(
+            nlat,
+            ntrunc,
+            mmax,
+            &tables.colats_nh,
+            window_m,
+            |m_start, m_end, n_stride, v_buf| {
+                process_window(false, m_start, m_end, n_stride, v_buf);
+            },
+            |m_start, m_end, n_stride, w_buf| {
+                process_window(true, m_start, m_end, n_stride, w_buf);
+            },
+        );
+
+        let mut st = state_cell
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(err) = st.first_err.take() {
+            return Err(err);
         }
+
+        // Apply n_factors[n] scaling and (n == 0 || (n == nlat - 1 && m % 2 == 0)) zeroing once.
+        let scale_field = |row: &mut [Complex<T>], negate: bool| {
+            for m in 0..mmax {
+                let m_base = spectral_offset(m, ntrunc);
+                let d_count = ntrunc + 1 - m;
+                let slice = &mut row[m_base..m_base + d_count];
+                for (d, val) in slice.iter_mut().enumerate() {
+                    let n = m + d;
+                    if n == 0 || (n == nlat - 1 && m % 2 == 0) {
+                        *val = T::complex_zero();
+                    } else {
+                        let nf = if negate { -n_factors[n] } else { n_factors[n] };
+                        *val = Complex::new(nf * val.re, nf * val.im);
+                    }
+                }
+            }
+        };
+
+        let par_finalize = nt >= 2 && nt * nmdim >= PAR_WORK_THRESHOLD;
+        if let Some(div_all) = st.out_div.as_deref_mut() {
+            if matches!(mode, VectorMode::VrtDiv | VectorMode::DivOnly) {
+                if par_finalize {
+                    div_all[..nt * nmdim]
+                        .par_chunks_mut(nmdim)
+                        .for_each(|row| scale_field(row, true));
+                } else {
+                    div_all[..nt * nmdim]
+                        .chunks_mut(nmdim)
+                        .for_each(|row| scale_field(row, true));
+                }
+            }
+        }
+        if let Some(vrt_all) = st.out_vrt.as_deref_mut() {
+            if matches!(mode, VectorMode::VrtDiv | VectorMode::VrtOnly) {
+                if par_finalize {
+                    vrt_all[..nt * nmdim]
+                        .par_chunks_mut(nmdim)
+                        .for_each(|row| scale_field(row, false));
+                } else {
+                    vrt_all[..nt * nmdim]
+                        .chunks_mut(nmdim)
+                        .for_each(|row| scale_field(row, false));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// On-the-fly vector spherical harmonic synthesis (Steps 1 & 2).
@@ -1913,6 +2711,220 @@ impl FullGridEngine {
                 &init_uv_panel,
                 &do_uv_panel_m,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spectral::nmdim_from_ntrunc;
+
+    fn make_deterministic_grid<T: TypedTables>(
+        nt: usize,
+        nlat: usize,
+        nlon: usize,
+        seed: usize,
+    ) -> ndarray::Array3<T> {
+        let mut data = Vec::with_capacity(nt * nlat * nlon);
+        for k in 0..nt {
+            for i in 0..nlat {
+                for j in 0..nlon {
+                    let x = ((k * 31 + i * 17 + j * 13 + seed) as f64) * 0.137;
+                    let val = x.sin() + 0.5 * (2.3 * x).cos();
+                    data.push(T::from_real(val));
+                }
+            }
+        }
+        ndarray::Array3::from_shape_vec((nt, nlat, nlon), data).expect("valid shape")
+    }
+
+    fn assert_complex_close<T: TypedTables>(
+        actual: &[Complex<T>],
+        expected: &[Complex<T>],
+        tol: f64,
+    ) {
+        assert_eq!(actual.len(), expected.len());
+        let max_mag = expected
+            .iter()
+            .map(|c| c.re.to_f64().hypot(c.im.to_f64()))
+            .fold(1.0_f64, f64::max);
+        let limit = tol * max_mag;
+        for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            let dr = (a.re.to_f64() - e.re.to_f64()).abs();
+            let di = (a.im.to_f64() - e.im.to_f64()).abs();
+            assert!(
+                dr <= limit && di <= limit,
+                "mismatch at {idx}: actual=({}, {}), expected=({}, {}), dr={dr}, di={di}, limit={limit}",
+                a.re.to_f64(),
+                a.im.to_f64(),
+                e.re.to_f64(),
+                e.im.to_f64(),
+            );
+        }
+    }
+
+    fn check_regular_otf_case<T: TypedTables>(
+        nlat: usize,
+        nlon: usize,
+        nt: usize,
+        south_to_north: bool,
+        budget_override: Option<usize>,
+        tol: f64,
+    ) {
+        let ntrunc = nlat - 1;
+        let nmdim = nmdim_from_ntrunc(ntrunc);
+        let stored = FullGridEngine::new(
+            nlon,
+            nlat,
+            6.3712e6,
+            GridType::Regular,
+            "stored".to_string(),
+            None,
+        )
+        .expect("stored engine");
+        let computed = FullGridEngine::new(
+            nlon,
+            nlat,
+            6.3712e6,
+            GridType::Regular,
+            "computed".to_string(),
+            None,
+        )
+        .expect("computed engine");
+
+        let s_grid = make_deterministic_grid::<T>(nt, nlat, nlon, 7);
+        let u_grid = make_deterministic_grid::<T>(nt, nlat, nlon, 19);
+        let v_grid = make_deterministic_grid::<T>(nt, nlat, nlon, 43);
+
+        let mut s_ref = vec![T::complex_zero(); nt * nmdim];
+        stored
+            .grdtospec(&s_grid.view(), &mut s_ref, ntrunc, south_to_north)
+            .expect("stored grdtospec");
+
+        let mut vrt_ref = vec![T::complex_zero(); nt * nmdim];
+        let mut div_ref = vec![T::complex_zero(); nt * nmdim];
+        stored
+            .getvrtdivspec(
+                &u_grid.view(),
+                &v_grid.view(),
+                Some(&mut vrt_ref),
+                Some(&mut div_ref),
+                ntrunc,
+                south_to_north,
+                VectorMode::VrtDiv,
+            )
+            .expect("stored getvrtdivspec");
+
+        TEST_FOURIER_BUDGET_OVERRIDE.with(|b| b.set(budget_override));
+
+        // Scalar single-pass check
+        let before_s = REGULAR_SCALAR_STREAM_CALLS.with(Cell::get);
+        let mut s_cmp = vec![T::complex_zero(); nt * nmdim];
+        computed
+            .grdtospec(&s_grid.view(), &mut s_cmp, ntrunc, south_to_north)
+            .expect("computed grdtospec");
+        let after_s = REGULAR_SCALAR_STREAM_CALLS.with(Cell::get);
+        assert_eq!(
+            after_s - before_s,
+            1,
+            "expected exactly 1 scalar stream pass"
+        );
+        assert_complex_close(&s_cmp, &s_ref, tol);
+
+        // Vector VrtDiv single-pass check
+        let before_v = REGULAR_VECTOR_STREAM_CALLS.with(Cell::get);
+        let mut vrt_cmp = vec![T::complex_zero(); nt * nmdim];
+        let mut div_cmp = vec![T::complex_zero(); nt * nmdim];
+        computed
+            .getvrtdivspec(
+                &u_grid.view(),
+                &v_grid.view(),
+                Some(&mut vrt_cmp),
+                Some(&mut div_cmp),
+                ntrunc,
+                south_to_north,
+                VectorMode::VrtDiv,
+            )
+            .expect("computed getvrtdivspec VrtDiv");
+        let after_v = REGULAR_VECTOR_STREAM_CALLS.with(Cell::get);
+        assert_eq!(
+            after_v - before_v,
+            1,
+            "expected exactly 1 vector stream pass for VrtDiv"
+        );
+        assert_complex_close(&vrt_cmp, &vrt_ref, tol * 10.0);
+        assert_complex_close(&div_cmp, &div_ref, tol * 10.0);
+
+        // Vector VrtOnly single-pass check
+        let before_vo = REGULAR_VECTOR_STREAM_CALLS.with(Cell::get);
+        let mut vrt_only = vec![T::complex_zero(); nt * nmdim];
+        computed
+            .getvrtdivspec(
+                &u_grid.view(),
+                &v_grid.view(),
+                Some(&mut vrt_only),
+                None,
+                ntrunc,
+                south_to_north,
+                VectorMode::VrtOnly,
+            )
+            .expect("computed getvrtdivspec VrtOnly");
+        assert_eq!(
+            REGULAR_VECTOR_STREAM_CALLS.with(Cell::get) - before_vo,
+            1,
+            "expected exactly 1 vector stream pass for VrtOnly"
+        );
+        assert_complex_close(&vrt_only, &vrt_ref, tol * 10.0);
+
+        // Vector DivOnly single-pass check
+        let before_do = REGULAR_VECTOR_STREAM_CALLS.with(Cell::get);
+        let mut div_only = vec![T::complex_zero(); nt * nmdim];
+        computed
+            .getvrtdivspec(
+                &u_grid.view(),
+                &v_grid.view(),
+                None,
+                Some(&mut div_only),
+                ntrunc,
+                south_to_north,
+                VectorMode::DivOnly,
+            )
+            .expect("computed getvrtdivspec DivOnly");
+        assert_eq!(
+            REGULAR_VECTOR_STREAM_CALLS.with(Cell::get) - before_do,
+            1,
+            "expected exactly 1 vector stream pass for DivOnly"
+        );
+        assert_complex_close(&div_only, &div_ref, tol * 10.0);
+
+        TEST_FOURIER_BUDGET_OVERRIDE.with(|b| b.set(None));
+        assert_eq!(computed.cached_table_bytes(), 0);
+    }
+
+    #[test]
+    fn regular_otf_single_pass_streaming_and_parity_f64() {
+        for &(nlat, nlon) in &[(32, 64), (33, 64)] {
+            for &s2n in &[false, true] {
+                for &nt in &[1, 5] {
+                    // Precomputed compact Fourier regime
+                    check_regular_otf_case::<f64>(nlat, nlon, nt, s2n, None, 1e-11);
+                    // Multi-tile window-local FFT regime (forces !precompute_fourier)
+                    check_regular_otf_case::<f64>(nlat, nlon, nt, s2n, Some(1024), 1e-11);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regular_otf_single_pass_streaming_and_parity_f32() {
+        for &(nlat, nlon) in &[(32, 64), (33, 64)] {
+            for &s2n in &[false, true] {
+                for &nt in &[1, 5] {
+                    check_regular_otf_case::<f32>(nlat, nlon, nt, s2n, None, 5e-4);
+                    check_regular_otf_case::<f32>(nlat, nlon, nt, s2n, Some(1024), 5e-4);
+                }
+            }
         }
     }
 }
