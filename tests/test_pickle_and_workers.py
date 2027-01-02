@@ -252,3 +252,79 @@ def test_workers_kwarg_on_high_level_transforms() -> None:
 
     res = asyncio.run(async_check())
     assert res == [1, min(2, max(os.cpu_count() or 1, get_workers()))]
+
+
+def test_fallback_set_workers_matches_backend_contract() -> None:
+    """Fallback set_workers matches skybornbackend._workers for all valid and invalid inputs."""
+    code = r"""
+import builtins
+import os
+import sys
+
+real_import = builtins.__import__
+
+def block_backend_workers(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "skybornbackend._workers" or (
+        name == "skybornbackend" and "_workers" in (fromlist or ())
+    ):
+        raise ImportError("simulated missing skybornbackend._workers")
+    return real_import(name, globals, locals, fromlist, level)
+
+builtins.__import__ = block_backend_workers
+try:
+    import skybornspharm.spherical_harmonics as sh
+finally:
+    builtins.__import__ = real_import
+
+from skybornbackend import get_workers as be_get_workers
+from skybornbackend import set_workers as be_set_workers
+
+assert sh.set_workers is not be_set_workers
+
+cpus = max(1, os.cpu_count() or 1)
+default_n = sh.get_workers()
+
+# Positive integers & reusable context manager
+scope = sh.set_workers(2)
+be_scope = be_set_workers(2)
+for _ in range(2):
+    with scope as fb_val, be_scope as be_val:
+        assert fb_val == be_val == 2
+        assert sh.get_workers() == be_get_workers() == 2
+assert sh.get_workers() == default_n
+
+# Negative integers (-1, and -2 when cpus >= 2)
+neg_cases = [-1] + ([-2] if cpus >= 2 else [])
+for neg in neg_cases:
+    with sh.set_workers(neg) as fb_val, be_set_workers(neg) as be_val:
+        assert fb_val == be_val == neg + cpus + 1
+        assert sh.get_workers() == be_get_workers() == fb_val
+assert sh.get_workers() == default_n
+
+# Invalid inputs: 0 and out-of-range negative -> ValueError
+for bad_val in (0, -(cpus + 1)):
+    for cls in (sh.set_workers, be_set_workers):
+        try:
+            cls(bad_val)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{cls} did not raise ValueError for {bad_val!r}")
+
+# Invalid types: bool and None -> TypeError
+for bad_type in (True, False, None):
+    for cls in (sh.set_workers, be_set_workers):
+        try:
+            cls(bad_type)  # type: ignore[arg-type]
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"{cls} did not raise TypeError for {bad_type!r}")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0

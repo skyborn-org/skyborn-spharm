@@ -119,6 +119,65 @@ rg = ReducedGaussianTransform(pl, precision="double")
 packed_spec = rg.grdtospec(np.random.randn(4, int(pl.sum())))
 ```
 
+### Worker Pool Controls (`set_workers` & `get_workers`)
+
+Control Rayon parallelism per block with `set_workers` (matching `scipy.fft.set_workers` semantics, including negative counts like `-1` / `-2` and reusable context managers) or per transform call via `workers=`:
+
+```python
+import numpy as np
+from skybornspharm import SpharmTransform, get_workers, set_workers
+
+sht = SpharmTransform(nlon=64, nlat=32, gridtype="gaussian")
+field = np.random.randn(4, 32, 64)
+
+scope = set_workers(2)
+with scope as active:
+    assert active == get_workers() == 2
+    spec = sht.grdtospec(field)
+
+# Or scope a single call directly
+spec_one = sht.grdtospec(field, workers=1)
+```
+
+### Spherical Gap Filling (`gridfill`, `gridfill_vector`, `GridFillPlan`, & `missing_policy`)
+
+Fill missing (`NaN` / masked) values on regular, Gaussian, or reduced Gaussian grids before or during spectral analysis:
+
+```python
+import numpy as np
+from skybornspharm import (
+    GridFillPlan,
+    SpharmTransform,
+    gridfill,
+    gridfill_vector,
+)
+
+nlat, nlon = 33, 64
+mask = np.zeros((nlat, nlon), dtype=bool)
+mask[12:18, 20:32] = True
+
+# 1. One-shot scalar and vector wind gap filling
+scalar = np.random.randn(nlat, nlon)
+scalar[mask] = np.nan
+filled = gridfill(scalar, mask=mask, method="harmonic")
+
+u = np.random.randn(nlat, nlon)
+v = np.random.randn(nlat, nlon)
+u[mask] = np.nan
+v[mask] = np.nan
+u_filled, v_filled = gridfill_vector(u, v, mask=mask, method="harmonic")
+
+# 2. Reusable plan for repeated timesteps sharing a fixed mask
+plan = GridFillPlan(mask=mask, gridtype="regular", method="harmonic")
+batch = np.random.randn(6, nlat, nlon)
+batch[:, mask] = np.nan
+batch_filled = plan.fill(batch)
+
+# 3. Automatic gap filling during transforms via missing_policy="fill"
+sht = SpharmTransform(nlon=nlon, nlat=nlat, gridtype="regular", missing_policy="fill")
+spec = sht.grdtospec(scalar)  # fills NaNs automatically; use "error" to reject missing values
+```
+
 Note: `skyborn.spharm` and `skyborn.windspharm` in the `skyborn` package seamlessly wrap `skybornspharm` (with automatic C-order detection enabled by default).
 
 ## License
