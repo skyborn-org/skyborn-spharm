@@ -37,7 +37,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24.0",
-    "skyborn-backend>=0.2.5",
+    "skyborn-backend>=0.2.4",
 ]
 
 [project.optional-dependencies]
