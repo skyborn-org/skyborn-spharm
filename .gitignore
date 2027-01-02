@@ -81,6 +81,7 @@ openspec/
 /*.md
 !README.md
 !CHANGELOG.md
+!AGENTS.md
 .mypy_cache/
 .ruff_cache/
 
