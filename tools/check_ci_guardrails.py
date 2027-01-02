@@ -111,6 +111,8 @@ DEPENDABOT_VERSION_RE = re.compile(r"^version\s*:\s*2\s*$")
 DEPENDABOT_ECOSYSTEM_RE = re.compile(r"^\s*-?\s*package-ecosystem\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$")
 
 MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 60
+WORKFLOW_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+WORKFLOW_DOCKER_DIGEST_RE = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 _YAML_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:(?:\s*(.*))?$""")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d+|\d+[+-]?|[+-])?$")
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
@@ -1032,6 +1034,74 @@ def scan_workflow_job_timeouts(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _unquote_yaml_scalar(value: str) -> str:
+    """Strip matching surrounding single or double quotes from a YAML scalar."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def check_workflow_action_pins_source(source: str, label: str) -> list[str]:
+    """Require non-local GitHub Actions uses: refs to pin a 40-hex commit SHA."""
+    errors: list[str] = []
+    block_indent: int | None = None
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+
+        item = stripped[2:].lstrip(" ") if stripped.startswith("- ") else stripped
+        match = _YAML_KEY_RE.match(item)
+        if not match:
+            continue
+        key = match.group(1) or match.group(2) or match.group(3)
+        raw_val = _strip_yaml_inline_comment(match.group(4) or "")
+        if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_val):
+            block_indent = indent
+            continue
+        if key != "uses":
+            continue
+
+        ref = _unquote_yaml_scalar(raw_val)
+        if not ref or ref.startswith("./"):
+            continue
+        if ref.startswith("docker://"):
+            if not WORKFLOW_DOCKER_DIGEST_RE.fullmatch(ref):
+                errors.append(
+                    f"{label}:{lineno}: unpinned container action reference {ref!r} "
+                    "(pin to docker://<image>@sha256:<64-hex-digest>)"
+                )
+            continue
+        if "@" not in ref or not WORKFLOW_COMMIT_SHA_RE.fullmatch(ref.rsplit("@", 1)[1]):
+            errors.append(
+                f"{label}:{lineno}: unpinned GitHub Actions reference {ref!r} "
+                "(pin to <owner>/<repo>@<40-hex-sha> # <version>)"
+            )
+
+    return errors
+
+
+def scan_workflow_action_pins(root: pathlib.Path) -> list[str]:
+    """Fail if any workflow uses: reference is not pinned to a 40-hex commit SHA."""
+    workflows_dir = root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, (".github/workflows",)):
+        if path.parent != workflows_dir or path.suffix.lower() not in {".yml", ".yaml"}:
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_workflow_action_pins_source(text, rel))
+    return errors
+
+
 BARE_RAYON_ALLOWLIST = frozenset({"rust/spharm-math/src/parallel.rs"})
 BARE_RAYON_RE = re.compile(
     r"(?:\brayon(?:_core)?::|\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?|par_slices(?:_mut)?|par_lines|par_bridge)\s*\()"
@@ -1120,6 +1190,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_naming(root))
     errors.extend(scan_dependabot_config(root))
     errors.extend(scan_workflow_job_timeouts(root))
+    errors.extend(scan_workflow_action_pins(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
