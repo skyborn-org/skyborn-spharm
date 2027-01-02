@@ -24,6 +24,7 @@
 //! `work`, `wlfim`), `Result<_, String>` instead of the Fortran `ierror` status code, and no
 //! `hrfft` (the longitude FFT is not part of this crate).
 
+pub mod alloc;
 pub mod gauss;
 pub mod geodesic;
 pub mod legendre;
@@ -951,5 +952,31 @@ mod tests {
                 assert_no_subnormals(&zwo.data, "zw_odd");
             }
         }
+    }
+
+    #[test]
+    fn test_scalar_entry_point_bounds_and_overflow_guards() {
+        // Geodesic upper bound and overflow
+        assert!(icosahedral_geodesic(10_000_000).is_err());
+        assert!(icosahedral_geodesic(usize::MAX).is_err());
+        assert!(icosahedral_geodesic(alloc::MAX_GEODESIC_M + 1).is_err());
+
+        // Legendre upper bound and overflow
+        assert!(legendre_pbar(10_000_000, FRAC_PI_2).is_err());
+        assert!(legendre_pbar((1usize << 32) - 1, FRAC_PI_2).is_err());
+        assert!(legendre_pbar(usize::MAX, FRAC_PI_2).is_err());
+        assert!(legendre_pbar(alloc::MAX_LEGENDRE_NTRUNC + 1, FRAC_PI_2).is_err());
+
+        // Gaussian quadrature upper bound and overflow
+        assert!(gaussian_colats_wts(1usize << 40).is_err());
+        assert!(gaussian_lats_wts(1usize << 40).is_err());
+        assert!(gaussian_colats_wts(usize::MAX).is_err());
+        assert!(gaussian_colats_wts(alloc::MAX_GAUSSIAN_NLAT + 1).is_err());
+
+        // ReducedRowBasis pl sum overflow and upper bound
+        let overflow_pl = [1usize << 62; 4];
+        assert!(ReducedRowBasis::<f64>::new(&overflow_pl).is_err());
+        let huge_pl = [alloc::MAX_REDUCED_NPOINTS / 2; 3];
+        assert!(ReducedRowBasis::<f64>::new(&huge_pl).is_err());
     }
 }
