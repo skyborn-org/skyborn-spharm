@@ -28,9 +28,9 @@ from .spherical_harmonics import (
     _validate_gridfill_kwargs,
     _validate_layout,
     _validate_missing_policy,
-    set_workers as _set_workers,
     _validate_precision,
 )
+from .spherical_harmonics import set_workers as _set_workers
 
 IntArray = NDArray[np.integer]
 
@@ -90,16 +90,12 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         self.max_ntrunc = Spharmt._validate_max_ntrunc(self.nlat, max_ntrunc)
         self.precision = self._validate_precision(precision)
         self.layout = _validate_layout(layout)
-        self.lat_order, self.south_to_north = _resolve_lat_order(
-            self.nlat, lat_order, lat
-        )
+        self.lat_order, self.south_to_north = _resolve_lat_order(self.nlat, lat_order, lat)
         self.missing_policy = _validate_missing_policy(missing_policy)
         self.gridfill_kwargs = _validate_gridfill_kwargs(gridfill_kwargs)
 
         if not math.isfinite(self.rsphere) or self.rsphere <= 0.0:
-            raise ValidationError(
-                f"rsphere must be positive and finite, got {rsphere}"
-            )
+            raise ValidationError(f"rsphere must be positive and finite, got {rsphere}")
 
         self._core = _call_backend(
             _spharm_rs.RustReducedSpharmCore,
@@ -114,23 +110,17 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         try:
             arr = np.asarray(pl, dtype=np.int64)
         except OverflowError as exc:
-            raise ValidationError(
-                f"pl entries exceed supported integer range: {exc}"
-            ) from exc
+            raise ValidationError(f"pl entries exceed supported integer range: {exc}") from exc
         if arr.ndim != 1:
             raise ValidationError(f"pl must be rank 1, got shape {arr.shape}")
         if arr.size < 3:
             raise ValidationError(f"pl must contain at least 3 rows, got {arr.size}")
         if arr.size > MAX_REDUCED_NLAT:
-            raise ValidationError(
-                f"pl must contain at most {MAX_REDUCED_NLAT} rows, got {arr.size}"
-            )
+            raise ValidationError(f"pl must contain at most {MAX_REDUCED_NLAT} rows, got {arr.size}")
         if np.any(arr < 4):
             raise ValidationError("each reduced Gaussian row must contain >= 4 points")
         if np.any(arr > MAX_REDUCED_NPOINTS):
-            raise ValidationError(
-                f"each reduced Gaussian row must contain <= {MAX_REDUCED_NPOINTS} points"
-            )
+            raise ValidationError(f"each reduced Gaussian row must contain <= {MAX_REDUCED_NPOINTS} points")
         total = int(arr.sum(dtype=np.int64))
         if total > MAX_REDUCED_NPOINTS:
             raise ValidationError(
@@ -141,9 +131,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
     @staticmethod
     def _validate_legfunc(legfunc: str) -> str:
         if legfunc not in ("stored", "computed"):
-            raise ValidationError(
-                f'legfunc must be "stored" or "computed", got "{legfunc}"'
-            )
+            raise ValidationError(f'legfunc must be "stored" or "computed", got "{legfunc}"')
         return legfunc
 
     @staticmethod
@@ -188,25 +176,19 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             return max_allowed
         ntrunc = int(ntrunc)
         if ntrunc < 0 or ntrunc > max_allowed:
-            raise ValidationError(
-                f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}"
-            )
+            raise ValidationError(f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}")
         return ntrunc
 
-    def _resolve_grid_layout(
-        self, data: np.ndarray, operation_name: str
-    ) -> tuple[str, tuple[int, ...]]:
+    def _resolve_grid_layout(self, data: np.ndarray, operation_name: str) -> tuple[str, tuple[int, ...]]:
         if data.ndim < 1:
             raise ValidationError(
-                f"{operation_name} needs at least a rank 1 packed array, "
-                f"got rank {data.ndim}"
+                f"{operation_name} needs at least a rank 1 packed array, got rank {data.ndim}"
             )
 
         if data.ndim == 1:
             if data.shape[0] != self.npoints:
                 raise ValidationError(
-                    f"{operation_name} needs a packed first dimension of "
-                    f"{self.npoints}, got {data.shape[0]}"
+                    f"{operation_name} needs a packed first dimension of {self.npoints}, got {data.shape[0]}"
                 )
             return "c", ()
 
@@ -221,8 +203,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         if self.layout == "legacy":
             if data.shape[0] != self.npoints:
                 raise ValidationError(
-                    f"{operation_name} needs a packed first dimension of "
-                    f"{self.npoints}, got {data.shape[0]}"
+                    f"{operation_name} needs a packed first dimension of {self.npoints}, got {data.shape[0]}"
                 )
             return "legacy", data.shape[1:]
 
@@ -238,8 +219,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             return "c", data.shape[:-1]
 
         raise ValidationError(
-            f"{operation_name} needs a packed dimension of {self.npoints}, "
-            f"got shape {data.shape}"
+            f"{operation_name} needs a packed dimension of {self.npoints}, got shape {data.shape}"
         )
 
     def _prepare_grid_input(
@@ -253,11 +233,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         compute_dtype = (
             self._public_real_dtype(arr)
             if target_dtype is None
-            else (
-                target_dtype
-                if type(target_dtype) is np.dtype
-                else np.dtype(target_dtype)
-            )
+            else (target_dtype if type(target_dtype) is np.dtype else np.dtype(target_dtype))
         )
         nt = 1 if not batch_shape else math.prod(batch_shape)
 
@@ -291,9 +267,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
     ) -> tuple[str, int, int, ComplexArray, tuple[int, ...]]:
         arr = data if type(data) is np.ndarray else np.asarray(data)
         if arr.ndim < 1:
-            raise ValidationError(
-                f"{operation_name} needs at least a rank 1 spectrum, got rank {arr.ndim}"
-            )
+            raise ValidationError(f"{operation_name} needs at least a rank 1 spectrum, got rank {arr.ndim}")
         return _prepare_spectral_2d(
             arr,
             self.layout,
@@ -356,9 +330,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         batch_shape: tuple[int, ...],
         output_dtype: np.dtype | None = None,
     ) -> ComplexArray:
-        return _restore_spectral_nd(
-            spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype
-        )
+        return _restore_spectral_nd(spec_2d, resolved_layout, batch_shape, output_dtype=output_dtype)
 
     # Legacy internal adapters used by Skyborn's ReducedVectorWind (expects (npoints, nt) <-> (nmdim, nt))
     def _validate_grid_data(
@@ -370,9 +342,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
     def _validate_spectral_data(
         self, data: ComplexArray, operation_name: str
     ) -> tuple[int, int, ComplexArray, tuple[int, ...]]:
-        _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(
-            data, operation_name
-        )
+        _, nt, ntrunc, c_2d, batch_shape = self._prepare_spectral_input(data, operation_name)
         return nt, ntrunc, c_2d, batch_shape
 
     def _validate_paired_grid_data(
@@ -391,12 +361,8 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
     ) -> tuple[int, int, ComplexArray, ComplexArray, tuple[int, ...]]:
         if np.shape(spec_a) != np.shape(spec_b):
             raise ValidationError("paired spectra must have the same shape")
-        nt_a, ntrunc_a, a_norm, extra_shape = self._validate_spectral_data(
-            spec_a, operation_name
-        )
-        nt_b, ntrunc_b, b_norm, b_extra_shape = self._validate_spectral_data(
-            spec_b, operation_name
-        )
+        nt_a, ntrunc_a, a_norm, extra_shape = self._validate_spectral_data(spec_a, operation_name)
+        nt_b, ntrunc_b, b_norm, b_extra_shape = self._validate_spectral_data(spec_b, operation_name)
         if nt_a != nt_b or ntrunc_a != ntrunc_b or extra_shape != b_extra_shape:
             raise ValidationError("paired spectra must have consistent dimensions")
         return nt_a, ntrunc_a, a_norm, b_norm, extra_shape
@@ -637,18 +603,12 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
                     missing_policy=missing_policy,
                     gridfill_kwargs=gridfill_kwargs,
                 )
-        datagrid = self._preprocess_scalar_missing(
-            datagrid, "grdtospec", missing_policy, gridfill_kwargs
-        )
-        resolved_layout, nt, grid_2d, batch_shape = self._prepare_grid_input(
-            datagrid, "grdtospec"
-        )
+        datagrid = self._preprocess_scalar_missing(datagrid, "grdtospec", missing_policy, gridfill_kwargs)
+        resolved_layout, nt, grid_2d, batch_shape = self._prepare_grid_input(datagrid, "grdtospec")
         ntrunc = self._validate_ntrunc(ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if grid_2d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if grid_2d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -662,20 +622,14 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         )
         return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
 
-    def spectogrd(
-        self, dataspec: ComplexArray, *, workers: int | None = None
-    ) -> FloatArray:
+    def spectogrd(self, dataspec: ComplexArray, *, workers: int | None = None) -> FloatArray:
         """Synthesize `spharm` spectra onto the packed reduced Gaussian grid."""
         if workers is not None:
             with _set_workers(workers):
                 return self.spectogrd(dataspec)
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            dataspec, "spectogrd"
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(dataspec, "spectogrd")
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if spec_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if spec_2d.dtype == np.complex128 else np.float32)
             return self._restore_grid_output(
                 np.empty((0, self.npoints), dtype=rdtype),
                 resolved_layout,
@@ -690,12 +644,10 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         )
         return self._restore_grid_output(grid_2d, resolved_layout, batch_shape)
 
-    def _spectogrd_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
-    ) -> tuple[FloatArray, FloatArray]:
+    def _spectogrd_pair(self, spec_a: ComplexArray, spec_b: ComplexArray) -> tuple[FloatArray, FloatArray]:
         """Synthesize two scalar spectra together through one batched call."""
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "_spectogrd_pair")
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            spec_a, spec_b, "_spectogrd_pair"
         )
         if nt == 0:
             rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
@@ -746,15 +698,11 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_2d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_2d.dtype == np.float64 else np.complex64)
             empty = np.empty((0, nmdim), dtype=cdtype)
             return (
                 self._restore_spectral_output(empty, resolved_layout, batch_shape),
-                self._restore_spectral_output(
-                    empty.copy(), resolved_layout, batch_shape
-                ),
+                self._restore_spectral_output(empty.copy(), resolved_layout, batch_shape),
             )
 
         vrt_2d, div_2d = _call_backend(
@@ -799,9 +747,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_2d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_2d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -845,9 +791,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_2d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_2d.dtype == np.float64 else np.complex64)
             return self._restore_spectral_output(
                 np.empty((0, nmdim), dtype=cdtype), resolved_layout, batch_shape
             )
@@ -873,13 +817,11 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         if workers is not None:
             with _set_workers(workers):
                 return self.getuv(vrtspec, divspec)
-        resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(vrtspec, divspec, "getuv")
+        resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            vrtspec, divspec, "getuv"
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if vrt_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if vrt_2d.dtype == np.complex128 else np.float32)
             empty = np.empty((0, self.npoints), dtype=rdtype)
             return (
                 self._restore_grid_output(empty, resolved_layout, batch_shape),
@@ -898,20 +840,14 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             self._restore_grid_output(v_2d, resolved_layout, batch_shape),
         )
 
-    def getgrad(
-        self, chispec: ComplexArray, *, workers: int | None = None
-    ) -> tuple[FloatArray, FloatArray]:
+    def getgrad(self, chispec: ComplexArray, *, workers: int | None = None) -> tuple[FloatArray, FloatArray]:
         """Compute the packed reduced-grid vector gradient of a scalar spectrum."""
         if workers is not None:
             with _set_workers(workers):
                 return self.getgrad(chispec)
-        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
-            chispec, "getgrad"
-        )
+        resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(chispec, "getgrad")
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if spec_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if spec_2d.dtype == np.complex128 else np.float32)
             empty = np.empty((0, self.npoints), dtype=rdtype)
             return (
                 self._restore_grid_output(empty, resolved_layout, batch_shape),
@@ -940,8 +876,8 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         if workers is not None:
             with _set_workers(workers):
                 return self.getgrad_pair(spec_a, spec_b)
-        resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
-            self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
+        resolved_layout, nt, _, a_2d, b_2d, batch_shape = self._prepare_paired_spectral_inputs(
+            spec_a, spec_b, "getgrad_pair"
         )
         if nt == 0:
             rdtype = np.dtype(np.float64 if a_2d.dtype == np.complex128 else np.float32)
@@ -987,9 +923,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         ntrunc = self._validate_ntrunc(ntrunc)
         if nt == 0:
             nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
-            cdtype = np.dtype(
-                np.complex128 if u_2d.dtype == np.float64 else np.complex64
-            )
+            cdtype = np.dtype(np.complex128 if u_2d.dtype == np.float64 else np.complex64)
             empty = np.empty((0, nmdim), dtype=cdtype)
             if component is None:
                 return resolved_layout, nt, (empty, empty.copy()), batch_shape
@@ -1131,9 +1065,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             gridfill_kwargs,
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if psi_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if psi_2d.dtype == np.complex128 else np.float32)
             return self._restore_grid_output(
                 np.empty((0, self.npoints), dtype=rdtype),
                 resolved_layout,
@@ -1177,9 +1109,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             gridfill_kwargs,
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if chi_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if chi_2d.dtype == np.complex128 else np.float32)
             return self._restore_grid_output(
                 np.empty((0, self.npoints), dtype=rdtype),
                 resolved_layout,
@@ -1223,9 +1153,7 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             gridfill_kwargs,
         )
         if nt == 0:
-            rdtype = np.dtype(
-                np.float64 if psi_2d.dtype == np.complex128 else np.float32
-            )
+            rdtype = np.dtype(np.float64 if psi_2d.dtype == np.complex128 else np.float32)
             empty = np.empty((0, self.npoints), dtype=rdtype)
             return (
                 self._restore_grid_output(empty, resolved_layout, batch_shape),
@@ -1252,12 +1180,8 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         gridfill_kwargs: Mapping[str, Any] | None = None,
     ) -> FloatArray:
         """Apply latitude-dependent spectral smoothing to a packed scalar field."""
-        datagrid = self._preprocess_scalar_missing(
-            datagrid, "specsmooth", missing_policy, gridfill_kwargs
-        )
-        resolved_layout, nt, grid_2d, batch_shape = self._prepare_grid_input(
-            datagrid, "specsmooth"
-        )
+        datagrid = self._preprocess_scalar_missing(datagrid, "specsmooth", missing_policy, gridfill_kwargs)
+        resolved_layout, nt, grid_2d, batch_shape = self._prepare_grid_input(datagrid, "specsmooth")
         smooth_arr = np.asarray(smooth)
         if smooth_arr.ndim != 1 or smooth_arr.shape[0] != self.nlat:
             raise ValidationError(

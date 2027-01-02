@@ -31,12 +31,8 @@ from skybornspharm import (
     lap,
 )
 
-_DEFAULT_WINDSPHARM_ROOT = (
-    Path(__file__).resolve().parents[2] / "Skyborn" / "src" / "skyborn" / "windspharm"
-)
-SKYBORN_WINDSPHARM_ROOT = Path(
-    os.environ.get("SKYBORN_WINDSPHARM_ROOT", str(_DEFAULT_WINDSPHARM_ROOT))
-)
+_DEFAULT_WINDSPHARM_ROOT = Path(__file__).resolve().parents[2] / "Skyborn" / "src" / "skyborn" / "windspharm"
+SKYBORN_WINDSPHARM_ROOT = Path(os.environ.get("SKYBORN_WINDSPHARM_ROOT", str(_DEFAULT_WINDSPHARM_ROOT)))
 REG_U_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/regular/uwnd.ref.npy"
 REG_V_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/regular/vwnd.ref.npy"
 GAUSS_U_PATH = SKYBORN_WINDSPHARM_ROOT / "tests/data/gaussian/uwnd.ref.npy"
@@ -113,17 +109,19 @@ def _reduced_mask_from_lat_lon(pl: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
     lat_flat = np.concatenate(lat_pts)
     lon_flat = np.concatenate(lon_pts)
 
-    common = (np.abs(lat_flat) >= 77.5) | (
-        (lat_flat >= 15.0) & (lat_flat <= 50.0) & (lon_flat >= 35.0) & (lon_flat <= 135.0)
-    ) | (
-        (lat_flat >= -40.0) & (lat_flat <= -10.0) & (lon_flat >= 285.0) & (lon_flat <= 325.0)
+    common = (
+        (np.abs(lat_flat) >= 77.5)
+        | ((lat_flat >= 15.0) & (lat_flat <= 50.0) & (lon_flat >= 35.0) & (lon_flat <= 135.0))
+        | ((lat_flat >= -40.0) & (lat_flat <= -10.0) & (lon_flat >= 285.0) & (lon_flat <= 325.0))
     )
     mask_u = common | ((lat_flat >= 0.0) & (lat_flat <= 15.0) & (lon_flat >= 180.0) & (lon_flat <= 210.0))
     mask_v = common | ((lat_flat >= -20.0) & (lat_flat <= -5.0) & (lon_flat >= 170.0) & (lon_flat <= 200.0))
     return mask_u, mask_v, lat_flat, lon_flat
 
 
-def _smooth_field(nlat: int, nlon: int, *, pole_free: bool = False, scale: float = 10.0, offset: float = 280.0) -> tuple[np.ndarray, np.ndarray]:
+def _smooth_field(
+    nlat: int, nlon: int, *, pole_free: bool = False, scale: float = 10.0, offset: float = 280.0
+) -> tuple[np.ndarray, np.ndarray]:
     if pole_free:
         lat = np.linspace(-89.5, 89.5, nlat)
     else:
@@ -191,9 +189,7 @@ def test_gridfill_pole_free_regular_and_validation_errors():
     masked[mask] = np.nan
 
     for method in ("harmonic", "biharmonic", "blend", "screened", "poisson"):
-        out, info = gridfill(
-            masked, gridtype="regular", lat=lat, method=method, return_info=True
-        )
+        out, info = gridfill(masked, gridtype="regular", lat=lat, method=method, return_info=True)
         assert np.all(np.isfinite(out))
         assert info.n_missing == int(mask.sum())
 
@@ -232,9 +228,7 @@ def test_gridfill_preserves_dtype_layout_s2n_and_inplace():
         # C-order S2N with inplace=True
         arr_c_s2n = np.stack([truth[::-1, :], (truth * 1.1)[::-1, :]], axis=0).astype(dtype)
         arr_c_s2n[:, mask[::-1, :]] = np.nan
-        out_s2n = gridfill(
-            arr_c_s2n, layout="c", lat_order="S2N", method="harmonic", inplace=True
-        )
+        out_s2n = gridfill(arr_c_s2n, layout="c", lat_order="S2N", method="harmonic", inplace=True)
         assert out_s2n is arr_c_s2n
         assert out_s2n.dtype == dtype
         assert np.all(np.isfinite(out_s2n))
@@ -286,6 +280,7 @@ def test_gridfill_scale_invariance_and_edge_cases(scale):
 
 def test_gridfill_delegates_to_skyborn_backend_and_init_modes():
     import skybornbackend
+
     from skybornspharm import _spharm_rs
 
     assert not hasattr(_spharm_rs, "gridfill")
@@ -447,14 +442,10 @@ def test_real_uwnd_vwnd_regular_73x144_all_methods_and_windspharm_metrics():
     polar_vec_err = {}
     gap_vec_rmse = {}
     for method in ALL_SIX_METHODS:
-        uf, vf, info = sht.fill_missing_uv(
-            u_masked, v_masked, method=method, return_info=True
-        )
+        uf, vf, info = sht.fill_missing_uv(u_masked, v_masked, method=method, return_info=True)
         assert uf.shape == u_true.shape and vf.shape == v_true.shape
         assert uf.dtype == np.float64 and vf.dtype == np.float64
-        uf32, vf32 = gridfill_vector(
-            u_masked, v_masked, gridtype="regular", lat_order="N2S", method=method
-        )
+        uf32, vf32 = gridfill_vector(u_masked, v_masked, gridtype="regular", lat_order="N2S", method=method)
         assert uf32.dtype == u_true.dtype and vf32.dtype == v_true.dtype
         assert np.all(np.isfinite(uf)) and np.all(np.isfinite(vf))
         assert np.all(np.isfinite(uf32)) and np.all(np.isfinite(vf32))
@@ -462,12 +453,8 @@ def test_real_uwnd_vwnd_regular_73x144_all_methods_and_windspharm_metrics():
 
         du = uf[0, 0] - u_truth_2d
         dv = vf[0, 0] - v_truth_2d
-        gap_vec_rmse[method] = float(
-            np.sqrt(np.mean(du[union_mask] ** 2 + dv[union_mask] ** 2))
-        )
-        polar_vec_err[method] = float(
-            np.sqrt(np.mean(du[polar_mask] ** 2 + dv[polar_mask] ** 2))
-        )
+        gap_vec_rmse[method] = float(np.sqrt(np.mean(du[union_mask] ** 2 + dv[union_mask] ** 2)))
+        polar_vec_err[method] = float(np.sqrt(np.mean(du[polar_mask] ** 2 + dv[polar_mask] ** 2)))
 
     # 3D Cartesian & spectral vector wind must outperform component-wise poisson near poles
     for smart in ("harmonic", "biharmonic", "blend", "screened", "spectral"):
@@ -490,7 +477,9 @@ def test_real_uwnd_vwnd_regular_73x144_all_methods_and_windspharm_metrics():
     assert np.all(np.isfinite(vrt_f)) and np.all(np.isfinite(div_f))
     assert np.all(np.isfinite(psi_f)) and np.all(np.isfinite(chi_f))
     psi_rel = float(np.sqrt(np.mean((psi_f - psi_truth) ** 2)) / np.std(psi_truth))
-    vrt_rel = float(np.sqrt(np.mean(np.abs(vrt_f - vrt_truth) ** 2)) / np.sqrt(np.mean(np.abs(vrt_truth) ** 2)))
+    vrt_rel = float(
+        np.sqrt(np.mean(np.abs(vrt_f - vrt_truth) ** 2)) / np.sqrt(np.mean(np.abs(vrt_truth) ** 2))
+    )
     assert psi_rel < 0.15
     assert vrt_rel < 0.50
 
@@ -523,9 +512,7 @@ def test_real_uwnd_vwnd_monthly_mean_12x73x144_batch_and_plan():
 
     # End-to-end 12-month missing_policy="fill" into getpsichi vs unmasked truth
     psi_true, chi_true = sht.getpsichi(u_mon, v_mon)
-    psi_fill, chi_fill = sht.getpsichi(
-        u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "blend"}
-    )
+    psi_fill, chi_fill = sht.getpsichi(u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "blend"})
     assert psi_fill.shape == psi_true.shape and chi_fill.shape == chi_true.shape
     assert np.all(np.isfinite(psi_fill)) and np.all(np.isfinite(chi_fill))
     psi_rel = float(np.sqrt(np.mean((psi_fill - psi_true) ** 2)) / np.std(psi_true))
@@ -578,22 +565,15 @@ def test_real_uwnd_vwnd_gaussian_72x144_all_methods_and_diagnostics():
         assert np.all(np.isfinite(uf32)) and np.all(np.isfinite(vf32))
         polar_err[method] = float(
             np.sqrt(
-                np.mean(
-                    (uf[polar_mask] - u_t64[polar_mask]) ** 2
-                    + (vf[polar_mask] - v_t64[polar_mask]) ** 2
-                )
+                np.mean((uf[polar_mask] - u_t64[polar_mask]) ** 2 + (vf[polar_mask] - v_t64[polar_mask]) ** 2)
             )
         )
     for smart in ("harmonic", "biharmonic", "blend", "screened", "spectral"):
         assert polar_err[smart] < polar_err["poisson"]
 
     # missing_policy="fill" into getvrtdivspec & getpsichi
-    vrt_f, div_f = sht.getvrtdivspec(
-        u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "spectral"}
-    )
-    psi_f, chi_f = sht.getpsichi(
-        u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "spectral"}
-    )
+    vrt_f, div_f = sht.getvrtdivspec(u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "spectral"})
+    psi_f, chi_f = sht.getpsichi(u_m, v_m, missing_policy="fill", gridfill_kwargs={"method": "spectral"})
     assert np.all(np.isfinite(vrt_f)) and np.all(np.isfinite(div_f))
     assert float(np.sqrt(np.mean((psi_f - psi_t) ** 2)) / np.std(psi_t)) < 0.12
     assert float(np.sqrt(np.mean(np.abs(vrt_f - vrt_t) ** 2)) / np.sqrt(np.mean(np.abs(vrt_t) ** 2))) < 0.45
@@ -629,9 +609,7 @@ def test_real_uwnd_vwnd_reduced_gaussian_pl_projection_and_fill():
         assert us.shape == u_rg_true.shape and np.all(np.isfinite(us))
         assert info_s.n_missing == int(mask_u.sum())
 
-        uv_f, vv_f, info_v = rg_sht.fill_missing_uv(
-            u_rg_masked, v_rg_masked, method=method, return_info=True
-        )
+        uv_f, vv_f, info_v = rg_sht.fill_missing_uv(u_rg_masked, v_rg_masked, method=method, return_info=True)
         assert uv_f.shape == u_rg_true.shape and vv_f.shape == v_rg_true.shape
         assert np.all(np.isfinite(uv_f)) and np.all(np.isfinite(vv_f))
         assert info_v.n_missing == int(union_mask.sum())
@@ -794,9 +772,7 @@ def test_spectral_gridfill_info_fields_and_edge_slices():
     v_field = np.sin(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
 
     zero_mask = np.zeros((nlat, nlon), dtype=bool)
-    out_zero, info_zero = sht.fill_missing(
-        field, mask=zero_mask, method="spectral", return_info=True
-    )
+    out_zero, info_zero = sht.fill_missing(field, mask=zero_mask, method="spectral", return_info=True)
     assert np.array_equal(out_zero, field)
     assert info_zero.converged is True
     assert info_zero.n_iter == 0
@@ -903,24 +879,16 @@ def test_gridfill_plan_and_parameter_validation_messages():
     other_mask[2, 2] = True
     data = np.ones((nlat, nlon), dtype=np.float64)
 
-    with pytest.raises(
-        ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"
-    ):
+    with pytest.raises(ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"):
         gridfill(data, plan="not-a-plan")  # type: ignore[arg-type]
 
-    with pytest.raises(
-        ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"
-    ):
+    with pytest.raises(ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"):
         gridfill_vector(data, data, plan="not-a-plan")  # type: ignore[arg-type]
 
-    with pytest.raises(
-        ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"
-    ):
+    with pytest.raises(ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"):
         gridfill(data, mask=other_mask, plan=plan)
 
-    with pytest.raises(
-        ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"
-    ):
+    with pytest.raises(ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"):
         gridfill_vector(data, data, mask=other_mask, plan=plan)
 
     with pytest.raises(
@@ -947,4 +915,3 @@ def test_gridfill_plan_and_parameter_validation_messages():
 
     with pytest.raises(ValidationError, match=r"^vector_mode must be one of"):
         gridfill_vector(data, data, method="harmonic", vector_mode="bad_vm", init="bad_init")  # type: ignore[arg-type]
-

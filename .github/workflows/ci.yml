@@ -308,7 +308,14 @@ jobs:
       - name: Ruff lint check
         uses: astral-sh/ruff-action@v3
         with:
-          args: "check --no-cache src tests tools"
+          src: "src tests tools"
+          args: "check --no-cache"
+
+      - name: Ruff format check
+        uses: astral-sh/ruff-action@v3
+        with:
+          src: "src tests tools"
+          args: "format --check --no-cache"
 
       - uses: actions/setup-python@v7
         with:

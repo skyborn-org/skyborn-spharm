@@ -16,9 +16,7 @@ def _tol(dtype: np.dtype, scale: float = 1.0) -> tuple[float, float]:
     return 1e-11 * scale, 1e-11 * scale
 
 
-def _assert_close(
-    actual: np.ndarray, expected: np.ndarray, dtype: np.dtype, scale: float = 1.0
-) -> None:
+def _assert_close(actual: np.ndarray, expected: np.ndarray, dtype: np.dtype, scale: float = 1.0) -> None:
     rtol, atol = _tol(dtype, scale=scale)
     mag = max(1.0, float(np.max(np.abs(expected))) if expected.size else 1.0)
     np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol * mag)
@@ -38,9 +36,7 @@ def test_computed_matches_stored_all_transforms(
 ) -> None:
     """Verify computed legfunc matches stored across scalar, vector, gradient, and regrid APIs."""
     nlat, nlon = shape
-    rng = np.random.default_rng(
-        1000 + nlat * 13 + nlon + nt + (1 if gridtype == "gaussian" else 0)
-    )
+    rng = np.random.default_rng(1000 + nlat * 13 + nlon + nt + (1 if gridtype == "gaussian" else 0))
 
     stored = Spharmt(
         nlon,
@@ -214,19 +210,13 @@ def test_high_degree_polar_xnumber_stability(gridtype: str, dtype: np.dtype) -> 
         pos += cnt
 
     decay = (1.0 / (1.0 + (indxn / 40.0) ** 2)).astype(dtype)
-    spec = (
-        (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay
-    ).astype(cdtype)
+    spec = ((rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay).astype(cdtype)
     spec[indxm == 0] = spec[indxm == 0].real
     if gridtype == "regular":
         spec[(indxn == nlat - 1) & (indxm.astype(int) % 2 == 1)] = 0.0
 
-    vrt_spec = (
-        (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay * 1e-5
-    ).astype(cdtype)
-    div_spec = (
-        (rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay * 1e-5
-    ).astype(cdtype)
+    vrt_spec = ((rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay * 1e-5).astype(cdtype)
+    div_spec = ((rng.standard_normal(nmdim) + 1j * rng.standard_normal(nmdim)) * decay * 1e-5).astype(cdtype)
     vrt_spec[indxm == 0] = vrt_spec[indxm == 0].real
     div_spec[indxm == 0] = div_spec[indxm == 0].real
     vrt_spec[indxn == 0] = 0.0
@@ -276,9 +266,7 @@ def test_max_ntrunc_validation_memory_reduction_and_lazy_growth() -> None:
     assert s_default.max_ntrunc == nlat - 1
     assert "max_ntrunc=" not in repr(s_default)
 
-    s_bounded = SpharmTransform(
-        nlon, nlat, gridtype="gaussian", legfunc="stored", max_ntrunc=31
-    )
+    s_bounded = SpharmTransform(nlon, nlat, gridtype="gaussian", legfunc="stored", max_ntrunc=31)
     assert s_bounded.max_ntrunc == 31
     assert s_bounded._core.max_ntrunc == 31
     assert "max_ntrunc=31" in repr(s_bounded)
@@ -317,18 +305,13 @@ def test_max_ntrunc_validation_memory_reduction_and_lazy_growth() -> None:
     # Bounded stored tables use substantially less memory than full nlat - 1 tables.
     s_default.grdtospec(field)
     s_default.getvrtdivspec(u, v)
-    assert (
-        s_bounded._core._cached_table_bytes()
-        < 0.6 * s_default._core._cached_table_bytes()
-    )
+    assert s_bounded._core._cached_table_bytes() < 0.6 * s_default._core._cached_table_bytes()
 
     # Gaussian stored tables omit Z/ZV/ZW, so they use less memory than Regular stored tables.
     s_reg = Spharmt(nlon, nlat, gridtype="regular", legfunc="stored", max_ntrunc=31)
     s_reg.grdtospec(field)
     s_reg.getvrtdivspec(u, v)
-    assert (
-        s_bounded._core._cached_table_bytes() < 0.7 * s_reg._core._cached_table_bytes()
-    )
+    assert s_bounded._core._cached_table_bytes() < 0.7 * s_reg._core._cached_table_bytes()
 
     # Lazy table growth: ntrunc=15 -> ntrunc=45 grows cached_table_bytes strictly.
     s_lazy = Spharmt(nlon, nlat, gridtype="gaussian", legfunc="stored")
@@ -397,9 +380,7 @@ def test_grid_dimension_and_plane_bounds() -> None:
     t1279 = Spharmt(nlon=2560, nlat=1280, gridtype="gaussian", legfunc="computed", max_ntrunc=0)
     assert t1279.nlon == 2560 and t1279.nlat == 1280
 
-    global_4km = Spharmt(
-        nlon=10_000, nlat=5_000, gridtype="regular", legfunc="computed", max_ntrunc=0
-    )
+    global_4km = Spharmt(nlon=10_000, nlat=5_000, gridtype="regular", legfunc="computed", max_ntrunc=0)
     assert global_4km.nlon == 10_000 and global_4km.nlat == 5_000
 
     invalid_cases = [
@@ -412,9 +393,7 @@ def test_grid_dimension_and_plane_bounds() -> None:
         with pytest.raises(ValidationError, match=pattern):
             Spharmt(nlon=nlon, nlat=nlat, legfunc="computed", max_ntrunc=0)
         with pytest.raises(ValueError, match=pattern):
-            _spharm_rs.RustSpharmCore(
-                nlon, nlat, 6371200.0, "regular", "computed", max_ntrunc=0
-            )
+            _spharm_rs.RustSpharmCore(nlon, nlat, 6371200.0, "regular", "computed", max_ntrunc=0)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
