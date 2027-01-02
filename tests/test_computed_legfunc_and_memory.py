@@ -382,3 +382,62 @@ def test_concurrent_cold_start_and_lazy_growth(gridtype: str, legfunc: str) -> N
         assert sht._core._cached_table_bytes() == 0
     else:
         assert sht._core._cached_table_bytes() > 0
+
+
+def test_grid_dimension_and_plane_bounds() -> None:
+    """Verify upper bounds on nlon, nlat, and nlat * nlon in Spharmt and RustSpharmCore."""
+    from skybornspharm import _spharm_rs
+    from skybornspharm.spherical_harmonics import (
+        MAX_GRID_POINTS,
+        MAX_NLAT,
+        MAX_NLON,
+    )
+
+    # Legitimate high-resolution grids (T1279 and 4 km global) remain accepted.
+    t1279 = Spharmt(nlon=2560, nlat=1280, gridtype="gaussian", legfunc="computed", max_ntrunc=0)
+    assert t1279.nlon == 2560 and t1279.nlat == 1280
+
+    global_4km = Spharmt(
+        nlon=10_000, nlat=5_000, gridtype="regular", legfunc="computed", max_ntrunc=0
+    )
+    assert global_4km.nlon == 10_000 and global_4km.nlat == 5_000
+
+    invalid_cases = [
+        (MAX_NLON + 1, 4, "nlon must be <="),
+        (8, MAX_NLAT + 1, "nlat must be <="),
+        (10_000_000, 10_000_000, "nlon must be <="),
+        (MAX_NLON, MAX_NLAT, f"<= {MAX_GRID_POINTS}"),
+    ]
+    for nlon, nlat, pattern in invalid_cases:
+        with pytest.raises(ValidationError, match=pattern):
+            Spharmt(nlon=nlon, nlat=nlat, legfunc="computed", max_ntrunc=0)
+        with pytest.raises(ValueError, match=pattern):
+            _spharm_rs.RustSpharmCore(
+                nlon, nlat, 6371200.0, "regular", "computed", max_ntrunc=0
+            )
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("huge_nt", [10**14, 1 << 58])
+def test_synthesis_fallible_output_allocation(dtype: type, huge_nt: int) -> None:
+    """Verify oversized synthesis outputs raise MemoryError or OverflowError instead of aborting."""
+    sht = Spharmt(nlon=8, nlat=4, legfunc="computed", max_ntrunc=0, layout="c")
+    spec = np.broadcast_to(np.zeros((1, 1), dtype=dtype), (huge_nt, 1))
+
+    with pytest.raises((MemoryError, OverflowError)):
+        sht._core.spectogrd(spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht._core.getuv(spec, spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht._core.getgrad(spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht._core.getgrad_pair(spec, spec)
+
+    with pytest.raises((MemoryError, OverflowError)):
+        sht.spectogrd(spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht.getuv(spec, spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht.getgrad(spec)
+    with pytest.raises((MemoryError, OverflowError)):
+        sht.getgrad_pair(spec, spec)

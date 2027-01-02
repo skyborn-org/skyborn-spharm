@@ -33,7 +33,7 @@ use numpy::{
     Complex32, Complex64, IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use spharm_math::GridType;
 
@@ -95,6 +95,73 @@ fn slice_c64_mut<'a>(arr: &'a mut [Complex64]) -> &'a mut [Complex<f64>] {
 /// Convert an engine error message into a Python `ValueError`. Replaces the Fortran `ierror` return code.
 fn to_py_err(msg: String) -> PyErr {
     PyValueError::new_err(msg)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GridAllocError {
+    Overflow(String),
+    OutOfMemory(String),
+}
+
+/// Compute `nt * nlat * nlon` with checked arithmetic, ensure the byte size fits within Rust's
+/// `isize::MAX` allocation limit, and fallibly allocate a zero-filled `Vec<T>`.
+fn try_alloc_zeroed_grid_buf_inner<T: Copy>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+    zero: T,
+) -> Result<Vec<T>, GridAllocError> {
+    let len = nt
+        .checked_mul(nlat)
+        .and_then(|v| v.checked_mul(nlon))
+        .ok_or_else(|| {
+            GridAllocError::Overflow(format!(
+                "output grid element count overflows usize for shape ({nt}, {nlat}, {nlon})"
+            ))
+        })?;
+    let bytes = len
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            GridAllocError::Overflow(format!(
+                "output grid byte size overflows allocation limit for shape ({nt}, {nlat}, {nlon})"
+            ))
+        })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        GridAllocError::OutOfMemory(format!(
+            "failed to allocate {bytes} bytes for output grid shape ({nt}, {nlat}, {nlon}): {err}"
+        ))
+    })?;
+    buf.resize(len, zero);
+    Ok(buf)
+}
+
+/// Checked fallible allocation of a `(nt, nlat, nlon)` output grid buffer, mapping arithmetic
+/// overflow to Python `OverflowError` and allocation failure to Python `MemoryError`.
+fn try_alloc_grid_buf<T: crate::precision::ShtFloat>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+) -> PyResult<Vec<T>> {
+    try_alloc_zeroed_grid_buf_inner(nt, nlat, nlon, T::ZERO).map_err(|err| match err {
+        GridAllocError::Overflow(msg) => PyOverflowError::new_err(msg),
+        GridAllocError::OutOfMemory(msg) => PyMemoryError::new_err(msg),
+    })
+}
+
+/// Checked fallible allocation of four `(nt, nlat, nlon)` output grid buffers.
+fn try_alloc_grid_buf_4<T: crate::precision::ShtFloat>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+) -> PyResult<(Vec<T>, Vec<T>, Vec<T>, Vec<T>)> {
+    Ok((
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+    ))
 }
 
 /// Check that the sphere radius is positive and finite; otherwise raise `ValueError`.
@@ -1090,7 +1157,10 @@ impl RustSpharmCore {
         )?;
         let nmdim = nmdim_from_ntrunc(ntrunc);
         let mut out = vec![T::complex_zero(); nt * nmdim];
-        let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
+        let detach = nt
+            .saturating_mul(self.engine.nlat)
+            .saturating_mul(self.engine.nlon)
+            >= engine::PAR_WORK_THRESHOLD;
         maybe_detach(py, detach, || {
             self.engine
                 .grdtospec(&view, &mut out, ntrunc, south_to_north)
@@ -1124,7 +1194,10 @@ impl RustSpharmCore {
             )));
         }
         let nmdim = nmdim_from_ntrunc(ntrunc);
-        let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
+        let detach = nt
+            .saturating_mul(self.engine.nlat)
+            .saturating_mul(self.engine.nlon)
+            >= engine::PAR_WORK_THRESHOLD;
         run_vec_mode(py, nt, nmdim, detach, mode, |vrt, div| {
             self.engine
                 .getvrtdivspec(&u, &v, vrt, div, ntrunc, south_to_north, mode)
@@ -1157,11 +1230,11 @@ impl RustSpharmCore {
         let nlat = self.engine.nlat;
         let nlon = self.engine.nlon;
         let plane = nlat * nlon;
-        let mut psi = vec![T::ZERO; nt * plane];
-        let mut chi = vec![T::ZERO; nt * plane];
+        let mut psi = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
+        let mut chi = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
 
         if nt > 0 {
-            maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+            maybe_detach(py, psi.len() >= engine::PAR_WORK_THRESHOLD, || {
                 // Two spectral work buffers per field (vrt -> psispec, div -> chispec in place).
                 let per_field_bytes = 2 * nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
@@ -1232,10 +1305,10 @@ impl RustSpharmCore {
         let nlat = self.engine.nlat;
         let nlon = self.engine.nlon;
         let plane = nlat * nlon;
-        let mut out = vec![T::ZERO; nt * plane];
+        let mut out = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
 
         if nt > 0 {
-            maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+            maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
                 let per_field_bytes = nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
                 let mut spec = vec![T::complex_zero(); tile_max * nmdim];
@@ -1317,13 +1390,13 @@ impl RustSpharmCore {
         nt: usize,
         ntrunc: usize,
         south_to_north: bool,
+        mut au: Vec<T>,
+        mut av: Vec<T>,
+        mut bu: Vec<T>,
+        mut bv: Vec<T>,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
-        let plane = self.engine.nlat * self.engine.nlon;
-        let mut au = vec![T::ZERO; nt * plane];
-        let mut av = vec![T::ZERO; nt * plane];
-        let mut bu = vec![T::ZERO; nt * plane];
-        let mut bv = vec![T::ZERO; nt * plane];
-        maybe_detach(py, 2 * nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+        let work = au.len().saturating_mul(2);
+        maybe_detach(py, work >= engine::PAR_WORK_THRESHOLD, || {
             self.engine.getgrad_pair(
                 &va,
                 &vb,
@@ -1514,28 +1587,24 @@ impl RustSpharmCore {
         if let Ok(s32) = dataspec.extract::<PyReadonlyArray2<'py, Complex32>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "spectogrd")?;
+            let mut out = try_alloc_grid_buf::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
             let mut own = Vec::new();
             let vc = view2_c32(&s32, &mut own)?;
-            let mut out = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north),
-            )
+            maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north)
+            })
             .map_err(to_py_err)?;
             return to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out);
         }
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "spectogrd")?;
+            let mut out = try_alloc_grid_buf::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
             let mut own = Vec::new();
             let vc = view2_c64(&s64, &mut own)?;
-            let mut out = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north),
-            )
+            maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north)
+            })
             .map_err(to_py_err)?;
             return to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out);
         }
@@ -1663,27 +1732,23 @@ impl RustSpharmCore {
                     "vrtspec and divspec must have the same shape",
                 ));
             }
+            let mut out_u = try_alloc_grid_buf::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
+            let mut out_v = try_alloc_grid_buf::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
             let (mut ov, mut od) = (Vec::new(), Vec::new());
             let vv = view2_c32(v, &mut ov)?;
             let dv = view2_c32(d, &mut od)?;
-            let mut out_u = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
-            let mut out_v = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || {
-                    self.engine.getuv(
-                        Some(&vv),
-                        Some(&dv),
-                        nt,
-                        ntrunc,
-                        &mut out_u,
-                        &mut out_v,
-                        south_to_north,
-                        false,
-                    )
-                },
-            )
+            maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.getuv(
+                    Some(&vv),
+                    Some(&dv),
+                    nt,
+                    ntrunc,
+                    &mut out_u,
+                    &mut out_v,
+                    south_to_north,
+                    false,
+                )
+            })
             .map_err(to_py_err)?;
             return Ok((
                 to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
@@ -1699,27 +1764,23 @@ impl RustSpharmCore {
                     "vrtspec and divspec must have the same shape",
                 ));
             }
+            let mut out_u = try_alloc_grid_buf::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
+            let mut out_v = try_alloc_grid_buf::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
             let (mut ov, mut od) = (Vec::new(), Vec::new());
             let vv = view2_c64(v, &mut ov)?;
             let dv = view2_c64(d, &mut od)?;
-            let mut out_u = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
-            let mut out_v = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || {
-                    self.engine.getuv(
-                        Some(&vv),
-                        Some(&dv),
-                        nt,
-                        ntrunc,
-                        &mut out_u,
-                        &mut out_v,
-                        south_to_north,
-                        false,
-                    )
-                },
-            )
+            maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.getuv(
+                    Some(&vv),
+                    Some(&dv),
+                    nt,
+                    ntrunc,
+                    &mut out_u,
+                    &mut out_v,
+                    south_to_north,
+                    false,
+                )
+            })
             .map_err(to_py_err)?;
             return Ok((
                 to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
@@ -1823,26 +1884,22 @@ impl RustSpharmCore {
         if let Ok(s32) = dataspec.extract::<PyReadonlyArray2<'py, Complex32>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s32.shape(), self.engine.max_ntrunc, "getgrad")?;
+            let mut out_u = try_alloc_grid_buf::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
+            let mut out_v = try_alloc_grid_buf::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
             let mut own = Vec::new();
             let vc = view2_c32(&s32, &mut own)?;
-            let mut out_u = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
-            let mut out_v = vec![0.0_f32; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || {
-                    self.engine.getuv(
-                        None,
-                        Some(&vc),
-                        nt,
-                        ntrunc,
-                        &mut out_u,
-                        &mut out_v,
-                        south_to_north,
-                        true,
-                    )
-                },
-            )
+            maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.getuv(
+                    None,
+                    Some(&vc),
+                    nt,
+                    ntrunc,
+                    &mut out_u,
+                    &mut out_v,
+                    south_to_north,
+                    true,
+                )
+            })
             .map_err(to_py_err)?;
             return Ok((
                 to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
@@ -1852,26 +1909,22 @@ impl RustSpharmCore {
         if let Ok(s64) = dataspec.extract::<PyReadonlyArray2<'py, Complex64>>() {
             let (nt, _nmdim, ntrunc) =
                 validate_spec2_shape(s64.shape(), self.engine.max_ntrunc, "getgrad")?;
+            let mut out_u = try_alloc_grid_buf::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
+            let mut out_v = try_alloc_grid_buf::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
             let mut own = Vec::new();
             let vc = view2_c64(&s64, &mut own)?;
-            let mut out_u = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
-            let mut out_v = vec![0.0_f64; nt * self.engine.nlat * self.engine.nlon];
-            maybe_detach(
-                py,
-                nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD,
-                || {
-                    self.engine.getuv(
-                        None,
-                        Some(&vc),
-                        nt,
-                        ntrunc,
-                        &mut out_u,
-                        &mut out_v,
-                        south_to_north,
-                        true,
-                    )
-                },
-            )
+            maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+                self.engine.getuv(
+                    None,
+                    Some(&vc),
+                    nt,
+                    ntrunc,
+                    &mut out_u,
+                    &mut out_v,
+                    south_to_north,
+                    true,
+                )
+            })
             .map_err(to_py_err)?;
             return Ok((
                 to_py_grid3(py, nt, self.engine.nlat, self.engine.nlon, out_u)?,
@@ -1907,10 +1960,12 @@ impl RustSpharmCore {
                     "spec_a and spec_b must have the same shape",
                 ));
             }
+            let (au, av, bu, bv) =
+                try_alloc_grid_buf_4::<f32>(nt, self.engine.nlat, self.engine.nlon)?;
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
             let va = view2_c32(&a32, &mut oa)?;
             let vb = view2_c32(&b32, &mut ob)?;
-            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north);
+            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north, au, av, bu, bv);
         }
         if let (Ok(a64), Ok(b64)) = (
             spec_a.extract::<PyReadonlyArray2<'py, Complex64>>(),
@@ -1923,10 +1978,12 @@ impl RustSpharmCore {
                     "spec_a and spec_b must have the same shape",
                 ));
             }
+            let (au, av, bu, bv) =
+                try_alloc_grid_buf_4::<f64>(nt, self.engine.nlat, self.engine.nlon)?;
             let (mut oa, mut ob) = (Vec::new(), Vec::new());
             let va = view2_c64(&a64, &mut oa)?;
             let vb = view2_c64(&b64, &mut ob)?;
-            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north);
+            return self.run_getgrad_pair(py, va, vb, nt, ntrunc, south_to_north, au, av, bu, bv);
         }
         Err(PyTypeError::new_err(
             "getgrad_pair expects matching 2D (nt, nmdim) complex64 or complex128 arrays",
@@ -2619,4 +2676,40 @@ fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustSpharmCore>()?;
     m.add_class::<RustReducedSpharmCore>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::{try_alloc_zeroed_grid_buf_inner, GridAllocError};
+
+    #[test]
+    fn grid_buf_allocates_valid_and_empty_shapes() {
+        let buf = try_alloc_zeroed_grid_buf_inner::<f64>(2, 4, 8, 0.0);
+        assert_eq!(buf.as_ref().map(Vec::len), Ok(64));
+
+        let empty = try_alloc_zeroed_grid_buf_inner::<f32>(0, 4, 8, 0.0);
+        assert_eq!(empty.as_ref().map(Vec::len), Ok(0));
+    }
+
+    #[test]
+    fn grid_buf_rejects_element_and_byte_overflow() {
+        let elem_overflow = try_alloc_zeroed_grid_buf_inner::<f64>(usize::MAX, 4, 8, 0.0);
+        assert!(matches!(elem_overflow, Err(GridAllocError::Overflow(_))));
+
+        // Fits in usize elements, but byte count exceeds isize::MAX.
+        let nt_byte_overflow = (isize::MAX as usize) / std::mem::size_of::<f64>() + 1;
+        let byte_overflow = try_alloc_zeroed_grid_buf_inner::<f64>(nt_byte_overflow, 1, 1, 0.0);
+        assert!(matches!(byte_overflow, Err(GridAllocError::Overflow(_))));
+    }
+
+    #[test]
+    fn grid_buf_returns_oom_instead_of_aborting_on_unallocatable_size() {
+        // 1 PiB of f64 elements: fits in isize::MAX bytes on 64-bit, impossible to allocate.
+        let huge_nt = (1usize << 47) / 32;
+        let result = try_alloc_zeroed_grid_buf_inner::<f64>(huge_nt, 4, 8, 0.0);
+        assert!(matches!(
+            result,
+            Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
+        ));
+    }
 }
