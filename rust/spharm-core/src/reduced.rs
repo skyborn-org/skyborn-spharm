@@ -71,9 +71,7 @@ use faer::Accum;
 use num_complex::Complex;
 use numpy::ndarray;
 use rayon::prelude::*;
-use spharm_math::alloc::{
-    try_vec_filled, try_vec_with_capacity, MAX_GAUSSIAN_NLAT, MAX_REDUCED_NPOINTS,
-};
+use spharm_math::alloc::{try_vec_filled, try_vec_with_capacity};
 use spharm_math::ReducedRowBasis;
 
 use crate::engine::{
@@ -85,6 +83,27 @@ use crate::precision::ShtFloat;
 use crate::spectral::{
     apply_invlap_batch, build_invlap_factors, nmdim_from_ntrunc, spectral_offset,
 };
+
+/// Maximum number of latitude rings permitted in a reduced Gaussian grid.
+pub const MAX_REDUCED_NLAT: usize = 65_536;
+
+/// Maximum total number of grid points (`sum(pl)`) permitted in a reduced Gaussian grid.
+///
+/// Accommodates ultra-high-resolution atmospheric grids (such as ECMWF O1280 at 6.6M points,
+/// O2560 at 26.3M points, and O5120 at ~105M points) while rejecting unbounded allocation requests.
+pub const MAX_REDUCED_NPOINTS: usize = 200_000_000;
+
+/// Effective `npoints` cap bounded by both [`MAX_REDUCED_NPOINTS`] and
+/// `isize::MAX / std::mem::size_of::<f64>()`.
+#[inline]
+pub const fn max_reduced_npoints() -> usize {
+    let f64_cap = (isize::MAX as usize) / std::mem::size_of::<f64>();
+    if MAX_REDUCED_NPOINTS < f64_cap {
+        MAX_REDUCED_NPOINTS
+    } else {
+        f64_cap
+    }
+}
 
 /// Cached per-row real FFT plans and maximum scratch lengths for [`ReducedEngine`].
 pub struct ReducedRowPlans<T: ShtFloat> {
@@ -183,9 +202,9 @@ impl ReducedEngine {
         // Ring-pair bookkeeping, as in the Fortran `pair_count = nlat / 2` and the loop that clears
         // `symmetric_pl` when `pl(j) /= pl(nlat - j + 1)`.
         let nlat = pl.len();
-        if nlat > MAX_GAUSSIAN_NLAT {
+        if nlat > MAX_REDUCED_NLAT {
             return Err(format!(
-                "pl must contain at most {MAX_GAUSSIAN_NLAT} rows, got {nlat}"
+                "pl must contain at most {MAX_REDUCED_NLAT} rows, got {nlat}"
             ));
         }
         let offsets_cap = nlat
@@ -196,16 +215,17 @@ impl ReducedEngine {
         let is_nh_monotonic = (1..pair_count).all(|j| pl[j] >= pl[j - 1]);
 
         // Packed-buffer offsets, same values as the Fortran `offsets(1) = 0; offsets(j + 1) = total`.
+        let max_npoints = max_reduced_npoints();
         let mut offsets = try_vec_with_capacity(offsets_cap)?;
         offsets.push(0);
         let mut total = 0usize;
         for &p in &pl {
             total = total
                 .checked_add(p)
-                .ok_or_else(|| "sum(pl) overflowed usize".to_string())?;
-            if total > MAX_REDUCED_NPOINTS {
+                .ok_or_else(|| "total reduced Gaussian grid points overflow usize".to_string())?;
+            if total > max_npoints {
                 return Err(format!(
-                    "sum(pl) exceeds maximum supported reduced grid size ({MAX_REDUCED_NPOINTS})"
+                    "total reduced Gaussian grid points ({total}) exceeds maximum allowed ({max_npoints})"
                 ));
             }
             offsets.push(total);
@@ -219,10 +239,10 @@ impl ReducedEngine {
         for &p in pl.iter().rev() {
             s2n_total = s2n_total
                 .checked_add(p)
-                .ok_or_else(|| "sum(pl) overflowed usize".to_string())?;
-            if s2n_total > MAX_REDUCED_NPOINTS {
+                .ok_or_else(|| "total reduced Gaussian grid points overflow usize".to_string())?;
+            if s2n_total > max_npoints {
                 return Err(format!(
-                    "sum(pl) exceeds maximum supported reduced grid size ({MAX_REDUCED_NPOINTS})"
+                    "total reduced Gaussian grid points ({s2n_total}) exceeds maximum allowed ({max_npoints})"
                 ));
             }
             s2n_offsets.push(s2n_total);
@@ -3512,10 +3532,16 @@ mod tests {
             .expect("expected oversized grid error");
         assert!(err.contains("exceeds maximum"), "unexpected error: {err}");
 
-        let oversized_pl = vec![MAX_REDUCED_NPOINTS / 2; 3];
+        let oversized_pl = vec![MAX_REDUCED_NPOINTS / 2 + 1; 3];
         let err = ReducedEngine::new(oversized_pl, 6.3712e6, "computed".to_string())
             .err()
             .expect("expected oversized grid error");
         assert!(err.contains("exceeds maximum"), "unexpected error: {err}");
+
+        let too_many_rows = vec![4usize; MAX_REDUCED_NLAT + 1];
+        let err = ReducedEngine::new(too_many_rows, 6.3712e6, "computed".to_string())
+            .err()
+            .expect("expected error for excessive nlat");
+        assert!(err.contains("at most"), "unexpected error: {err}");
     }
 }
