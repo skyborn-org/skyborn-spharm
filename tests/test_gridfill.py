@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import os
 import sys
 from pathlib import Path
@@ -18,7 +19,9 @@ if importlib.util.find_spec("skybornspharm") is None:
 from skybornspharm import (
     GridFillInfo,
     GridFillPlan,
+    ReducedGaussianSpharmt,
     ReducedGaussianTransform,
+    Spharmt,
     SpharmTransform,
     ValidationError,
     gaussian_lats_wts,
@@ -667,3 +670,281 @@ def test_real_uwnd_vwnd_reduced_gaussian_pl_projection_and_fill():
     assert np.all(np.isfinite(psi_rg_f)) and np.all(np.isfinite(chi_rg_f))
     psi_rel = float(np.sqrt(np.mean((psi_rg_f - psi_rg_true) ** 2)) / np.std(psi_rg_true))
     assert psi_rel < 0.12
+
+
+def test_transform_mixin_method_signatures_and_laplacian_parity():
+    shared_methods = (
+        "_apply_lap_operator",
+        "_invlapspec",
+        "_lapspec",
+        "invlapspec",
+        "invlap",
+        "lapspec",
+        "lap",
+        "_preprocess_scalar_missing",
+        "_preprocess_uv_missing",
+        "fill_missing",
+        "fill_missing_uv",
+        "gridfill_plan",
+    )
+    for name in shared_methods:
+        sig_std = inspect.signature(getattr(Spharmt, name))
+        sig_rg = inspect.signature(getattr(ReducedGaussianSpharmt, name))
+        assert sig_std == sig_rg, f"Signature mismatch for {name}: {sig_std} != {sig_rg}"
+        assert inspect.signature(getattr(SpharmTransform, name)) == sig_std
+        assert inspect.signature(getattr(ReducedGaussianTransform, name)) == sig_rg
+
+    assert tuple(inspect.signature(Spharmt.fill_missing).parameters) == (
+        "self",
+        "data",
+        "mask",
+        "method",
+        "init",
+        "initial_value",
+        "tol",
+        "max_iter",
+        "relax",
+        "length_scale",
+        "blend_alpha",
+        "blend_length",
+        "ntrunc",
+        "spectral_reg",
+        "inplace",
+        "return_info",
+        "plan",
+        "_for_transform",
+    )
+    assert tuple(inspect.signature(Spharmt.fill_missing_uv).parameters) == (
+        "self",
+        "u",
+        "v",
+        "mask",
+        "mask_u",
+        "mask_v",
+        "method",
+        "vector_mode",
+        "init",
+        "initial_value",
+        "tol",
+        "max_iter",
+        "relax",
+        "length_scale",
+        "blend_alpha",
+        "blend_length",
+        "ntrunc",
+        "spectral_reg",
+        "inplace",
+        "return_info",
+        "plan",
+        "_for_transform",
+    )
+    assert tuple(inspect.signature(Spharmt.gridfill_plan).parameters) == (
+        "self",
+        "mask",
+        "method",
+        "init",
+        "initial_value",
+        "tol",
+        "max_iter",
+        "relax",
+        "length_scale",
+        "blend_alpha",
+        "blend_length",
+        "ntrunc",
+        "spectral_reg",
+        "vector_mode",
+    )
+
+
+def test_spectral_gridfill_info_fields_and_edge_slices():
+    nlat, nlon = 8, 16
+    sht = SpharmTransform(nlon, nlat, gridtype="regular")
+
+    # Empty batch (nt == 0)
+    empty = np.empty((0, nlat, nlon), dtype=np.float64)
+    out_empty, info_empty = sht.fill_missing(empty, method="spectral", return_info=True)
+    assert out_empty.shape == (0, nlat, nlon)
+    assert isinstance(info_empty, GridFillInfo)
+    assert info_empty.method == "spectral"
+    assert info_empty.converged is True
+    assert info_empty.n_iter == 0
+    assert info_empty.n_missing == 0
+    assert info_empty.gap_radius == 0
+    assert info_empty.omega_used == 0.0
+    assert info_empty.rel_residual == 0.0
+    assert info_empty.abs_residual == 0.0
+    assert info_empty.est_error == 0.0
+
+    u_empty, v_empty, info_v_empty = sht.fill_missing_uv(
+        empty, empty, method="spectral", vector_mode="spectral", return_info=True
+    )
+    assert u_empty.shape == (0, nlat, nlon) and v_empty.shape == (0, nlat, nlon)
+    assert info_v_empty.method == "spectral"
+    assert info_v_empty.converged is True
+    assert info_v_empty.n_iter == 0
+    assert info_v_empty.n_missing == 0
+    assert info_v_empty.omega_used == 0.0
+
+    # Zero-missing and all-missing slices (verifying initial_value writes)
+    lat = np.linspace(90.0, -90.0, nlat)
+    lon = np.linspace(0.0, 360.0, nlon, endpoint=False)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    field = np.cos(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
+    u_field = np.cos(np.deg2rad(lat2d)) * np.sin(np.deg2rad(lon2d))
+    v_field = np.sin(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
+
+    zero_mask = np.zeros((nlat, nlon), dtype=bool)
+    out_zero, info_zero = sht.fill_missing(
+        field, mask=zero_mask, method="spectral", return_info=True
+    )
+    assert np.array_equal(out_zero, field)
+    assert info_zero.converged is True
+    assert info_zero.n_iter == 0
+    assert info_zero.n_missing == 0
+    assert info_zero.gap_radius == 0
+    assert info_zero.omega_used == 0.0
+
+    all_mask = np.ones((nlat, nlon), dtype=bool)
+    out_all, info_all = sht.fill_missing(
+        field,
+        mask=all_mask,
+        method="spectral",
+        init="value",
+        initial_value=3.25,
+        return_info=True,
+    )
+    assert np.all(out_all == 3.25)
+    assert info_all.converged is True
+    assert info_all.n_iter == 0
+    assert info_all.n_missing == nlat * nlon
+    assert info_all.omega_used == 0.0
+    assert info_all.rel_residual == 0.0
+    assert info_all.abs_residual == 0.0
+    assert info_all.est_error == 0.0
+
+    u_all, v_all, info_v_all = sht.fill_missing_uv(
+        u_field,
+        v_field,
+        mask=all_mask,
+        method="spectral",
+        vector_mode="spectral",
+        init="value",
+        initial_value=-1.5,
+        return_info=True,
+    )
+    assert np.all(u_all == -1.5) and np.all(v_all == -1.5)
+    assert info_v_all.converged is True
+    assert info_v_all.n_iter == 0
+    assert info_v_all.n_missing == nlat * nlon
+    assert info_v_all.omega_used == 0.0
+
+    # Mixed per-slice masks: zero-missing, partial-missing, all-missing
+    partial_mask = np.zeros((nlat, nlon), dtype=bool)
+    partial_mask[3:5, 6:8] = True
+    mixed_mask = np.stack([zero_mask, partial_mask, all_mask], axis=0)
+    scalar_3 = np.stack([field, field, field], axis=0)
+    out_mix, info_mix = sht.fill_missing(
+        scalar_3,
+        mask=mixed_mask,
+        method="spectral",
+        init="value",
+        initial_value=2.0,
+        return_info=True,
+    )
+    assert np.array_equal(out_mix[0], field)
+    assert np.all(np.isfinite(out_mix[1]))
+    assert np.all(out_mix[2] == 2.0)
+    assert info_mix.method == "spectral"
+    assert info_mix.n_missing == int(mixed_mask.sum())
+
+    u_3 = np.stack([u_field, u_field, u_field], axis=0)
+    v_3 = np.stack([v_field, v_field, v_field], axis=0)
+    u_mix, v_mix, info_v_mix = sht.fill_missing_uv(
+        u_3,
+        v_3,
+        mask=mixed_mask,
+        method="spectral",
+        vector_mode="spectral",
+        init="value",
+        initial_value=-2.0,
+        return_info=True,
+    )
+    assert np.array_equal(u_mix[0], u_field) and np.array_equal(v_mix[0], v_field)
+    assert np.all(np.isfinite(u_mix[1])) and np.all(np.isfinite(v_mix[1]))
+    assert np.all(u_mix[2] == -2.0) and np.all(v_mix[2] == -2.0)
+    assert info_v_mix.method == "spectral"
+    assert info_v_mix.n_missing == int(mixed_mask.sum())
+
+
+def test_gridfill_plan_and_parameter_validation_messages():
+    nlat, nlon = 8, 16
+    sht = SpharmTransform(nlon, nlat, gridtype="regular")
+    pl = np.array([8, 12, 16, 16, 12, 8], dtype=np.int32)
+    rg = ReducedGaussianTransform(pl)
+
+    # Exact gridfill_plan shape wording on 2D and 1D transforms
+    with pytest.raises(
+        ValidationError,
+        match=r"^gridfill_plan mask must have shape \(8, 16\), got \(2, 2\)$",
+    ):
+        sht.gridfill_plan(np.zeros((2, 2), dtype=bool))
+
+    with pytest.raises(
+        ValidationError,
+        match=rf"^gridfill_plan mask must have shape \({int(pl.sum())},\), got \(2, 2\)$",
+    ):
+        rg.gridfill_plan(np.zeros((2, 2), dtype=bool))
+
+    # Plan type, mismatched mask, and mask_u/mask_v rejection
+    mask = np.zeros((nlat, nlon), dtype=bool)
+    mask[3, 4] = True
+    plan = sht.gridfill_plan(mask, method="harmonic")
+    other_mask = np.zeros((nlat, nlon), dtype=bool)
+    other_mask[2, 2] = True
+    data = np.ones((nlat, nlon), dtype=np.float64)
+
+    with pytest.raises(
+        ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"
+    ):
+        gridfill(data, plan="not-a-plan")  # type: ignore[arg-type]
+
+    with pytest.raises(
+        ValidationError, match=r"^plan must be a GridFillPlan instance, got str$"
+    ):
+        gridfill_vector(data, data, plan="not-a-plan")  # type: ignore[arg-type]
+
+    with pytest.raises(
+        ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"
+    ):
+        gridfill(data, mask=other_mask, plan=plan)
+
+    with pytest.raises(
+        ValidationError, match=r"^mask does not match the provided GridFillPlan mask$"
+    ):
+        gridfill_vector(data, data, mask=other_mask, plan=plan)
+
+    with pytest.raises(
+        ValidationError,
+        match=r"^mask_u/mask_v cannot be passed alongside a fixed GridFillPlan$",
+    ):
+        gridfill_vector(data, data, mask_u=mask, plan=plan)
+
+    with pytest.raises(
+        ValidationError,
+        match=r"^mask_u/mask_v cannot be passed alongside a fixed GridFillPlan$",
+    ):
+        gridfill_vector(data, data, mask_v=mask, plan=plan)
+
+    # Validation order preserved across GridFillPlan, gridfill, and gridfill_vector
+    with pytest.raises(ValidationError, match=r"^method must be one of"):
+        GridFillPlan(mask, method="bad_method", vector_mode="bad_vm", init="bad_init")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError, match=r"^vector_mode must be one of"):
+        GridFillPlan(mask, method="harmonic", vector_mode="bad_vm", init="bad_init")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError, match=r"^method must be one of"):
+        gridfill(data, method="bad_method", init="bad_init")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError, match=r"^vector_mode must be one of"):
+        gridfill_vector(data, data, method="harmonic", vector_mode="bad_vm", init="bad_init")  # type: ignore[arg-type]
+
