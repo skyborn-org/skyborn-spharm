@@ -156,7 +156,7 @@ jobs:
                 done
               fi
               echo "Building wheels for: ${INTERPS[*]}"
-              /opt/python/cp312-cp312/bin/maturin build --profile dist --strip --out dist --compatibility manylinux_2_28 -i "${INTERPS[@]}"
+              CARGO_PROFILE_DIST_STRIP=none RUSTFLAGS="${RUSTFLAGS:-} -C strip=none" /opt/python/cp312-cp312/bin/maturin build --profile dist --out dist --compatibility manylinux_2_28 -i "${INTERPS[@]}"
             '
 
       - uses: actions/setup-python@v7
@@ -165,6 +165,14 @@ jobs:
 
       - name: Verify and smoke-test Linux wheels
         run: |
+          if [ -f "$RUNNER_TEMP/cargo-target/dist/lib_spharm_rs.so" ]; then
+            for whl in dist/*.whl; do
+              python -B tools/check_elf_profile.py --wheel "$whl" --so "$RUNNER_TEMP/cargo-target/dist/lib_spharm_rs.so" --strip-wheel --max-wheel-mib 5.0 --max-so-mib 12.0 --max-rayon-syms 250 --require-symbols --summary "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "ERROR: expected unstripped dist library at $RUNNER_TEMP/cargo-target/dist/lib_spharm_rs.so" >&2
+            exit 1
+          fi
           python -B - <<'PY'
           import pathlib
           import re
@@ -179,7 +187,7 @@ jobs:
           for whl in wheels:
               size_mb = whl.stat().st_size / (1024 * 1024)
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
-              assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB: {size_mb:.2f} MiB"
+              assert size_mb <= 5.0, f"Wheel {whl.name} exceeds 5 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
                   bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"
@@ -268,7 +276,7 @@ jobs:
           for whl in wheels:
               size_mb = whl.stat().st_size / (1024 * 1024)
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
-              assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB: {size_mb:.2f} MiB"
+              assert size_mb <= 10.0, f"Wheel {whl.name} exceeds 10 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
                   bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"
@@ -361,7 +369,7 @@ jobs:
           for whl in wheels:
               size_mb = whl.stat().st_size / (1024 * 1024)
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
-              assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB: {size_mb:.2f} MiB"
+              assert size_mb <= 10.0, f"Wheel {whl.name} exceeds 10 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
                   bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"

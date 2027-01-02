@@ -37,7 +37,7 @@
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, RwLock};
 
-use rayon::prelude::*;
+use crate::parallel::{par_zip2_slice_mut, par_zip2_slice_mut_init, par_zip4_slice_mut_init};
 
 use crate::gauss::gaussian_colats_wts;
 use crate::otf::{FixedMState, GeometryTrig};
@@ -718,33 +718,34 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
         let mut p_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
 
         {
-            let even_blocks = p_even.split_m_blocks_mut();
-            let odd_blocks = p_odd.split_m_blocks_mut();
-            even_blocks
-                .into_par_iter()
-                .zip(odd_blocks.into_par_iter())
-                .for_each_init(
-                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
-                    |(state, p_row), ((m, _ne, pe_blk), (_m_o, _no, po_blk))| {
-                        state.init_strip(&self.geom, m, 0, imid);
-                        for n in m..=target {
-                            if n > m {
-                                state.step_to_next(&self.geom, m, n);
-                            }
-                            // SPHEREPACK regular-grid ndo rule: skip n == nlat - 1 for odd m.
-                            if !is_gaussian && n == n_max_grid && m % 2 == 1 {
-                                continue;
-                            }
-                            state.emit_p_into(p_row);
-                            let local_row = (n - m) / 2;
-                            if (n - m) % 2 == 0 {
-                                store_row_slice(pe_blk, local_row, imid, p_row);
-                            } else {
-                                store_row_slice(po_blk, local_row, imm1, p_row);
-                            }
+            let mut even_blocks = p_even.split_m_blocks_mut();
+            let mut odd_blocks = p_odd.split_m_blocks_mut();
+            par_zip2_slice_mut_init(
+                &mut even_blocks,
+                &mut odd_blocks,
+                1,
+                || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                |(state, p_row), _idx, (m, _ne, pe_blk), (_m_o, _no, po_blk)| {
+                    let m = *m;
+                    state.init_strip(&self.geom, m, 0, imid);
+                    for n in m..=target {
+                        if n > m {
+                            state.step_to_next(&self.geom, m, n);
                         }
-                    },
-                );
+                        // SPHEREPACK regular-grid ndo rule: skip n == nlat - 1 for odd m.
+                        if !is_gaussian && n == n_max_grid && m % 2 == 1 {
+                            continue;
+                        }
+                        state.emit_p_into(p_row);
+                        let local_row = (n - m) / 2;
+                        if (n - m) % 2 == 0 {
+                            store_row_slice(pe_blk, local_row, imid, p_row);
+                        } else {
+                            store_row_slice(po_blk, local_row, imm1, p_row);
+                        }
+                    }
+                },
+            );
         }
 
         let (z_even, z_odd) = if is_gaussian {
@@ -764,8 +765,11 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                 |m_start, m_end, n_stride, win_buf| {
                     let ze_win = &mut ze_blocks[m_start..m_end];
                     let zo_win = &mut zo_blocks[m_start..m_end];
-                    ze_win.par_iter_mut().zip(zo_win.par_iter_mut()).for_each(
-                        |((m, _ne, ze_blk), (_m_o, _no, zo_blk))| {
+                    par_zip2_slice_mut(
+                        ze_win,
+                        zo_win,
+                        1,
+                        |_idx, (m, _ne, ze_blk), (_m_o, _no, zo_blk)| {
                             let m = *m;
                             let m_off = (m - m_start) * n_stride * imid;
                             for n in m..=target {
@@ -814,70 +818,75 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
         let mut w_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
 
         {
-            let ve_blocks = v_even.split_m_blocks_mut();
-            let vo_blocks = v_odd.split_m_blocks_mut();
-            let we_blocks = w_even.split_m_blocks_mut();
-            let wo_blocks = w_odd.split_m_blocks_mut();
+            let mut ve_blocks = v_even.split_m_blocks_mut();
+            let mut vo_blocks = v_odd.split_m_blocks_mut();
+            let mut we_blocks = w_even.split_m_blocks_mut();
+            let mut wo_blocks = w_odd.split_m_blocks_mut();
 
-            ve_blocks
-                .into_par_iter()
-                .zip(vo_blocks.into_par_iter())
-                .zip(we_blocks.into_par_iter())
-                .zip(wo_blocks.into_par_iter())
-                .for_each_init(
-                    || {
-                        (
-                            FixedMState::new(imid),
-                            vec![0.0_f64; imid],
-                            vec![0.0_f64; imid],
-                        )
-                    },
-                    |(state, v_buf, w_buf),
-                     ((((m, _, ve_blk), (_, _, vo_blk)), (_, _, we_blk)), (_, _, wo_blk))| {
-                        if m == 0 {
-                            if target < 1 {
-                                return;
+            par_zip4_slice_mut_init(
+                &mut ve_blocks,
+                &mut vo_blocks,
+                &mut we_blocks,
+                &mut wo_blocks,
+                1,
+                || {
+                    (
+                        FixedMState::new(imid),
+                        vec![0.0_f64; imid],
+                        vec![0.0_f64; imid],
+                    )
+                },
+                |(state, v_buf, w_buf),
+                 _idx,
+                 (m, _, ve_blk),
+                 (_, _, vo_blk),
+                 (_, _, we_blk),
+                 (_, _, wo_blk)| {
+                    let m = *m;
+                    if m == 0 {
+                        if target < 1 {
+                            return;
+                        }
+                        // V_n^0 = -P_n^1 for n = 1..=target; W_n^0 = 0.
+                        state.init_strip(&self.geom, 1, 0, imid);
+                        for n in 1..=target {
+                            if n > 1 {
+                                state.step_to_next(&self.geom, 1, n);
                             }
-                            // V_n^0 = -P_n^1 for n = 1..=target; W_n^0 = 0.
-                            state.init_strip(&self.geom, 1, 0, imid);
-                            for n in 1..=target {
-                                if n > 1 {
-                                    state.step_to_next(&self.geom, 1, n);
-                                }
-                                if n == n_max_grid {
-                                    continue;
-                                }
-                                state.emit_neg_p_into(v_buf);
-                                let local_row = n / 2;
-                                if n % 2 == 0 {
-                                    store_row_slice(ve_blk, local_row, imm1, v_buf);
-                                } else {
-                                    store_row_slice(vo_blk, local_row, imid, v_buf);
-                                }
+                            if n == n_max_grid {
+                                continue;
                             }
-                        } else {
-                            state.init_strip(&self.geom, m, 0, imid);
-                            for n in m..=target {
-                                if n > m {
-                                    state.step_to_next(&self.geom, m, n);
-                                }
-                                // SPHEREPACK ndo1/ndo2 rule: skip n == nlat - 1 for even m.
-                                if n == n_max_grid && m % 2 == 0 {
-                                    continue;
-                                }
-                                state.emit_vw_into(&self.geom, m, n, v_buf, w_buf);
-                                let local_row = (n - m) / 2;
-                                if (n - m) % 2 == 0 {
-                                    store_row_slice(ve_blk, local_row, imm1, v_buf);
-                                    store_row_slice(we_blk, local_row, imid, w_buf);
-                                } else {
-                                    store_row_slice(vo_blk, local_row, imid, v_buf);
-                                    store_row_slice(wo_blk, local_row, imm1, w_buf);
-                                }
+                            state.emit_neg_p_into(v_buf);
+                            let local_row = n / 2;
+                            if n % 2 == 0 {
+                                store_row_slice(ve_blk, local_row, imm1, v_buf);
+                            } else {
+                                store_row_slice(vo_blk, local_row, imid, v_buf);
                             }
                         }
-                    },
-                );
+                    } else {
+                        state.init_strip(&self.geom, m, 0, imid);
+                        for n in m..=target {
+                            if n > m {
+                                state.step_to_next(&self.geom, m, n);
+                            }
+                            // SPHEREPACK ndo1/ndo2 rule: skip n == nlat - 1 for even m.
+                            if n == n_max_grid && m % 2 == 0 {
+                                continue;
+                            }
+                            state.emit_vw_into(&self.geom, m, n, v_buf, w_buf);
+                            let local_row = (n - m) / 2;
+                            if (n - m) % 2 == 0 {
+                                store_row_slice(ve_blk, local_row, imm1, v_buf);
+                                store_row_slice(we_blk, local_row, imid, w_buf);
+                            } else {
+                                store_row_slice(vo_blk, local_row, imid, v_buf);
+                                store_row_slice(wo_blk, local_row, imm1, w_buf);
+                            }
+                        }
+                    }
+                },
+            );
         }
 
         let (zv_even, zv_odd, zw_even, zw_odd) = if is_gaussian {
@@ -902,8 +911,11 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                 |m_start, m_end, n_stride, win_buf| {
                     let zve_win = &mut zve_blocks[m_start..m_end];
                     let zvo_win = &mut zvo_blocks[m_start..m_end];
-                    zve_win.par_iter_mut().zip(zvo_win.par_iter_mut()).for_each(
-                        |((m, _, zve_blk), (_, _, zvo_blk))| {
+                    par_zip2_slice_mut(
+                        zve_win,
+                        zvo_win,
+                        1,
+                        |_idx, (m, _, zve_blk), (_, _, zvo_blk)| {
                             let m = *m;
                             let m_off = (m - m_start) * n_stride * imid;
                             for n in m..=target {
@@ -924,8 +936,11 @@ impl<T: SpharmFloat> ParityHarmonicTables<T> {
                 |m_start, m_end, n_stride, win_buf| {
                     let zwe_win = &mut zwe_blocks[m_start..m_end];
                     let zwo_win = &mut zwo_blocks[m_start..m_end];
-                    zwe_win.par_iter_mut().zip(zwo_win.par_iter_mut()).for_each(
-                        |((m, _, zwe_blk), (_, _, zwo_blk))| {
+                    par_zip2_slice_mut(
+                        zwe_win,
+                        zwo_win,
+                        1,
+                        |_idx, (m, _, zwe_blk), (_, _, zwo_blk)| {
                             let m = *m;
                             if m == 0 {
                                 return;

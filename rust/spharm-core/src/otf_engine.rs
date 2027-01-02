@@ -10,7 +10,10 @@ use std::sync::Mutex;
 use faer::Accum;
 use num_complex::Complex;
 use numpy::ndarray;
-use rayon::prelude::*;
+use spharm_math::parallel::{
+    active_threads, par_chunks_mut, par_slice_mut_init, par_slice_mut_with_pool,
+    par_zip2_chunks_mut, par_zip2_chunks_mut_init, WorkerScratch,
+};
 
 use spharm_math::otf::{rows_even_for_m, rows_odd_for_m, xnum_to_f64, FixedMState, GeometryTrig};
 use spharm_math::regular_weights::{
@@ -41,51 +44,6 @@ fn regular_fourier_budget_bytes() -> usize {
         }
     }
     MAX_SCRATCH_BYTES
-}
-
-/// Thread-safe RAII scratch pool that lets Rayon workers reuse per-worker buffers
-/// across multiple `m`-windows (and across V/W phases) without per-window heap allocations.
-struct ScratchPool<S> {
-    free: Mutex<Vec<S>>,
-}
-
-struct PooledScratch<'a, S: Default> {
-    pool: &'a ScratchPool<S>,
-    value: S,
-}
-
-impl<S> ScratchPool<S> {
-    fn new() -> Self {
-        Self {
-            free: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn checkout<F: FnOnce() -> S>(&self, init: F) -> PooledScratch<'_, S>
-    where
-        S: Default,
-    {
-        let existing = self
-            .free
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
-        PooledScratch {
-            pool: self,
-            value: existing.unwrap_or_else(init),
-        }
-    }
-}
-
-impl<S: Default> Drop for PooledScratch<'_, S> {
-    fn drop(&mut self) {
-        let val = std::mem::take(&mut self.value);
-        self.pool
-            .free
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(val);
-    }
 }
 
 /// Partition a window-local triangular workspace for `m in m_start..m_end` into
@@ -192,10 +150,27 @@ pub(crate) fn exec_tri_m<T: Send, S>(
     body: TriLoopBody<'_, T, S>,
 ) {
     if par {
-        tri_blocks
-            .par_iter_mut()
-            .with_max_len(1)
-            .for_each_init(init, body);
+        par_slice_mut_init(tri_blocks, 1, init, |st, _idx, blk| body(st, blk));
+    } else {
+        let mut st = init();
+        for blk in tri_blocks {
+            body(&mut st, blk);
+        }
+    }
+}
+
+/// Dispatch a per-wavenumber triangular loop reusing a lock-free [`WorkerScratch`] pool across
+/// repeated windows and phases without `Mutex` contention.
+#[inline(never)]
+pub(crate) fn exec_tri_m_pool<T: Send, S: Send>(
+    par: bool,
+    pool: &WorkerScratch<S>,
+    tri_blocks: &mut [(usize, &mut [T])],
+    init: &(dyn Fn() -> S + Sync),
+    body: TriLoopBody<'_, T, S>,
+) {
+    if par {
+        par_slice_mut_with_pool(pool, tri_blocks, 1, init, |st, _idx, blk| body(st, blk));
     } else {
         let mut st = init();
         for blk in tri_blocks {
@@ -221,11 +196,14 @@ pub(crate) fn exec_eo_m<T: Send, S>(
     let e_active = &mut e_buf[..mmax * e_stride];
     let o_active = &mut o_buf[..mmax * o_stride];
     if par {
-        e_active
-            .par_chunks_mut(e_stride)
-            .zip(o_active.par_chunks_mut(o_stride))
-            .enumerate()
-            .for_each_init(init, body);
+        par_zip2_chunks_mut_init(
+            e_active,
+            e_stride,
+            o_active,
+            o_stride,
+            init,
+            |st, idx, e_chunk, o_chunk| body(st, (idx, (e_chunk, o_chunk))),
+        );
     } else {
         let mut st = init();
         for item in e_active
@@ -1120,7 +1098,7 @@ impl FullGridEngine {
         } else {
             vec![T::complex_zero(); max_win_tile * imm1 * max_win_m]
         };
-        let scratch_pool: ScratchPool<(Vec<T>, Vec<T>)> = ScratchPool::new();
+        let scratch_pool: WorkerScratch<(Vec<T>, Vec<T>)> = WorkerScratch::new(active_threads());
         let mut first_err: Option<String> = None;
 
         #[cfg(test)]
@@ -1209,11 +1187,13 @@ impl FullGridEngine {
                         }
                     };
                     if par_m {
-                        f_even_win[..w_m * fe_m_stride]
-                            .par_chunks_mut(fe_m_stride)
-                            .zip(f_odd_win[..w_m * fo_m_stride].par_chunks_mut(fo_m_stride))
-                            .enumerate()
-                            .for_each(pack_win_m);
+                        par_zip2_chunks_mut(
+                            &mut f_even_win[..w_m * fe_m_stride],
+                            fe_m_stride,
+                            &mut f_odd_win[..w_m * fo_m_stride],
+                            fo_m_stride,
+                            |idx, fe_m, fo_m| pack_win_m((idx, (fe_m, fo_m))),
+                        );
                     } else {
                         f_even_win[..w_m * fe_m_stride]
                             .chunks_mut(fe_m_stride)
@@ -1230,11 +1210,10 @@ impl FullGridEngine {
                         cols,
                     );
                     let run_win_m =
-                        |st: &mut PooledScratch<'_, (Vec<T>, Vec<T>)>,
+                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
                          (m, tri_m): &mut (usize, &mut [T])| {
                             let m = *m;
                             let dm = m - m_start;
-                            let (z_blk, gemm_tmp) = &mut st.value;
                             let buf_m = &z_buf[dm * n_stride * imid..];
                             let ne = rows_even_for_m(m, ntrunc);
                             let fe_m =
@@ -1250,16 +1229,15 @@ impl FullGridEngine {
                                 gemm_tmp, tri_m,
                             );
                         };
-                    exec_tri_m(
+                    exec_tri_m_pool(
                         par_m,
+                        &scratch_pool,
                         &mut tri_win,
                         &|| {
-                            scratch_pool.checkout(|| {
-                                (
-                                    vec![T::ZERO; max_rows_even * imid],
-                                    vec![T::ZERO; max_rows_even * max_cols],
-                                )
-                            })
+                            (
+                                vec![T::ZERO; max_rows_even * imid],
+                                vec![T::ZERO; max_rows_even * max_cols],
+                            )
                         },
                         &run_win_m,
                     );
@@ -1273,10 +1251,7 @@ impl FullGridEngine {
                         }
                     };
                     if tile >= 2 && tile * win_tri_len >= PAR_WORK_THRESHOLD {
-                        out_slice
-                            .par_chunks_mut(nmdim)
-                            .enumerate()
-                            .for_each(scatter_win);
+                        par_chunks_mut(out_slice, nmdim, |tk, row| scatter_win((tk, row)));
                     } else {
                         out_slice
                             .chunks_mut(nmdim)
@@ -2044,7 +2019,7 @@ impl FullGridEngine {
             first_err: None,
         });
 
-        let scratch_pool: ScratchPool<(Vec<T>, Vec<T>)> = ScratchPool::new();
+        let scratch_pool: WorkerScratch<(Vec<T>, Vec<T>)> = WorkerScratch::new(active_threads());
 
         let process_window =
             |is_w: bool, m_start: usize, m_end: usize, n_stride: usize, zw_buf: &[f64]| {
@@ -2250,11 +2225,13 @@ impl FullGridEngine {
                         }
                     };
                     if par_m {
-                        rhs_even_win[..w_m * e_stride]
-                            .par_chunks_mut(e_stride)
-                            .zip(rhs_odd_win[..w_m * o_stride].par_chunks_mut(o_stride))
-                            .enumerate()
-                            .for_each(pack_vec_m);
+                        par_zip2_chunks_mut(
+                            &mut rhs_even_win[..w_m * e_stride],
+                            e_stride,
+                            &mut rhs_odd_win[..w_m * o_stride],
+                            o_stride,
+                            |idx, re_m, ro_m| pack_vec_m((idx, (re_m, ro_m))),
+                        );
                     } else {
                         rhs_even_win[..w_m * e_stride]
                             .chunks_mut(e_stride)
@@ -2271,11 +2248,10 @@ impl FullGridEngine {
                         cols,
                     );
                     let run_win_m =
-                        |scratch_guard: &mut PooledScratch<'_, (Vec<T>, Vec<T>)>,
+                        |(z_blk, gemm_tmp): &mut (Vec<T>, Vec<T>),
                          (m, tri_m): &mut (usize, &mut [T])| {
                             let m = *m;
                             let dm = m - m_eff_start;
-                            let (z_blk, gemm_tmp) = &mut scratch_guard.value;
                             let buf_m = &zw_buf[(m - m_start) * n_stride * imid..];
                             let ne = rows_even_for_m(m, ntrunc);
                             let rhs_e_m =
@@ -2292,16 +2268,15 @@ impl FullGridEngine {
                                 z_blk, gemm_tmp, tri_m,
                             );
                         };
-                    exec_tri_m(
+                    exec_tri_m_pool(
                         par_m,
+                        &scratch_pool,
                         &mut tri_win,
                         &|| {
-                            scratch_pool.checkout(|| {
-                                (
-                                    vec![T::ZERO; max_rows * imid],
-                                    vec![T::ZERO; max_rows * max_cols],
-                                )
-                            })
+                            (
+                                vec![T::ZERO; max_rows * imid],
+                                vec![T::ZERO; max_rows * max_cols],
+                            )
                         },
                         &run_win_m,
                     );
@@ -2339,11 +2314,13 @@ impl FullGridEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    v_tile
-                                        .par_chunks_mut(nmdim)
-                                        .zip(d_tile.par_chunks_mut(nmdim))
-                                        .enumerate()
-                                        .for_each(scatter_both);
+                                    par_zip2_chunks_mut(
+                                        v_tile,
+                                        nmdim,
+                                        d_tile,
+                                        nmdim,
+                                        |tk, v_row, d_row| scatter_both((tk, (v_row, d_row))),
+                                    );
                                 } else {
                                     v_tile
                                         .chunks_mut(nmdim)
@@ -2377,10 +2354,7 @@ impl FullGridEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    o_tile
-                                        .par_chunks_mut(nmdim)
-                                        .enumerate()
-                                        .for_each(scatter_one);
+                                    par_chunks_mut(o_tile, nmdim, |tk, row| scatter_one((tk, row)));
                                 } else {
                                     o_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                                 }
@@ -2438,9 +2412,9 @@ impl FullGridEngine {
         if let Some(div_all) = st.out_div.as_deref_mut() {
             if matches!(mode, VectorMode::VrtDiv | VectorMode::DivOnly) {
                 if par_finalize {
-                    div_all[..nt * nmdim]
-                        .par_chunks_mut(nmdim)
-                        .for_each(|row| scale_field(row, true));
+                    par_chunks_mut(&mut div_all[..nt * nmdim], nmdim, |_tk, row| {
+                        scale_field(row, true);
+                    });
                 } else {
                     div_all[..nt * nmdim]
                         .chunks_mut(nmdim)
@@ -2451,9 +2425,9 @@ impl FullGridEngine {
         if let Some(vrt_all) = st.out_vrt.as_deref_mut() {
             if matches!(mode, VectorMode::VrtDiv | VectorMode::VrtOnly) {
                 if par_finalize {
-                    vrt_all[..nt * nmdim]
-                        .par_chunks_mut(nmdim)
-                        .for_each(|row| scale_field(row, false));
+                    par_chunks_mut(&mut vrt_all[..nt * nmdim], nmdim, |_tk, row| {
+                        scale_field(row, false);
+                    });
                 } else {
                     vrt_all[..nt * nmdim]
                         .chunks_mut(nmdim)

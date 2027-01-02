@@ -31,11 +31,10 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use rayon::prelude::*;
-
 use crate::alloc::{try_vec_with_capacity, MAX_GAUSSIAN_NLAT, MAX_REDUCED_NPOINTS};
 use crate::gauss::gaussian_colats_wts;
 use crate::otf::{FixedMState, GeometryTrig};
+use crate::parallel::{par_zip2_slice_mut, par_zip2_slice_mut_init, par_zip4_slice_mut_init};
 use crate::tables::{store_row_slice, ParityTable};
 use crate::SpharmFloat;
 
@@ -425,29 +424,29 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let mut p_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
 
         {
-            let even_blocks = p_even.split_m_blocks_mut();
-            let odd_blocks = p_odd.split_m_blocks_mut();
-            even_blocks
-                .into_par_iter()
-                .zip(odd_blocks.into_par_iter())
-                .for_each_init(
-                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
-                    |(state, p_row), ((m, _, pe_blk), (_, _, po_blk))| {
-                        state.init_strip(&self.geom, m, 0, imid);
-                        for n in m..=target {
-                            if n > m {
-                                state.step_to_next(&self.geom, m, n);
-                            }
-                            state.emit_p_into(p_row);
-                            let local_row = (n - m) / 2;
-                            if (n - m) % 2 == 0 {
-                                store_row_slice(pe_blk, local_row, imid, p_row);
-                            } else {
-                                store_row_slice(po_blk, local_row, imm1, p_row);
-                            }
+            let mut even_blocks = p_even.split_m_blocks_mut();
+            let mut odd_blocks = p_odd.split_m_blocks_mut();
+            par_zip2_slice_mut_init(
+                &mut even_blocks,
+                &mut odd_blocks,
+                1,
+                || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                |(state, p_row), _, (m, _, pe_blk), (_, _, po_blk)| {
+                    state.init_strip(&self.geom, *m, 0, imid);
+                    for n in *m..=target {
+                        if n > *m {
+                            state.step_to_next(&self.geom, *m, n);
                         }
-                    },
-                );
+                        state.emit_p_into(p_row);
+                        let local_row = (n - *m) / 2;
+                        if (n - *m) % 2 == 0 {
+                            store_row_slice(pe_blk, local_row, imid, p_row);
+                        } else {
+                            store_row_slice(po_blk, local_row, imm1, p_row);
+                        }
+                    }
+                },
+            );
         }
 
         ReducedBasisData {
@@ -473,49 +472,53 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
 
         {
-            let pe_blocks = p_even.split_m_blocks_mut();
-            let po_blocks = p_odd.split_m_blocks_mut();
-            let dpe_blocks = dp_even.split_m_blocks_mut();
-            let dpo_blocks = dp_odd.split_m_blocks_mut();
+            let mut pe_blocks = p_even.split_m_blocks_mut();
+            let mut po_blocks = p_odd.split_m_blocks_mut();
+            let mut dpe_blocks = dp_even.split_m_blocks_mut();
+            let mut dpo_blocks = dp_odd.split_m_blocks_mut();
 
-            pe_blocks
-                .into_par_iter()
-                .zip(po_blocks.into_par_iter())
-                .zip(dpe_blocks.into_par_iter())
-                .zip(dpo_blocks.into_par_iter())
-                .for_each_init(
-                    || {
-                        (
-                            FixedMState::new(imid),
-                            vec![0.0_f64; imid],
-                            vec![0.0_f64; imid],
-                        )
-                    },
-                    |(state, p_row, dp_row),
-                     ((((m, _, pe_blk), (_, _, po_blk)), (_, _, dpe_blk)), (_, _, dpo_blk))| {
-                        state.init_strip(&self.geom, m, 0, imid);
-                        for n in m..=target {
-                            if n > m {
-                                state.step_to_next(&self.geom, m, n);
+            par_zip4_slice_mut_init(
+                &mut pe_blocks,
+                &mut po_blocks,
+                &mut dpe_blocks,
+                &mut dpo_blocks,
+                1,
+                || {
+                    (
+                        FixedMState::new(imid),
+                        vec![0.0_f64; imid],
+                        vec![0.0_f64; imid],
+                    )
+                },
+                |(state, p_row, dp_row),
+                 _,
+                 (m, _, pe_blk),
+                 (_, _, po_blk),
+                 (_, _, dpe_blk),
+                 (_, _, dpo_blk)| {
+                    state.init_strip(&self.geom, *m, 0, imid);
+                    for n in *m..=target {
+                        if n > *m {
+                            state.step_to_next(&self.geom, *m, n);
+                        }
+                        state.emit_p_into(p_row);
+                        let local_row = (n - *m) / 2;
+                        if (n - *m) % 2 == 0 {
+                            store_row_slice(pe_blk, local_row, imid, p_row);
+                            if n >= 1 {
+                                state.emit_dp_into(&self.geom, *m, n, dp_row);
+                                store_row_slice(dpe_blk, local_row, imm1, dp_row);
                             }
-                            state.emit_p_into(p_row);
-                            let local_row = (n - m) / 2;
-                            if (n - m) % 2 == 0 {
-                                store_row_slice(pe_blk, local_row, imid, p_row);
-                                if n >= 1 {
-                                    state.emit_dp_into(&self.geom, m, n, dp_row);
-                                    store_row_slice(dpe_blk, local_row, imm1, dp_row);
-                                }
-                            } else {
-                                store_row_slice(po_blk, local_row, imm1, p_row);
-                                if n >= 1 {
-                                    state.emit_dp_into(&self.geom, m, n, dp_row);
-                                    store_row_slice(dpo_blk, local_row, imid, dp_row);
-                                }
+                        } else {
+                            store_row_slice(po_blk, local_row, imm1, p_row);
+                            if n >= 1 {
+                                state.emit_dp_into(&self.geom, *m, n, dp_row);
+                                store_row_slice(dpo_blk, local_row, imid, dp_row);
                             }
                         }
-                    },
-                );
+                    }
+                },
+            );
         }
 
         ReducedBasisData {
@@ -550,16 +553,18 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
 
         {
-            let dpe_blocks = dp_even.split_m_blocks_mut();
-            let dpo_blocks = dp_odd.split_m_blocks_mut();
+            let mut dpe_blocks = dp_even.split_m_blocks_mut();
+            let mut dpo_blocks = dp_odd.split_m_blocks_mut();
             let cos_th = &self.geom.cos_th;
             let inv_sin_th = &self.geom.inv_sin_th;
             let cot_th = &self.geom.cot_th;
 
-            dpe_blocks
-                .into_par_iter()
-                .zip(dpo_blocks.into_par_iter())
-                .for_each(|((m, _, dpe_blk), (_, _, dpo_blk))| {
+            par_zip2_slice_mut(
+                &mut dpe_blocks,
+                &mut dpo_blocks,
+                1,
+                |_, (m, _, dpe_blk), (_, _, dpo_blk)| {
+                    let m = *m;
                     let pe_blk = p_even.block_for_m(m, target);
                     let po_blk = p_odd.block_for_m(m, target);
                     let mf = m as f64;
@@ -609,7 +614,8 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
                             }
                         }
                     }
-                });
+                },
+            );
         }
 
         (dp_even, dp_odd)
@@ -627,32 +633,32 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
 
         {
-            let dpe_blocks = dp_even.split_m_blocks_mut();
-            let dpo_blocks = dp_odd.split_m_blocks_mut();
+            let mut dpe_blocks = dp_even.split_m_blocks_mut();
+            let mut dpo_blocks = dp_odd.split_m_blocks_mut();
 
-            dpe_blocks
-                .into_par_iter()
-                .zip(dpo_blocks.into_par_iter())
-                .for_each_init(
-                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
-                    |(state, dp_row), ((m, _, dpe_blk), (_, _, dpo_blk))| {
-                        state.init_strip(&self.geom, m, 0, imid);
-                        for n in m..=target {
-                            if n > m {
-                                state.step_to_next(&self.geom, m, n);
-                            }
-                            if n >= 1 {
-                                state.emit_dp_into(&self.geom, m, n, dp_row);
-                                let local_row = (n - m) / 2;
-                                if (n - m) % 2 == 0 {
-                                    store_row_slice(dpe_blk, local_row, imm1, dp_row);
-                                } else {
-                                    store_row_slice(dpo_blk, local_row, imid, dp_row);
-                                }
+            par_zip2_slice_mut_init(
+                &mut dpe_blocks,
+                &mut dpo_blocks,
+                1,
+                || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                |(state, dp_row), _, (m, _, dpe_blk), (_, _, dpo_blk)| {
+                    state.init_strip(&self.geom, *m, 0, imid);
+                    for n in *m..=target {
+                        if n > *m {
+                            state.step_to_next(&self.geom, *m, n);
+                        }
+                        if n >= 1 {
+                            state.emit_dp_into(&self.geom, *m, n, dp_row);
+                            let local_row = (n - *m) / 2;
+                            if (n - *m) % 2 == 0 {
+                                store_row_slice(dpe_blk, local_row, imm1, dp_row);
+                            } else {
+                                store_row_slice(dpo_blk, local_row, imid, dp_row);
                             }
                         }
-                    },
-                );
+                    }
+                },
+            );
         }
 
         (dp_even, dp_odd)

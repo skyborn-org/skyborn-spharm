@@ -1032,6 +1032,83 @@ def scan_workflow_job_timeouts(root: pathlib.Path) -> list[str]:
     return errors
 
 
+BARE_RAYON_ALLOWLIST = frozenset({"rust/spharm-math/src/parallel.rs"})
+BARE_RAYON_RE = re.compile(
+    r"(?:\brayon(?:_core)?::|\.(?:into_par_iter|par_iter(?:_mut)?|par_chunks(?:_exact)?(?:_mut)?|par_slices(?:_mut)?|par_lines|par_bridge)\s*\()"
+)
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _strip_rust_line_comments_and_strings(line: str, in_block_comment: bool) -> tuple[str, bool]:
+    """Mask out Rust comments and simple string literals while preserving brace structure."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block_comment:
+            end = line.find("*/", i)
+            if end == -1:
+                return "".join(out), True
+            i = end + 2
+            in_block_comment = False
+            continue
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append('""')
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), in_block_comment
+
+
+def scan_bare_rayon_usage(root: pathlib.Path) -> list[str]:
+    """Fail if non-test Rust code outside the centralized dispatcher uses bare Rayon APIs."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs":
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel in BARE_RAYON_ALLOWLIST:
+            continue
+        in_block_comment = False
+        pending_cfg_test = False
+        test_brace_depth: int | None = None
+        brace_depth = 0
+        for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            code, in_block_comment = _strip_rust_line_comments_and_strings(raw, in_block_comment)
+            if test_brace_depth is None and CFG_TEST_RE.search(code):
+                pending_cfg_test = True
+            if pending_cfg_test and "{" in code:
+                test_brace_depth = brace_depth
+                pending_cfg_test = False
+            in_test = test_brace_depth is not None or pending_cfg_test
+            if not in_test and BARE_RAYON_RE.search(code):
+                errors.append(
+                    f"bare Rayon usage outside {sorted(BARE_RAYON_ALLOWLIST)[0]}: "
+                    f"{rel}:{lineno}: {raw.strip()}"
+                )
+            brace_depth += code.count("{") - code.count("}")
+            if test_brace_depth is not None and brace_depth <= test_brace_depth:
+                test_brace_depth = None
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1039,6 +1116,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_lazy_imports(root))
     errors.extend(scan_internal_lib_helper_names(root))
     errors.extend(scan_dead_code_allows(root))
+    errors.extend(scan_bare_rayon_usage(root))
     errors.extend(scan_test_naming(root))
     errors.extend(scan_dependabot_config(root))
     errors.extend(scan_workflow_job_timeouts(root))
