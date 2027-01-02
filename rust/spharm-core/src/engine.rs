@@ -61,6 +61,7 @@ use spharm_math::{GridType, ParityHarmonicTables, SpharmFloat};
 use crate::fft::{run_c2r, run_r2c, FftCache};
 use crate::otf_engine::{exec_eo_m, exec_tri_m, scale_vec_spec_row, UvSpecCtx};
 use crate::precision::ShtFloat;
+use crate::scratch::PrecisionScratchPools;
 use crate::spectral::spectral_offset;
 
 /// Upper bound on the number of fields (`nt` slices) processed together in one tile.
@@ -1007,6 +1008,8 @@ pub struct FullGridEngine {
     fft_f32: FftCache<f32>,
     /// Real FFT plan cache for double precision (replaces `hrffti` workspace).
     fft_f64: FftCache<f64>,
+    /// Thread-safe per-precision pools of reusable tile scratch workspaces.
+    scratch: PrecisionScratchPools,
 }
 
 /// Transform methods of the engine: scalar analysis/synthesis and vector analysis/synthesis.
@@ -1085,6 +1088,7 @@ impl FullGridEngine {
             tables_f64: OnceLock::new(),
             fft_f32: FftCache::new(),
             fft_f64: FftCache::new(),
+            scratch: PrecisionScratchPools::new(),
         })
     }
 
@@ -1185,8 +1189,6 @@ impl FullGridEngine {
         if nt == 0 {
             return Ok(());
         }
-        // Fortran zeroes a(mp1,np1,k) and b(mp1,np1,k) for mp1 = 1,...,mmax, np1 = mp1,...,nlat before accumulating.
-        out_spec[..nt * nmdim].fill(T::complex_zero());
 
         let tables = self.tables::<T>()?;
         if self.is_computed() && self.gridtype == GridType::Regular {
@@ -1224,14 +1226,16 @@ impl FullGridEngine {
         let max_fe_stride = padded_stride(imid * max_cols);
         let max_fo_stride = padded_stride(imm1 * max_cols);
 
-        // Allocate reusable tile buffers once
-        let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
-        let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
+        // Check out reusable pooled tile buffers (returned automatically via RAII guard).
         let max_rows_even = rows_even_for_m(0, ntrunc).max(1);
-        let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
-
-        let mut fft_even_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-        let mut fft_odd_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
+        let mut ws = self.scratch.checkout::<T>();
+        let (f_even, f_odd, spec_tri, fft_even_ki, fft_odd_ki) = ws.scalar_analysis(
+            mmax * max_fe_stride,
+            mmax * max_fo_stride,
+            m_active_len * max_cols,
+            max_tile * imid * mmax,
+            max_tile * imm1 * mmax,
+        );
 
         let mut start = 0usize;
         while start < nt {
@@ -1259,8 +1263,8 @@ impl FullGridEngine {
                 is_gaussian,
                 inv_nlon,
                 weights_scale,
-                &mut fft_even_ki,
-                &mut fft_odd_ki,
+                fft_even_ki,
+                fft_odd_ki,
             )?;
 
             // Step 2: Cache-line-friendly strip pack (strips of 8 m's) into f_even / f_odd
@@ -1389,6 +1393,9 @@ impl FullGridEngine {
                     let idx = nm * cols + 2 * tk;
                     out_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
                 }
+                if m_active_len < nmdim {
+                    out_row[m_active_len..nmdim].fill(T::complex_zero());
+                }
             };
             let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
             if tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD {
@@ -1516,8 +1523,8 @@ impl FullGridEngine {
         let max_cols = 2 * max_tile * nfields_per_k;
         let max_fe_stride = padded_stride(imid * max_cols);
         let max_fo_stride = padded_stride(imm1 * max_cols);
-        let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
-        let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
+        let mut ws = self.scratch.checkout::<T>();
+        let (f_even, f_odd) = ws.real_pair(mmax * max_fe_stride, mmax * max_fo_stride);
         let max_rows = rows_even_for_m(0, ntrunc).max(1);
 
         let mut start = 0usize;
@@ -1545,8 +1552,8 @@ impl FullGridEngine {
                     fo_m_stride,
                     has_nyquist,
                     par_m,
-                    &mut f_even,
-                    &mut f_odd,
+                    f_even,
+                    f_odd,
                 );
             } else {
                 let sc = tables.ensure_scalar_for(ntrunc);
@@ -1634,8 +1641,8 @@ impl FullGridEngine {
                     };
                 exec_eo_m(
                     par_m,
-                    &mut f_even,
-                    &mut f_odd,
+                    f_even,
+                    f_odd,
                     fe_m_stride,
                     fo_m_stride,
                     mmax,
@@ -1899,12 +1906,15 @@ impl FullGridEngine {
         if nt == 0 {
             return Ok(());
         }
-        // Zero the requested outputs; spectral entries not reached below (n = 0, n = nlat-1 with m even, m >= mmax) stay zero.
-        if let Some(ref mut v) = out_vrt {
-            v[..nt * nmdim].fill(T::complex_zero());
-        }
-        if let Some(ref mut d) = out_div {
-            d[..nt * nmdim].fill(T::complex_zero());
+        // Zero any unused output slice passed by a direct Rust caller in single-component mode.
+        if mode == VectorMode::VrtOnly {
+            if let Some(ref mut d) = out_div {
+                d[..nt * nmdim].fill(T::complex_zero());
+            }
+        } else if mode == VectorMode::DivOnly {
+            if let Some(ref mut v) = out_vrt {
+                v[..nt * nmdim].fill(T::complex_zero());
+            }
         }
 
         let tables = self.tables::<T>()?;
@@ -1963,25 +1973,37 @@ impl FullGridEngine {
         let r2c = &fft_pair.r2c;
         let scratch_len = r2c.get_scratch_len();
 
-        // Store FFT outputs for ve, vo, we, wo in (tk, i, m)
-        let mut ve_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-        let mut vo_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
-        let mut we_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-        let mut wo_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
-
         let max_cols = col_mult * max_tile;
         let max_imm1_stride = padded_stride(imm1 * max_cols);
         let max_imid_stride = padded_stride(imid * max_cols);
 
-        let mut rhs_zv_even = vec![T::ZERO; mmax * max_imm1_stride];
-        let mut rhs_zw_even = vec![T::ZERO; mmax * max_imid_stride];
-        let mut rhs_zv_odd = vec![T::ZERO; mmax * max_imid_stride];
-        let mut rhs_zw_odd = vec![T::ZERO; mmax * max_imm1_stride];
-
         let max_rows = rows_even_for_m(0, ntrunc)
             .max(rows_odd_for_m(0, ntrunc))
             .max(1);
-        let mut spec_tri = vec![T::ZERO; m_active_len * max_cols];
+
+        // Check out reusable pooled tile buffers (returned automatically via RAII guard).
+        let mut ws = self.scratch.checkout::<T>();
+        let (
+            rhs_zv_even,
+            rhs_zw_even,
+            rhs_zv_odd,
+            rhs_zw_odd,
+            spec_tri,
+            ve_ki,
+            vo_ki,
+            we_ki,
+            wo_ki,
+        ) = ws.vector_analysis(
+            mmax * max_imm1_stride,
+            mmax * max_imid_stride,
+            mmax * max_imid_stride,
+            mmax * max_imm1_stride,
+            m_active_len * max_cols,
+            max_tile * imid * mmax,
+            max_tile * imm1 * mmax,
+            max_tile * imid * mmax,
+            max_tile * imm1 * mmax,
+        );
 
         let mut start = 0usize;
         while start < nt {
@@ -2009,10 +2031,10 @@ impl FullGridEngine {
                 is_gaussian,
                 inv_nlon,
                 weights_scale,
-                &mut ve_ki,
-                &mut vo_ki,
-                &mut we_ki,
-                &mut wo_ki,
+                ve_ki,
+                vo_ki,
+                we_ki,
+                wo_ki,
             )?;
 
             // Step 2: Pack RHS matrices per 8-wavenumber strip (cache-line-friendly reads from *_ki)
@@ -2279,6 +2301,10 @@ impl FullGridEngine {
                                 d_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
                                 v_row[nm] = Complex::new(spec_tri[idx + 2], spec_tri[idx + 3]);
                             }
+                            if m_active_len < nmdim {
+                                d_row[m_active_len..nmdim].fill(T::complex_zero());
+                                v_row[m_active_len..nmdim].fill(T::complex_zero());
+                            }
                         };
                         if par_scatter {
                             par_zip2_chunks_mut(
@@ -2307,6 +2333,9 @@ impl FullGridEngine {
                                 let idx = nm * cols + 2 * tk;
                                 d_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
                             }
+                            if m_active_len < nmdim {
+                                d_row[m_active_len..nmdim].fill(T::complex_zero());
+                            }
                         };
                         if par_scatter {
                             par_chunks_mut(d_tile, nmdim, |tk, row| scatter_one((tk, row)));
@@ -2322,6 +2351,9 @@ impl FullGridEngine {
                             for nm in 0..m_active_len {
                                 let idx = nm * cols + 2 * tk;
                                 v_row[nm] = Complex::new(spec_tri[idx], spec_tri[idx + 1]);
+                            }
+                            if m_active_len < nmdim {
+                                v_row[m_active_len..nmdim].fill(T::complex_zero());
                             }
                         };
                         if par_scatter {
@@ -2527,8 +2559,8 @@ impl FullGridEngine {
 
         // Unified 4*eff_tile column layout:
         //   vw_e cols 0..2*eff_t = ve, 2*eff_t..4*eff_t = we; vw_o cols 0..2*eff_t = vo, 2*eff_t..4*eff_t = wo
-        let mut vw_e_buf = vec![T::ZERO; mmax * max_imid_stride];
-        let mut vw_o_buf = vec![T::ZERO; mmax * max_imm1_stride];
+        let mut ws = self.scratch.checkout::<T>();
+        let (vw_e_buf, vw_o_buf) = ws.real_pair(mmax * max_imid_stride, mmax * max_imm1_stride);
 
         let max_rows = rows_even_for_m(0, ntrunc)
             .max(rows_odd_for_m(0, ntrunc))
@@ -2986,8 +3018,8 @@ impl FullGridEngine {
 
                 exec_eo_m(
                     par_m,
-                    &mut vw_e_buf,
-                    &mut vw_o_buf,
+                    vw_e_buf,
+                    vw_o_buf,
                     imid_stride,
                     imm1_stride,
                     mmax,
@@ -3018,7 +3050,7 @@ impl FullGridEngine {
                     imm1_stride,
                     par_m,
                 };
-                self.getuv_computed(tables, &ctx, &n_factors, &mut vw_e_buf, &mut vw_o_buf);
+                self.getuv_computed(tables, &ctx, &n_factors, vw_e_buf, vw_o_buf);
             }
 
             // Step 3: c2r + unfold (u_geo = w, v_geo = -v_theta)
@@ -3596,5 +3628,86 @@ mod tests {
         let max_tile_syn_scalar =
             compute_tile_size_with_budget(syn_scalar, nt, MAX_SYNTHESIS_SCRATCH_BYTES);
         assert_eq!(max_tile_syn_scalar, MAX_TILE_SIZE);
+    }
+
+    #[test]
+    fn test_dirty_output_buffers_zero_untouched_spectral_entries() {
+        // nlat = 16, nlon = 12 => mmax_scalar = 7 < 16 and mmax_vector = 6 < 16,
+        // exercising m >= mmax tail zeroing plus n = 0 and (n = nlat - 1, m even) rules.
+        let nlat = 16usize;
+        let nlon = 12usize;
+        let ntrunc = nlat - 1;
+        let nmdim = crate::spectral::nmdim_from_ntrunc(ntrunc);
+        let nt = 2usize;
+
+        let u_data: Vec<f64> = (0..nt * nlat * nlon)
+            .map(|i| ((i as f64) * 0.37).sin())
+            .collect();
+        let v_data: Vec<f64> = (0..nt * nlat * nlon)
+            .map(|i| ((i as f64) * 0.53).cos())
+            .collect();
+        let u_view = ndarray::ArrayView3::from_shape((nt, nlat, nlon), &u_data).expect("u view");
+        let v_view = ndarray::ArrayView3::from_shape((nt, nlat, nlon), &v_data).expect("v view");
+        let sentinel = Complex::new(999.0_f64, -777.0_f64);
+
+        for gridtype in [GridType::Regular, GridType::Gaussian] {
+            for legfunc in ["stored", "computed"] {
+                let engine =
+                    FullGridEngine::new(nlon, nlat, 6.3712e6, gridtype, legfunc.to_string(), None)
+                        .expect("engine");
+
+                let mut clean_s = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+                let mut dirty_s = vec![sentinel; nt * nmdim];
+                engine
+                    .grdtospec(&u_view, &mut clean_s, ntrunc, false)
+                    .expect("clean grdtospec");
+                engine
+                    .grdtospec(&u_view, &mut dirty_s, ntrunc, false)
+                    .expect("dirty grdtospec");
+                assert_eq!(dirty_s, clean_s);
+
+                let mmax_s = nlat.min(nlon / 2 + 1);
+                let active_s = spectral_offset(mmax_s, ntrunc);
+                for row in dirty_s.chunks(nmdim) {
+                    assert!(row[active_s..].iter().all(|&c| c == Complex::new(0.0, 0.0)));
+                }
+
+                let mut clean_v = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+                let mut clean_d = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+                let mut dirty_v = vec![sentinel; nt * nmdim];
+                let mut dirty_d = vec![sentinel; nt * nmdim];
+                engine
+                    .getvrtdivspec(
+                        &u_view,
+                        &v_view,
+                        Some(&mut clean_v),
+                        Some(&mut clean_d),
+                        ntrunc,
+                        false,
+                        VectorMode::VrtDiv,
+                    )
+                    .expect("clean getvrtdivspec");
+                engine
+                    .getvrtdivspec(
+                        &u_view,
+                        &v_view,
+                        Some(&mut dirty_v),
+                        Some(&mut dirty_d),
+                        ntrunc,
+                        false,
+                        VectorMode::VrtDiv,
+                    )
+                    .expect("dirty getvrtdivspec");
+                assert_eq!(dirty_v, clean_v);
+                assert_eq!(dirty_d, clean_d);
+
+                let mmax_v = nlat.min((nlon + 1) / 2);
+                let active_v = spectral_offset(mmax_v, ntrunc);
+                for row in dirty_v.chunks(nmdim).chain(dirty_d.chunks(nmdim)) {
+                    assert_eq!(row[0], Complex::new(0.0, 0.0));
+                    assert!(row[active_v..].iter().all(|&c| c == Complex::new(0.0, 0.0)));
+                }
+            }
+        }
     }
 }

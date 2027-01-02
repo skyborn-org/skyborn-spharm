@@ -86,3 +86,85 @@ def test_gaussian_computed_legendre_matches_stored(nlat, nlon):
     scale = max(float(np.max(np.abs(vrt_s))), float(np.max(np.abs(div_s))))
     np.testing.assert_allclose(vrt_c, vrt_s, rtol=0, atol=2e-4 * scale)
     np.testing.assert_allclose(div_c, div_s, rtol=0, atol=2e-4 * scale)
+
+
+@pytest.mark.parametrize("legfunc", ["stored", "computed"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_shared_full_grid_engine_concurrent_and_interleaved_calls(legfunc, dtype):
+    """Concurrent and interleaved ntrunc/nt calls on one Spharmt must match fresh engines bit-for-bit."""
+    nlat, nlon = 24, 48
+    rng = np.random.default_rng(1234)
+    cases = []
+    for nt, ntrunc in [(1, 7), (3, 15), (2, 23), (4, 11)]:
+        g = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+        u = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+        v = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+        fresh = Spharmt(nlon, nlat, gridtype="gaussian", legfunc=legfunc)
+        spec = fresh.grdtospec(g, ntrunc=ntrunc)
+        grd = fresh.spectogrd(spec)
+        vrt, div = fresh.getvrtdivspec(u, v, ntrunc=ntrunc)
+        ug, vg = fresh.getuv(vrt, div)
+        cases.append((ntrunc, g, u, v, spec, grd, vrt, div, ug, vg))
+
+    shared = Spharmt(nlon, nlat, gridtype="gaussian", legfunc=legfunc)
+
+    def run(idx):
+        ntrunc, g, u, v, exp_spec, exp_grd, exp_vrt, exp_div, exp_u, exp_v = cases[idx % len(cases)]
+        spec = shared.grdtospec(g, ntrunc=ntrunc)
+        grd = shared.spectogrd(spec)
+        vrt, div = shared.getvrtdivspec(u, v, ntrunc=ntrunc)
+        ug, vg = shared.getuv(vrt, div)
+        return (
+            (spec, exp_spec),
+            (grd, exp_grd),
+            (vrt, exp_vrt),
+            (div, exp_div),
+            (ug, exp_u),
+            (vg, exp_v),
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for pairs in pool.map(run, range(32)):
+            for actual, expected in pairs:
+                np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_shared_reduced_engine_concurrent_and_interleaved_calls(dtype):
+    """Concurrent and interleaved ntrunc/nt calls on one ReducedGaussianSpharmt must match fresh engines."""
+    pl = np.array([16, 24, 32, 40, 48, 48, 40, 32, 24, 16], dtype=np.int32)
+    npts = int(pl.sum())
+    rng = np.random.default_rng(5678)
+    cases = []
+    for nt, ntrunc in [(1, 3), (3, 7), (2, 9), (4, 5)]:
+        g = rng.standard_normal((nt, npts)).astype(dtype)
+        u = rng.standard_normal((nt, npts)).astype(dtype)
+        v = rng.standard_normal((nt, npts)).astype(dtype)
+        fresh = ReducedGaussianSpharmt(pl)
+        spec = fresh.grdtospec(g, ntrunc=ntrunc)
+        grd = fresh.spectogrd(spec)
+        vrt, div = fresh.getvrtdivspec(u, v, ntrunc=ntrunc)
+        ug, vg = fresh.getuv(vrt, div)
+        cases.append((ntrunc, g, u, v, spec, grd, vrt, div, ug, vg))
+
+    shared = ReducedGaussianSpharmt(pl)
+
+    def run(idx):
+        ntrunc, g, u, v, exp_spec, exp_grd, exp_vrt, exp_div, exp_u, exp_v = cases[idx % len(cases)]
+        spec = shared.grdtospec(g, ntrunc=ntrunc)
+        grd = shared.spectogrd(spec)
+        vrt, div = shared.getvrtdivspec(u, v, ntrunc=ntrunc)
+        ug, vg = shared.getuv(vrt, div)
+        return (
+            (spec, exp_spec),
+            (grd, exp_grd),
+            (vrt, exp_vrt),
+            (div, exp_div),
+            (ug, exp_u),
+            (vg, exp_v),
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for pairs in pool.map(run, range(32)):
+            for actual, expected in pairs:
+                np.testing.assert_array_equal(actual, expected)
