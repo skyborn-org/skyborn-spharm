@@ -17,7 +17,6 @@ numpy = "0.30"
 faer = "0.24"
 realfft = "3.5"
 rustfft = "6.4"
-rayon = "1.12"
 num-complex = "0.4"
 
 [lints]

@@ -70,8 +70,13 @@ use std::sync::OnceLock;
 use faer::Accum;
 use num_complex::Complex;
 use numpy::ndarray;
-use rayon::prelude::*;
 use spharm_math::alloc::{try_vec_filled, try_vec_with_capacity};
+use spharm_math::parallel::{
+    active_threads, par_chunks_mut, par_slice_mut_init, par_zip2_chunks_mut,
+    par_zip2_chunks_mut_init, par_zip4_chunks_mut, par_zip4_chunks_mut_init,
+    try_par_chunks_mut_init, try_par_slice_mut_init, try_par_zip2_chunks_mut_init,
+    try_par_zip4_chunks_mut_init,
+};
 use spharm_math::ReducedRowBasis;
 
 use crate::engine::{
@@ -453,7 +458,7 @@ impl ReducedEngine {
         let max_r2c_scratch = row_plans.max_r2c_scratch;
 
         let contiguous = grid.as_slice();
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         // Symmetric `pl`: fold ring pair (j, nlat - 1 - j) into even and odd parts, FFT each part,
         // then Legendre-analyse each parity with one product per wavenumber `m`.
@@ -594,11 +599,13 @@ impl ReducedEngine {
                 // Step 1: Fold N/S ring pairs + r2c along lon
                 if work_elems >= PAR_WORK_THRESHOLD {
                     if tile >= nthreads || tile >= 8 {
-                        fft_e_ki[..tile * imid * mmax]
-                            .par_chunks_mut(imid * mmax)
-                            .zip(fft_o_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                            .enumerate()
-                            .try_for_each_init(init_r2c, |st, (tk, (fe_k, fo_k))| {
+                        try_par_zip2_chunks_mut_init(
+                            &mut fft_e_ki[..tile * imid * mmax],
+                            imid * mmax,
+                            &mut fft_o_ki[..tile * imm1 * mmax],
+                            imm1 * mmax,
+                            init_r2c,
+                            |st, tk, fe_k, fo_k| {
                                 let k = start + tk;
                                 let (real_e, real_o, cpx_buf, scratch) = st;
                                 for j in 0..pair_count {
@@ -616,23 +623,27 @@ impl ReducedEngine {
                                 if is_odd_nlat {
                                     fold_eq(k, real_e, cpx_buf, scratch, fe_k)?;
                                 }
-                                Ok::<(), String>(())
-                            })?;
+                                Ok(())
+                            },
+                        )?;
                     } else {
                         for tk in 0..tile {
                             let k = start + tk;
                             let fe_k = &mut fft_e_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
                             let fo_k = &mut fft_o_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                            fe_k[..pair_count * mmax]
-                                .par_chunks_mut(mmax)
-                                .zip(fo_k[..pair_count * mmax].par_chunks_mut(mmax))
-                                .enumerate()
-                                .try_for_each_init(init_r2c, |st, (j, (fe_row, fo_row))| {
+                            try_par_zip2_chunks_mut_init(
+                                &mut fe_k[..pair_count * mmax],
+                                mmax,
+                                &mut fo_k[..pair_count * mmax],
+                                mmax,
+                                init_r2c,
+                                |st, j, fe_row, fo_row| {
                                     let (real_e, real_o, cpx_buf, scratch) = st;
                                     fold_pair(
                                         k, j, real_e, real_o, cpx_buf, scratch, fe_row, fo_row,
                                     )
-                                })?;
+                                },
+                            )?;
                             if is_odd_nlat {
                                 let (mut real_e, _, mut cpx_buf, mut scratch) = init_r2c();
                                 fold_eq(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
@@ -692,11 +703,13 @@ impl ReducedEngine {
                         }
                     };
                 if par_m {
-                    f_even[..mmax * fe_m_stride]
-                        .par_chunks_mut(8 * fe_m_stride)
-                        .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(8 * fo_m_stride))
-                        .enumerate()
-                        .for_each(pack_strip);
+                    par_zip2_chunks_mut(
+                        &mut f_even[..mmax * fe_m_stride],
+                        8 * fe_m_stride,
+                        &mut f_odd[..mmax * fo_m_stride],
+                        8 * fo_m_stride,
+                        |idx, fe_s, fo_s| pack_strip((idx, (fe_s, fo_s))),
+                    );
                 } else {
                     f_even[..mmax * fe_m_stride]
                         .chunks_mut(8 * fe_m_stride)
@@ -753,10 +766,12 @@ impl ReducedEngine {
                         }
                     };
                     if par_m {
-                        tri_blocks
-                            .par_iter_mut()
-                            .with_max_len(1)
-                            .for_each_init(|| vec![T::ZERO; max_rows * cols], run_gemm_m);
+                        par_slice_mut_init(
+                            &mut tri_blocks,
+                            1,
+                            || vec![T::ZERO; max_rows * cols],
+                            |tmp, _idx, blk| run_gemm_m(tmp, blk),
+                        );
                     } else {
                         let mut tmp = vec![T::ZERO; max_rows * cols];
                         for blk in &mut tri_blocks {
@@ -774,10 +789,7 @@ impl ReducedEngine {
                 };
                 let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
                 if tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD {
-                    out_slice
-                        .par_chunks_mut(nmdim)
-                        .enumerate()
-                        .for_each(scatter_field);
+                    par_chunks_mut(out_slice, nmdim, |tk, row| scatter_field((tk, row)));
                 } else {
                     out_slice
                         .chunks_mut(nmdim)
@@ -791,10 +803,11 @@ impl ReducedEngine {
             // Non-symmetric pl fallback
             let full_plans = plans;
             let nlat = self.nlat;
-            out_spec[..nt * nmdim]
-                .par_chunks_mut(nmdim)
-                .enumerate()
-                .try_for_each(|(k, out_row)| -> Result<(), String> {
+            try_par_chunks_mut_init(
+                &mut out_spec[..nt * nmdim],
+                nmdim,
+                || (),
+                |(), k, out_row| -> Result<(), String> {
                     let mut real_row = vec![T::ZERO; rb.max_nlon];
                     let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                     let mut scratch = vec![T::complex_zero(); max_r2c_scratch];
@@ -867,7 +880,8 @@ impl ReducedEngine {
                         }
                     }
                     Ok(())
-                })?;
+                },
+            )?;
         }
 
         Ok(())
@@ -990,7 +1004,7 @@ impl ReducedEngine {
         let row_plans = self.row_plans::<T>();
         let plans = &row_plans.plans;
         let max_c2r_scratch = row_plans.max_c2r_scratch;
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         // Symmetric `pl` (Fortran `symmetric_pl` branch over `pair_count` ring pairs).
         if self.symmetric_pl {
@@ -1090,11 +1104,14 @@ impl ReducedEngine {
                         }
                     };
                 if par_m {
-                    f_even[..mmax * fe_m_stride]
-                        .par_chunks_mut(fe_m_stride)
-                        .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(fo_m_stride))
-                        .enumerate()
-                        .for_each_init(|| vec![T::ZERO; max_rows * cols], do_syn_m);
+                    par_zip2_chunks_mut_init(
+                        &mut f_even[..mmax * fe_m_stride],
+                        fe_m_stride,
+                        &mut f_odd[..mmax * fo_m_stride],
+                        fo_m_stride,
+                        || vec![T::ZERO; max_rows * cols],
+                        |spec_m, m, fe_m, fo_m| do_syn_m(spec_m, (m, (fe_m, fo_m))),
+                    );
                 } else {
                     let mut spec_m = vec![T::ZERO; max_rows * cols];
                     for (m, pair) in f_even[..mmax * fe_m_stride]
@@ -1217,34 +1234,34 @@ impl ReducedEngine {
                 if work_elems >= PAR_WORK_THRESHOLD {
                     if eff_t >= nthreads || eff_t >= 8 {
                         if let Some(ob_tile) = out_b_tile {
-                            out_a_tile
-                                .par_chunks_mut(self.npoints)
-                                .enumerate()
-                                .chain(
-                                    ob_tile
-                                        .par_chunks_mut(self.npoints)
-                                        .enumerate()
-                                        .map(|(tk, s)| (tile + tk, s)),
-                                )
-                                .try_for_each_init(init_syn_c2r, |st, (ek, field_out)| {
-                                    run_field_seq(ek, st, field_out)
-                                })?;
+                            let mut fields: Vec<&mut [T]> = out_a_tile
+                                .chunks_mut(self.npoints)
+                                .chain(ob_tile.chunks_mut(self.npoints))
+                                .collect();
+                            try_par_slice_mut_init(
+                                &mut fields,
+                                1,
+                                init_syn_c2r,
+                                |st, ek, field_out| run_field_seq(ek, st, field_out),
+                            )?;
                         } else {
-                            out_a_tile
-                                .par_chunks_mut(self.npoints)
-                                .enumerate()
-                                .try_for_each_init(init_syn_c2r, |st, (ek, field_out)| {
-                                    run_field_seq(ek, st, field_out)
-                                })?;
+                            try_par_chunks_mut_init(
+                                out_a_tile,
+                                self.npoints,
+                                init_syn_c2r,
+                                |st, ek, field_out| run_field_seq(ek, st, field_out),
+                            )?;
                         }
                     } else {
                         let run_one_par_rows =
                             |ek: usize, field_out: &mut [T]| -> Result<(), String> {
                                 let (mut pairs, eq_opt) =
                                     self.split_field_pairs(field_out, south_to_north);
-                                pairs.par_iter_mut().enumerate().try_for_each_init(
+                                try_par_slice_mut_init(
+                                    &mut pairs,
+                                    1,
                                     init_syn_c2r,
-                                    |st, (j, (dst_n, dst_s))| {
+                                    |st, j, (dst_n, dst_s)| {
                                         let (cpx_n, cpx_s, scratch) = st;
                                         synth_pair_row(ek, j, cpx_n, cpx_s, scratch, dst_n, dst_s)
                                     },
@@ -1284,10 +1301,11 @@ impl ReducedEngine {
             let nlat = self.nlat;
             let synth_one =
                 |spec: &ndarray::ArrayView2<'_, Complex<T>>, out: &mut [T]| -> Result<(), String> {
-                    out[..nt * self.npoints]
-                        .par_chunks_mut(self.npoints)
-                        .enumerate()
-                        .try_for_each(|(k, field_out)| {
+                    try_par_chunks_mut_init(
+                        &mut out[..nt * self.npoints],
+                        self.npoints,
+                        || (),
+                        |(), k, field_out| {
                             let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                             let mut scratch = vec![T::complex_zero(); max_c2r_scratch];
                             for j in 0..nlat {
@@ -1338,7 +1356,8 @@ impl ReducedEngine {
                                 )?;
                             }
                             Ok::<(), String>(())
-                        })
+                        },
+                    )
                 };
             synth_one(spec_a, out_a)?;
             if let (Some(sb), Some(ob)) = (spec_b, out_b.as_deref_mut()) {
@@ -1442,7 +1461,7 @@ impl ReducedEngine {
         let v_contig = vgrid.as_slice();
         let want_vrt = matches!(mode, VectorMode::VrtDiv | VectorMode::VrtOnly);
         let want_div = matches!(mode, VectorMode::VrtDiv | VectorMode::DivOnly);
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         if self.symmetric_pl {
             let col_mult = match mode {
@@ -1646,39 +1665,41 @@ impl ReducedEngine {
                 // Step 1: fold N/S u,v and run r2c
                 if work_elems >= PAR_WORK_THRESHOLD {
                     if tile >= nthreads || tile >= 8 {
-                        u_sum_ki[..tile * imid * mmax]
-                            .par_chunks_mut(imid * mmax)
-                            .zip(u_diff_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                            .zip(v_sum_ki[..tile * imid * mmax].par_chunks_mut(imid * mmax))
-                            .zip(v_diff_ki[..tile * imm1 * mmax].par_chunks_mut(imm1 * mmax))
-                            .enumerate()
-                            .try_for_each_init(
-                                init_vec_r2c,
-                                |st, (tk, (((us_k, ud_k), vs_k), vd_k))| {
-                                    let k = start + tk;
-                                    let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
-                                    for j in 0..pair_count {
-                                        fold_vec_pair(
-                                            k,
-                                            j,
-                                            r_us,
-                                            r_ud,
-                                            r_vs,
-                                            r_vd,
-                                            cpx_buf,
-                                            scratch,
-                                            &mut us_k[j * mmax..(j + 1) * mmax],
-                                            &mut ud_k[j * mmax..(j + 1) * mmax],
-                                            &mut vs_k[j * mmax..(j + 1) * mmax],
-                                            &mut vd_k[j * mmax..(j + 1) * mmax],
-                                        )?;
-                                    }
-                                    if is_odd_nlat {
-                                        fold_vec_eq(k, r_us, r_vs, cpx_buf, scratch, us_k, vs_k)?;
-                                    }
-                                    Ok::<(), String>(())
-                                },
-                            )?;
+                        try_par_zip4_chunks_mut_init(
+                            &mut u_sum_ki[..tile * imid * mmax],
+                            imid * mmax,
+                            &mut u_diff_ki[..tile * imm1 * mmax],
+                            imm1 * mmax,
+                            &mut v_sum_ki[..tile * imid * mmax],
+                            imid * mmax,
+                            &mut v_diff_ki[..tile * imm1 * mmax],
+                            imm1 * mmax,
+                            init_vec_r2c,
+                            |st, tk, us_k, ud_k, vs_k, vd_k| {
+                                let k = start + tk;
+                                let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
+                                for j in 0..pair_count {
+                                    fold_vec_pair(
+                                        k,
+                                        j,
+                                        r_us,
+                                        r_ud,
+                                        r_vs,
+                                        r_vd,
+                                        cpx_buf,
+                                        scratch,
+                                        &mut us_k[j * mmax..(j + 1) * mmax],
+                                        &mut ud_k[j * mmax..(j + 1) * mmax],
+                                        &mut vs_k[j * mmax..(j + 1) * mmax],
+                                        &mut vd_k[j * mmax..(j + 1) * mmax],
+                                    )?;
+                                }
+                                if is_odd_nlat {
+                                    fold_vec_eq(k, r_us, r_vs, cpx_buf, scratch, us_k, vs_k)?;
+                                }
+                                Ok(())
+                            },
+                        )?;
                     } else {
                         for tk in 0..tile {
                             let k = start + tk;
@@ -1686,22 +1707,24 @@ impl ReducedEngine {
                             let ud_k = &mut u_diff_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
                             let vs_k = &mut v_sum_ki[tk * imid * mmax..(tk + 1) * imid * mmax];
                             let vd_k = &mut v_diff_ki[tk * imm1 * mmax..(tk + 1) * imm1 * mmax];
-                            us_k[..pair_count * mmax]
-                                .par_chunks_mut(mmax)
-                                .zip(ud_k[..pair_count * mmax].par_chunks_mut(mmax))
-                                .zip(vs_k[..pair_count * mmax].par_chunks_mut(mmax))
-                                .zip(vd_k[..pair_count * mmax].par_chunks_mut(mmax))
-                                .enumerate()
-                                .try_for_each_init(
-                                    init_vec_r2c,
-                                    |st, (j, (((us_r, ud_r), vs_r), vd_r))| {
-                                        let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
-                                        fold_vec_pair(
-                                            k, j, r_us, r_ud, r_vs, r_vd, cpx_buf, scratch, us_r,
-                                            ud_r, vs_r, vd_r,
-                                        )
-                                    },
-                                )?;
+                            try_par_zip4_chunks_mut_init(
+                                &mut us_k[..pair_count * mmax],
+                                mmax,
+                                &mut ud_k[..pair_count * mmax],
+                                mmax,
+                                &mut vs_k[..pair_count * mmax],
+                                mmax,
+                                &mut vd_k[..pair_count * mmax],
+                                mmax,
+                                init_vec_r2c,
+                                |st, j, us_r, ud_r, vs_r, vd_r| {
+                                    let (r_us, r_ud, r_vs, r_vd, cpx_buf, scratch) = st;
+                                    fold_vec_pair(
+                                        k, j, r_us, r_ud, r_vs, r_vd, cpx_buf, scratch, us_r, ud_r,
+                                        vs_r, vd_r,
+                                    )
+                                },
+                            )?;
                             if is_odd_nlat {
                                 let (mut r_us, _, mut r_vs, _, mut cpx_buf, mut scratch) =
                                     init_vec_r2c();
@@ -1841,13 +1864,17 @@ impl ReducedEngine {
                     }
                 };
                 if par_m {
-                    rhs_pe[..mmax * imid_stride]
-                        .par_chunks_mut(8 * imid_stride)
-                        .zip(rhs_dpe[..mmax * imm1_stride].par_chunks_mut(8 * imm1_stride))
-                        .zip(rhs_po[..mmax * imm1_stride].par_chunks_mut(8 * imm1_stride))
-                        .zip(rhs_dpo[..mmax * imid_stride].par_chunks_mut(8 * imid_stride))
-                        .enumerate()
-                        .for_each(pack_vec_strip);
+                    par_zip4_chunks_mut(
+                        &mut rhs_pe[..mmax * imid_stride],
+                        8 * imid_stride,
+                        &mut rhs_dpe[..mmax * imm1_stride],
+                        8 * imm1_stride,
+                        &mut rhs_po[..mmax * imm1_stride],
+                        8 * imm1_stride,
+                        &mut rhs_dpo[..mmax * imid_stride],
+                        8 * imid_stride,
+                        |idx, a, b, c, d| pack_vec_strip((idx, (((a, b), c), d))),
+                    );
                 } else {
                     rhs_pe[..mmax * imid_stride]
                         .chunks_mut(8 * imid_stride)
@@ -1916,10 +1943,12 @@ impl ReducedEngine {
                         }
                     };
                     if par_m {
-                        tri_blocks
-                            .par_iter_mut()
-                            .with_max_len(1)
-                            .for_each_init(|| vec![T::ZERO; max_rows * cols], run_vec_m);
+                        par_slice_mut_init(
+                            &mut tri_blocks,
+                            1,
+                            || vec![T::ZERO; max_rows * cols],
+                            |tmp, _idx, blk| run_vec_m(tmp, blk),
+                        );
                     } else {
                         let mut tmp = vec![T::ZERO; max_rows * cols];
                         for blk in &mut tri_blocks {
@@ -1948,11 +1977,13 @@ impl ReducedEngine {
                                 }
                             };
                             if par_scatter {
-                                d_tile
-                                    .par_chunks_mut(nmdim)
-                                    .zip(v_tile.par_chunks_mut(nmdim))
-                                    .enumerate()
-                                    .for_each(scatter_both);
+                                par_zip2_chunks_mut(
+                                    d_tile,
+                                    nmdim,
+                                    v_tile,
+                                    nmdim,
+                                    |tk, d_row, v_row| scatter_both((tk, (d_row, v_row))),
+                                );
                             } else {
                                 d_tile
                                     .chunks_mut(nmdim)
@@ -1973,10 +2004,7 @@ impl ReducedEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    d_tile
-                                        .par_chunks_mut(nmdim)
-                                        .enumerate()
-                                        .for_each(scatter_one);
+                                    par_chunks_mut(d_tile, nmdim, |tk, row| scatter_one((tk, row)));
                                 } else {
                                     d_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                                 }
@@ -1994,10 +2022,7 @@ impl ReducedEngine {
                                     }
                                 };
                                 if par_scatter {
-                                    v_tile
-                                        .par_chunks_mut(nmdim)
-                                        .enumerate()
-                                        .for_each(scatter_one);
+                                    par_chunks_mut(v_tile, nmdim, |tk, row| scatter_one((tk, row)));
                                 } else {
                                     v_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                                 }
@@ -2275,7 +2300,7 @@ impl ReducedEngine {
             let row_plans = self.row_plans::<T>();
             let plans = &row_plans.plans;
             let max_c2r_scratch = row_plans.max_c2r_scratch;
-            let nthreads = rayon::current_num_threads().max(1);
+            let nthreads = active_threads();
             let invlap_deg: Vec<T> = build_invlap_factors(ntrunc, self.rsphere);
 
             let per_field_bytes =
@@ -2536,11 +2561,13 @@ impl ReducedEngine {
 
                 if work_elems >= PAR_WORK_THRESHOLD {
                     if tile >= nthreads || tile >= 8 {
-                        out_u_tile
-                            .par_chunks_mut(self.npoints)
-                            .zip(out_v_tile.par_chunks_mut(self.npoints))
-                            .enumerate()
-                            .try_for_each_init(init_uv_c2r, |st, (tk, (u_field, v_field))| {
+                        try_par_zip2_chunks_mut_init(
+                            out_u_tile,
+                            self.npoints,
+                            out_v_tile,
+                            self.npoints,
+                            init_uv_c2r,
+                            |st, tk, u_field, v_field| {
                                 let (u_n, v_n, u_s, v_s, scratch) = st;
                                 let (mut u_pairs, u_eq) =
                                     self.split_field_pairs(u_field, south_to_north);
@@ -2558,31 +2585,30 @@ impl ReducedEngine {
                                         synth_uv_eq(tk, u_n, v_n, scratch, dueq, dveq)?;
                                     }
                                 }
-                                Ok::<(), String>(())
-                            })?;
+                                Ok(())
+                            },
+                        )?;
                     } else {
                         for (tk, (u_field, v_field)) in out_u_tile
                             .chunks_mut(self.npoints)
                             .zip(out_v_tile.chunks_mut(self.npoints))
                             .enumerate()
                         {
-                            let (mut u_pairs, u_eq) =
-                                self.split_field_pairs(u_field, south_to_north);
-                            let (mut v_pairs, v_eq) =
-                                self.split_field_pairs(v_field, south_to_north);
-                            u_pairs
-                                .par_iter_mut()
-                                .zip(v_pairs.par_iter_mut())
-                                .enumerate()
-                                .try_for_each_init(
-                                    init_uv_c2r,
-                                    |st, (j, ((dun, dus), (dvn, dvs)))| {
-                                        let (u_n, v_n, u_s, v_s, scratch) = st;
-                                        synth_uv_pair(
-                                            tk, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
-                                        )
-                                    },
-                                )?;
+                            let (u_pairs, u_eq) = self.split_field_pairs(u_field, south_to_north);
+                            let (v_pairs, v_eq) = self.split_field_pairs(v_field, south_to_north);
+                            let mut uv_pairs: Vec<_> =
+                                u_pairs.into_iter().zip(v_pairs.into_iter()).collect();
+                            try_par_slice_mut_init(
+                                &mut uv_pairs,
+                                1,
+                                init_uv_c2r,
+                                |st, j, ((dun, dus), (dvn, dvs))| {
+                                    let (u_n, v_n, u_s, v_s, scratch) = st;
+                                    synth_uv_pair(
+                                        tk, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
+                                    )
+                                },
+                            )?;
                             if is_odd_nlat {
                                 if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
                                     let (mut u_n, mut v_n, _, _, mut scratch) = init_uv_c2r();
@@ -2675,14 +2701,18 @@ impl ReducedEngine {
         )?;
 
         if out_u.len() >= 131_072 {
-            out_u
-                .par_iter_mut()
-                .zip(v_psi.par_iter())
-                .for_each(|(u, &vp)| *u = *u - vp);
-            out_v
-                .par_iter_mut()
-                .zip(u_psi.par_iter())
-                .for_each(|(v, &up)| *v = *v + up);
+            par_chunks_mut(out_u, 4096, |chunk_idx, u_chunk| {
+                let start = chunk_idx * 4096;
+                for (u, &vp) in u_chunk.iter_mut().zip(&v_psi[start..]) {
+                    *u = *u - vp;
+                }
+            });
+            par_chunks_mut(out_v, 4096, |chunk_idx, v_chunk| {
+                let start = chunk_idx * 4096;
+                for (v, &up) in v_chunk.iter_mut().zip(&u_psi[start..]) {
+                    *v = *v + up;
+                }
+            });
         } else {
             for (u, &vp) in out_u.iter_mut().zip(v_psi.iter()) {
                 *u = *u - vp;
@@ -2836,16 +2866,18 @@ impl ReducedEngine {
         };
 
         if par_m {
-            sp_e[..mmax * imid_stride]
-                .par_chunks_mut(imid_stride)
-                .zip(sdp_o[..mmax * imid_stride].par_chunks_mut(imid_stride))
-                .zip(
-                    sp_o[..mmax * imm1_stride]
-                        .par_chunks_mut(imm1_stride)
-                        .zip(sdp_e[..mmax * imm1_stride].par_chunks_mut(imm1_stride)),
-                )
-                .enumerate()
-                .for_each_init(|| vec![T::ZERO; max_rows * cols], do_m);
+            par_zip4_chunks_mut_init(
+                &mut sp_e[..mmax * imid_stride],
+                imid_stride,
+                &mut sdp_o[..mmax * imid_stride],
+                imid_stride,
+                &mut sp_o[..mmax * imm1_stride],
+                imm1_stride,
+                &mut sdp_e[..mmax * imm1_stride],
+                imm1_stride,
+                || vec![T::ZERO; max_rows * cols],
+                |spec_m, m, a, b, c, d| do_m(spec_m, (m, ((a, b), (c, d)))),
+            );
         } else {
             let mut spec_m = vec![T::ZERO; max_rows * cols];
             for (m, pair) in sp_e[..mmax * imid_stride]
@@ -2922,7 +2954,7 @@ impl ReducedEngine {
         let row_plans = self.row_plans::<T>();
         let plans = &row_plans.plans;
         let max_c2r_scratch = row_plans.max_c2r_scratch;
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         if self.symmetric_pl {
             let per_field_bytes = reduced_vector_synthesis_per_field_bytes(
@@ -3178,50 +3210,51 @@ impl ReducedEngine {
                 if work_elems >= PAR_WORK_THRESHOLD {
                     if eff_t >= nthreads || eff_t >= 8 {
                         if let (Some(but), Some(bvt)) = (bu_tile, bv_tile) {
-                            au_tile
-                                .par_chunks_mut(self.npoints)
-                                .zip(av_tile.par_chunks_mut(self.npoints))
-                                .enumerate()
-                                .chain(
-                                    but.par_chunks_mut(self.npoints)
-                                        .zip(bvt.par_chunks_mut(self.npoints))
-                                        .enumerate()
-                                        .map(|(tk, uv)| (tile + tk, uv)),
-                                )
-                                .try_for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
-                                    run_field_seq(ek, st, u_f, v_f)
-                                })?;
+                            try_par_zip4_chunks_mut_init(
+                                au_tile,
+                                self.npoints,
+                                av_tile,
+                                self.npoints,
+                                but,
+                                self.npoints,
+                                bvt,
+                                self.npoints,
+                                init_grad_c2r,
+                                |st, tk, au_f, av_f, bu_f, bv_f| {
+                                    run_field_seq(tk, st, au_f, av_f)?;
+                                    run_field_seq(tile + tk, st, bu_f, bv_f)
+                                },
+                            )?;
                         } else {
-                            au_tile
-                                .par_chunks_mut(self.npoints)
-                                .zip(av_tile.par_chunks_mut(self.npoints))
-                                .enumerate()
-                                .try_for_each_init(init_grad_c2r, |st, (ek, (u_f, v_f))| {
-                                    run_field_seq(ek, st, u_f, v_f)
-                                })?;
+                            try_par_zip2_chunks_mut_init(
+                                au_tile,
+                                self.npoints,
+                                av_tile,
+                                self.npoints,
+                                init_grad_c2r,
+                                |st, ek, u_f, v_f| run_field_seq(ek, st, u_f, v_f),
+                            )?;
                         }
                     } else {
                         let run_one_par_rows = |ek: usize,
                                                 u_field: &mut [T],
                                                 v_field: &mut [T]|
                          -> Result<(), String> {
-                            let (mut u_pairs, u_eq) =
-                                self.split_field_pairs(u_field, south_to_north);
-                            let (mut v_pairs, v_eq) =
-                                self.split_field_pairs(v_field, south_to_north);
-                            u_pairs
-                                .par_iter_mut()
-                                .zip(v_pairs.par_iter_mut())
-                                .enumerate()
-                                .try_for_each_init(
-                                    init_grad_c2r,
-                                    |st, (j, ((dun, dus), (dvn, dvs)))| {
-                                        let (u_n, v_n, u_s, v_s, scratch) = st;
-                                        synth_grad_pair(
-                                            ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
-                                        )
-                                    },
-                                )?;
+                            let (u_pairs, u_eq) = self.split_field_pairs(u_field, south_to_north);
+                            let (v_pairs, v_eq) = self.split_field_pairs(v_field, south_to_north);
+                            let mut uv_pairs: Vec<_> =
+                                u_pairs.into_iter().zip(v_pairs.into_iter()).collect();
+                            try_par_slice_mut_init(
+                                &mut uv_pairs,
+                                1,
+                                init_grad_c2r,
+                                |st, j, ((dun, dus), (dvn, dvs))| {
+                                    let (u_n, v_n, u_s, v_s, scratch) = st;
+                                    synth_grad_pair(
+                                        ek, j, u_n, v_n, u_s, v_s, scratch, dun, dvn, dus, dvs,
+                                    )
+                                },
+                            )?;
                             if is_odd_nlat {
                                 if let (Some(dueq), Some(dveq)) = (u_eq, v_eq) {
                                     let (mut u_n, mut v_n, _, _, mut scratch) = init_grad_c2r();
@@ -3286,11 +3319,13 @@ impl ReducedEngine {
                            u_out: &mut [T],
                            v_out: &mut [T]|
              -> Result<(), String> {
-                u_out[..nt * self.npoints]
-                    .par_chunks_mut(self.npoints)
-                    .zip(v_out[..nt * self.npoints].par_chunks_mut(self.npoints))
-                    .enumerate()
-                    .try_for_each(|(k, (uo, vo))| {
+                try_par_zip2_chunks_mut_init(
+                    &mut u_out[..nt * self.npoints],
+                    self.npoints,
+                    &mut v_out[..nt * self.npoints],
+                    self.npoints,
+                    || (),
+                    |(), k, uo, vo| {
                         let mut u_c = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                         let mut v_c = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                         let mut scratch = vec![T::complex_zero(); max_c2r_scratch];
@@ -3392,7 +3427,8 @@ impl ReducedEngine {
                             )?;
                         }
                         Ok::<(), String>(())
-                    })
+                    },
+                )
             };
             run_one(spec_a, out_au, out_av)?;
             if let (Some(sb), Some(bu), Some(bv)) =

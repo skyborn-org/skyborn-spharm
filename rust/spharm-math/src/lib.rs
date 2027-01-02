@@ -29,6 +29,7 @@ pub mod gauss;
 pub mod geodesic;
 pub mod legendre;
 pub mod otf;
+pub mod parallel;
 pub mod reduced;
 pub mod regular_weights;
 pub mod tables;

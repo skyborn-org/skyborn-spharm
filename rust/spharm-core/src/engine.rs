@@ -49,7 +49,11 @@ use faer::mat::{MatMut, MatRef};
 use faer::{Accum, Par};
 use num_complex::Complex;
 use numpy::ndarray;
-use rayon::prelude::*;
+use spharm_math::parallel::{
+    active_threads, par_chunks_mut, par_zip2_chunks_mut, par_zip4_chunks_mut,
+    try_par_chunks_mut_init, try_par_slice_mut_init, try_par_zip2_chunks_mut_init,
+    try_par_zip4_chunks_mut_init,
+};
 
 use spharm_math::otf::{rows_even_for_m, rows_odd_for_m};
 use spharm_math::{GridType, ParityHarmonicTables, SpharmFloat};
@@ -413,7 +417,7 @@ pub(crate) fn fold_fft_scalar_tile<T: TypedTables>(
     let nfreq = nlon / 2 + 1;
     let is_odd_nlat = nlat % 2 == 1;
     let contiguous = grid.as_slice();
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = active_threads();
     let work_elems = tile * nlat * nlon;
 
     let fold_row_pair = |k: usize,
@@ -508,11 +512,13 @@ pub(crate) fn fold_fft_scalar_tile<T: TypedTables>(
 
     if work_elems >= PAR_WORK_THRESHOLD {
         if tile >= nthreads || tile >= 8 {
-            fft_even_ki[..tile * imid * w_m]
-                .par_chunks_mut(imid * w_m)
-                .zip(fft_odd_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
-                .enumerate()
-                .try_for_each_init(init_fft_scratch, |st, (tk, (fe_k, fo_k))| {
+            try_par_zip2_chunks_mut_init(
+                &mut fft_even_ki[..tile * imid * w_m],
+                imid * w_m,
+                &mut fft_odd_ki[..tile * imm1 * w_m],
+                imm1 * w_m,
+                init_fft_scratch,
+                |st, tk, fe_k, fo_k| {
                     let k = start + tk;
                     let (real_e, real_o, cpx_buf, scratch) = st;
                     for i in 0..imm1 {
@@ -530,21 +536,25 @@ pub(crate) fn fold_fft_scalar_tile<T: TypedTables>(
                     if is_odd_nlat {
                         fold_eq_row(k, real_e, cpx_buf, scratch, fe_k)?;
                     }
-                    Ok::<(), String>(())
-                })?;
+                    Ok(())
+                },
+            )?;
         } else {
             for tk in 0..tile {
                 let k = start + tk;
                 let fe_k = &mut fft_even_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
                 let fo_k = &mut fft_odd_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
-                fe_k[..imm1 * w_m]
-                    .par_chunks_mut(w_m)
-                    .zip(fo_k[..imm1 * w_m].par_chunks_mut(w_m))
-                    .enumerate()
-                    .try_for_each_init(init_fft_scratch, |st, (i, (fe_row, fo_row))| {
+                try_par_zip2_chunks_mut_init(
+                    &mut fe_k[..imm1 * w_m],
+                    w_m,
+                    &mut fo_k[..imm1 * w_m],
+                    w_m,
+                    init_fft_scratch,
+                    |st, i, fe_row, fo_row| {
                         let (real_e, real_o, cpx_buf, scratch) = st;
                         fold_row_pair(k, i, real_e, real_o, cpx_buf, scratch, fe_row, fo_row)
-                    })?;
+                    },
+                )?;
                 if is_odd_nlat {
                     let (mut real_e, _, mut cpx_buf, mut scratch) = init_fft_scratch();
                     fold_eq_row(k, &mut real_e, &mut cpx_buf, &mut scratch, fe_k)?;
@@ -610,7 +620,7 @@ pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
     let is_odd_nlat = nlat % 2 == 1;
     let u_contig = ugrid.as_slice();
     let v_contig = vgrid.as_slice();
-    let nthreads = rayon::current_num_threads().max(1);
+    let nthreads = active_threads();
     let work_elems = tile * nlat * nlon;
 
     let init_vec_fft = || {
@@ -725,13 +735,17 @@ pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
 
     if work_elems >= PAR_WORK_THRESHOLD {
         if tile >= nthreads || tile >= 8 {
-            ve_ki[..tile * imid * w_m]
-                .par_chunks_mut(imid * w_m)
-                .zip(vo_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
-                .zip(we_ki[..tile * imid * w_m].par_chunks_mut(imid * w_m))
-                .zip(wo_ki[..tile * imm1 * w_m].par_chunks_mut(imm1 * w_m))
-                .enumerate()
-                .try_for_each_init(init_vec_fft, |st, (tk, (((ve_k, vo_k), we_k), wo_k))| {
+            try_par_zip4_chunks_mut_init(
+                &mut ve_ki[..tile * imid * w_m],
+                imid * w_m,
+                &mut vo_ki[..tile * imm1 * w_m],
+                imm1 * w_m,
+                &mut we_ki[..tile * imid * w_m],
+                imid * w_m,
+                &mut wo_ki[..tile * imm1 * w_m],
+                imm1 * w_m,
+                init_vec_fft,
+                |st, tk, ve_k, vo_k, we_k, wo_k| {
                     let k = start + tk;
                     let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
                     for i in 0..imm1 {
@@ -753,8 +767,9 @@ pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
                     if is_odd_nlat {
                         fold_vec_eq(k, r_ve, r_we, cpx_buf, scratch, ve_k, we_k)?;
                     }
-                    Ok::<(), String>(())
-                })?;
+                    Ok(())
+                },
+            )?;
         } else {
             for tk in 0..tile {
                 let k = start + tk;
@@ -762,18 +777,23 @@ pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
                 let vo_k = &mut vo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
                 let we_k = &mut we_ki[tk * imid * w_m..(tk + 1) * imid * w_m];
                 let wo_k = &mut wo_ki[tk * imm1 * w_m..(tk + 1) * imm1 * w_m];
-                ve_k[..imm1 * w_m]
-                    .par_chunks_mut(w_m)
-                    .zip(vo_k[..imm1 * w_m].par_chunks_mut(w_m))
-                    .zip(we_k[..imm1 * w_m].par_chunks_mut(w_m))
-                    .zip(wo_k[..imm1 * w_m].par_chunks_mut(w_m))
-                    .enumerate()
-                    .try_for_each_init(init_vec_fft, |st, (i, (((ve_r, vo_r), we_r), wo_r))| {
+                try_par_zip4_chunks_mut_init(
+                    &mut ve_k[..imm1 * w_m],
+                    w_m,
+                    &mut vo_k[..imm1 * w_m],
+                    w_m,
+                    &mut we_k[..imm1 * w_m],
+                    w_m,
+                    &mut wo_k[..imm1 * w_m],
+                    w_m,
+                    init_vec_fft,
+                    |st, i, ve_r, vo_r, we_r, wo_r| {
                         let (r_ve, r_vo, r_we, r_wo, cpx_buf, scratch) = st;
                         fold_vec_pair(
                             k, i, r_ve, r_vo, r_we, r_wo, cpx_buf, scratch, ve_r, vo_r, we_r, wo_r,
                         )
-                    })?;
+                    },
+                )?;
                 if is_odd_nlat {
                     let (mut r_ve, _, mut r_we, _, mut cpx_buf, mut scratch) = init_vec_fft();
                     fold_vec_eq(
@@ -1271,11 +1291,13 @@ impl FullGridEngine {
                 }
             };
             if par_m {
-                f_even[..mmax * fe_m_stride]
-                    .par_chunks_mut(8 * fe_m_stride)
-                    .zip(f_odd[..mmax * fo_m_stride].par_chunks_mut(8 * fo_m_stride))
-                    .enumerate()
-                    .for_each(pack_strip);
+                par_zip2_chunks_mut(
+                    &mut f_even[..mmax * fe_m_stride],
+                    8 * fe_m_stride,
+                    &mut f_odd[..mmax * fo_m_stride],
+                    8 * fo_m_stride,
+                    |idx, fe_s, fo_s| pack_strip((idx, (fe_s, fo_s))),
+                );
             } else {
                 f_even[..mmax * fe_m_stride]
                     .chunks_mut(8 * fe_m_stride)
@@ -1370,10 +1392,7 @@ impl FullGridEngine {
             };
             let out_slice = &mut out_spec[start * nmdim..(start + tile) * nmdim];
             if tile >= 2 && tile * nmdim >= PAR_WORK_THRESHOLD {
-                out_slice
-                    .par_chunks_mut(nmdim)
-                    .enumerate()
-                    .for_each(scatter_field);
+                par_chunks_mut(out_slice, nmdim, |tk, row| scatter_field((tk, row)));
             } else {
                 out_slice
                     .chunks_mut(nmdim)
@@ -1492,7 +1511,7 @@ impl FullGridEngine {
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
         let scratch_len = c2r.get_scratch_len();
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         let max_cols = 2 * max_tile * nfields_per_k;
         let max_fe_stride = padded_stride(imid * max_cols);
@@ -1741,41 +1760,44 @@ impl FullGridEngine {
             if work_elems >= PAR_WORK_THRESHOLD {
                 if eff_t >= nthreads || eff_t >= 8 {
                     if let Some(ob_tile) = out_b_tile {
-                        out_a_tile
-                            .par_chunks_mut(plane)
-                            .enumerate()
-                            .chain(
-                                ob_tile
-                                    .par_chunks_mut(plane)
-                                    .enumerate()
-                                    .map(|(tk, s)| (tile + tk, s)),
-                            )
-                            .try_for_each_init(init_syn_scratch, |st, (ek, field_out)| {
-                                run_field_seq(ek, st, field_out)
-                            })?;
+                        let mut fields: Vec<&mut [T]> = out_a_tile
+                            .chunks_mut(plane)
+                            .chain(ob_tile.chunks_mut(plane))
+                            .collect();
+                        try_par_slice_mut_init(
+                            &mut fields,
+                            1,
+                            init_syn_scratch,
+                            |st, ek, field_out| run_field_seq(ek, st, field_out),
+                        )?;
                     } else {
-                        out_a_tile
-                            .par_chunks_mut(plane)
-                            .enumerate()
-                            .try_for_each_init(init_syn_scratch, |st, (ek, field_out)| {
-                                run_field_seq(ek, st, field_out)
-                            })?;
+                        try_par_chunks_mut_init(
+                            out_a_tile,
+                            plane,
+                            init_syn_scratch,
+                            |st, ek, field_out| run_field_seq(ek, st, field_out),
+                        )?;
                     }
                 } else {
                     let run_one_par_rows = |ek: usize, field_out: &mut [T]| -> Result<(), String> {
                         let (first_half, rest) = field_out.split_at_mut(imm1 * nlon);
                         let eq_off = if is_odd_nlat { nlon } else { 0 };
                         let (eq_slice, second_half) = rest.split_at_mut(eq_off);
-                        first_half
-                            .par_chunks_mut(nlon)
-                            .zip(second_half.par_chunks_mut(nlon).rev())
-                            .enumerate()
-                            .try_for_each_init(init_syn_scratch, |st, (i, (r1, r2))| {
+                        let mut row_pairs: Vec<(&mut [T], &mut [T])> = first_half
+                            .chunks_mut(nlon)
+                            .zip(second_half.chunks_mut(nlon).rev())
+                            .collect();
+                        try_par_slice_mut_init(
+                            &mut row_pairs,
+                            1,
+                            init_syn_scratch,
+                            |st, i, (r1, r2)| {
                                 let (cpx_e, cpx_o, real_e, real_o, scratch) = st;
                                 unfold_pair_rows(
                                     ek, i, cpx_e, cpx_o, real_e, real_o, scratch, r1, r2,
                                 )
-                            })?;
+                            },
+                        )?;
                         if is_odd_nlat {
                             let (mut cpx_e, _, mut real_e, _, mut scratch) = init_syn_scratch();
                             unfold_eq_row(ek, &mut cpx_e, &mut real_e, &mut scratch, eq_slice)?;
@@ -2072,13 +2094,17 @@ impl FullGridEngine {
                 }
             };
             if par_m {
-                rhs_zv_even[..mmax * imm1_stride]
-                    .par_chunks_mut(8 * imm1_stride)
-                    .zip(rhs_zw_even[..mmax * imid_stride].par_chunks_mut(8 * imid_stride))
-                    .zip(rhs_zv_odd[..mmax * imid_stride].par_chunks_mut(8 * imid_stride))
-                    .zip(rhs_zw_odd[..mmax * imm1_stride].par_chunks_mut(8 * imm1_stride))
-                    .enumerate()
-                    .for_each(pack_vec_strip);
+                par_zip4_chunks_mut(
+                    &mut rhs_zv_even[..mmax * imm1_stride],
+                    8 * imm1_stride,
+                    &mut rhs_zw_even[..mmax * imid_stride],
+                    8 * imid_stride,
+                    &mut rhs_zv_odd[..mmax * imid_stride],
+                    8 * imid_stride,
+                    &mut rhs_zw_odd[..mmax * imm1_stride],
+                    8 * imm1_stride,
+                    |idx, a, b, c, d| pack_vec_strip((idx, (((a, b), c), d))),
+                );
             } else {
                 rhs_zv_even[..mmax * imm1_stride]
                     .chunks_mut(8 * imm1_stride)
@@ -2255,11 +2281,15 @@ impl FullGridEngine {
                             }
                         };
                         if par_scatter {
-                            v_tile
-                                .par_chunks_mut(nmdim)
-                                .zip(d_tile.par_chunks_mut(nmdim))
-                                .enumerate()
-                                .for_each(scatter_both);
+                            par_zip2_chunks_mut(
+                                v_tile,
+                                nmdim,
+                                d_tile,
+                                nmdim,
+                                |tk, v_row, d_row| {
+                                    scatter_both((tk, (v_row, d_row)));
+                                },
+                            );
                         } else {
                             v_tile
                                 .chunks_mut(nmdim)
@@ -2279,10 +2309,7 @@ impl FullGridEngine {
                             }
                         };
                         if par_scatter {
-                            d_tile
-                                .par_chunks_mut(nmdim)
-                                .enumerate()
-                                .for_each(scatter_one);
+                            par_chunks_mut(d_tile, nmdim, |tk, row| scatter_one((tk, row)));
                         } else {
                             d_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                         }
@@ -2298,10 +2325,7 @@ impl FullGridEngine {
                             }
                         };
                         if par_scatter {
-                            v_tile
-                                .par_chunks_mut(nmdim)
-                                .enumerate()
-                                .for_each(scatter_one);
+                            par_chunks_mut(v_tile, nmdim, |tk, row| scatter_one((tk, row)));
                         } else {
                             v_tile.chunks_mut(nmdim).enumerate().for_each(scatter_one);
                         }
@@ -2495,7 +2519,7 @@ impl FullGridEngine {
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
         let scratch_len = c2r.get_scratch_len();
-        let nthreads = rayon::current_num_threads().max(1);
+        let nthreads = active_threads();
 
         let max_cols = col_mult * max_tile * nfields_per_k;
         let max_imid_stride = padded_stride(imid * max_cols);
@@ -3132,18 +3156,24 @@ impl FullGridEngine {
                     let (u_eq, u2) = u_rest.split_at_mut(eq_off);
                     let (v1, v_rest) = v_out.split_at_mut(imm1 * nlon);
                     let (v_eq, v2) = v_rest.split_at_mut(eq_off);
-                    u1.par_chunks_mut(nlon)
-                        .zip(u2.par_chunks_mut(nlon).rev())
-                        .zip(v1.par_chunks_mut(nlon).zip(v2.par_chunks_mut(nlon).rev()))
-                        .enumerate()
-                        .try_for_each_init(init_uv_c2r, |st, (i, ((ur1, ur2), (vr1, vr2)))| {
+                    let mut row_quads: Vec<((&mut [T], &mut [T]), (&mut [T], &mut [T]))> = u1
+                        .chunks_mut(nlon)
+                        .zip(u2.chunks_mut(nlon).rev())
+                        .zip(v1.chunks_mut(nlon).zip(v2.chunks_mut(nlon).rev()))
+                        .collect();
+                    try_par_slice_mut_init(
+                        &mut row_quads,
+                        1,
+                        init_uv_c2r,
+                        |st, i, ((ur1, ur2), (vr1, vr2))| {
                             let (cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo, scratch) =
                                 st;
                             unfold_uv_pair(
                                 ek, i, cpx_ve, cpx_vo, cpx_we, cpx_wo, r_ve, r_vo, r_we, r_wo,
                                 scratch, ur1, ur2, vr1, vr2,
                             )
-                        })?;
+                        },
+                    )?;
                     if is_odd_nlat {
                         let (mut cpx_ve, _, mut cpx_we, _, mut r_ve, _, mut r_we, _, mut scratch) =
                             init_uv_c2r();
@@ -3213,26 +3243,30 @@ impl FullGridEngine {
                     if let (Some(bu_t), Some(bv_t)) =
                         (bu_tile.as_deref_mut(), bv_tile.as_deref_mut())
                     {
-                        u_tile
-                            .par_chunks_mut(plane)
-                            .zip(v_tile.par_chunks_mut(plane))
-                            .zip(bu_t.par_chunks_mut(plane).zip(bv_t.par_chunks_mut(plane)))
-                            .enumerate()
-                            .try_for_each_init(
-                                init_uv_c2r,
-                                |st, (tk, ((au_out, av_out), (bu_out, bv_out)))| {
-                                    run_unfold_field_seq(tk, st, au_out, av_out)?;
-                                    run_unfold_field_seq(tile + tk, st, bu_out, bv_out)
-                                },
-                            )?;
+                        try_par_zip4_chunks_mut_init(
+                            u_tile,
+                            plane,
+                            v_tile,
+                            plane,
+                            bu_t,
+                            plane,
+                            bv_t,
+                            plane,
+                            init_uv_c2r,
+                            |st, tk, au_out, av_out, bu_out, bv_out| {
+                                run_unfold_field_seq(tk, st, au_out, av_out)?;
+                                run_unfold_field_seq(tile + tk, st, bu_out, bv_out)
+                            },
+                        )?;
                     } else {
-                        u_tile
-                            .par_chunks_mut(plane)
-                            .zip(v_tile.par_chunks_mut(plane))
-                            .enumerate()
-                            .try_for_each_init(init_uv_c2r, |st, (tk, (u_out, v_out))| {
-                                run_unfold_field_seq(tk, st, u_out, v_out)
-                            })?;
+                        try_par_zip2_chunks_mut_init(
+                            u_tile,
+                            plane,
+                            v_tile,
+                            plane,
+                            init_uv_c2r,
+                            |st, tk, u_out, v_out| run_unfold_field_seq(tk, st, u_out, v_out),
+                        )?;
                     }
                 } else {
                     for (tk, (u_out, v_out)) in u_tile

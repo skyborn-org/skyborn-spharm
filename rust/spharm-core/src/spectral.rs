@@ -8,7 +8,7 @@
 //!
 //! Derived from NCAR SPHEREPACK 3.2 (J. Adams and P. Swarztrauber), see LICENSE.spherepack.
 use num_complex::Complex;
-use rayon::prelude::*;
+use spharm_math::parallel::{par_chunks_mut, par_zip2_chunks_mut_ro};
 
 use crate::precision::ShtFloat;
 
@@ -246,7 +246,7 @@ pub fn apply_invlap_inplace<T: ShtFloat>(
             }
         }
     } else {
-        data.par_chunks_exact_mut(nmdim).for_each(|row| {
+        par_chunks_mut(data, nmdim, |_idx, row| {
             for (slot, &f) in row.iter_mut().zip(factors.iter()) {
                 let v = *slot;
                 *slot = Complex::new(v.re * f, v.im * f);
@@ -320,15 +320,13 @@ fn apply_factors_batch<T: ShtFloat>(
             }
         }
     } else {
-        dst.par_chunks_exact_mut(nmdim)
-            .zip(src.par_chunks_exact(nmdim))
-            .for_each(|(out_row, in_row)| {
-                for idx in 0..nmdim {
-                    let f = factors[idx];
-                    let v = in_row[idx];
-                    out_row[idx] = Complex::new(v.re * f, v.im * f);
-                }
-            });
+        par_zip2_chunks_mut_ro(dst, nmdim, src, nmdim, |_idx, out_row, in_row| {
+            for idx in 0..nmdim {
+                let f = factors[idx];
+                let v = in_row[idx];
+                out_row[idx] = Complex::new(v.re * f, v.im * f);
+            }
+        });
     }
 }
 
