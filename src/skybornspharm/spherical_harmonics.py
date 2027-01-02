@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import math
 import sys
+import warnings
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, cast
 
@@ -51,7 +52,6 @@ __all__ = [
     "Spharmt",
     "SpharmTransform",
     "SpherepackError",
-    "SpheremackError",
     "ValidationError",
     "regrid",
     "lap",
@@ -130,9 +130,6 @@ class SpherepackError(Exception):
     """Custom exception for SPHEREPACK / spherical harmonic backend errors."""
 
     pass
-
-
-SpheremackError = SpherepackError
 
 
 class ValidationError(ValueError):
@@ -611,13 +608,13 @@ def _prepare_paired_spectral_2d(
 def _call_backend(
     func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any
 ) -> Any:
-    """Invoke a Rust backend function, wrapping unexpected errors as SpheremackError."""
+    """Invoke a Rust backend function, wrapping unexpected errors as SpherepackError."""
     try:
         return func(*args, **kwargs)
-    except (SpheremackError, ValidationError):
+    except (SpherepackError, ValidationError):
         raise
     except Exception as exc:
-        raise SpheremackError(f"{operation_name} failed: {exc}") from exc
+        raise SpherepackError(f"{operation_name} failed: {exc}") from exc
 
 
 class Spharmt:
@@ -681,7 +678,7 @@ class Spharmt:
 
         Raises:
             ValidationError: If input parameters are invalid
-            SpheremackError: If Rust engine initialization fails
+            SpherepackError: If Rust engine initialization fails
         """
         self._validate_inputs(nlon, nlat, rsphere, gridtype, legfunc)
 
@@ -715,7 +712,10 @@ class Spharmt:
     ) -> None:
         """Validate all constructor parameters with descriptive error messages."""
         validators = [
-            (rsphere > 0.0, f"rsphere must be positive, got {rsphere}"),
+            (
+                math.isfinite(rsphere) and rsphere > 0.0,
+                f"rsphere must be positive and finite, got {rsphere}",
+            ),
             (nlon >= MIN_NLON, f"nlon must be >= {MIN_NLON}, got {nlon}"),
             (nlat >= MIN_NLAT, f"nlat must be >= {MIN_NLAT}, got {nlat}"),
             (
@@ -2076,7 +2076,7 @@ def gaussian_lats_wts(nlat: int) -> tuple[FloatArray, FloatArray]:
     try:
         lats, wts = _spharm_rs.gaussian_lats_wts(int(nlat))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute Gaussian latitudes: {exc}") from exc
+        raise SpherepackError(f"Failed to compute Gaussian latitudes: {exc}") from exc
     return np.asarray(lats, dtype=np.float64), np.asarray(wts, dtype=np.float64)
 
 
@@ -2106,7 +2106,7 @@ def getgeodesicpts(m: int) -> tuple[FloatArray, FloatArray]:
     try:
         lats, lons = _spharm_rs.ihgeod(int(m))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute geodesic points: {exc}") from exc
+        raise SpherepackError(f"Failed to compute geodesic points: {exc}") from exc
 
     return np.asarray(lats, dtype=np.float32), np.asarray(lons, dtype=np.float32)
 
@@ -2122,7 +2122,7 @@ def legendre(lat: float, ntrunc: int) -> FloatArray:
     try:
         return np.asarray(_spharm_rs.getlegfunc(float(lat), int(ntrunc)))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute Legendre functions: {exc}") from exc
+        raise SpherepackError(f"Failed to compute Legendre functions: {exc}") from exc
 
 
 def specintrp(
@@ -2155,4 +2155,16 @@ def specintrp(
             np.ascontiguousarray(leg_arr, dtype=leg_dtype),
         )
     except Exception as exc:
-        raise SpheremackError(f"Spectral interpolation failed: {exc}") from exc
+        raise SpherepackError(f"Spectral interpolation failed: {exc}") from exc
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SpheremackError":
+        warnings.warn(
+            "SpheremackError is deprecated and will be removed in a future release; "
+            "use SpherepackError instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return SpherepackError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

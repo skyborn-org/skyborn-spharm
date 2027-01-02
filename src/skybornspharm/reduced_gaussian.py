@@ -15,6 +15,7 @@ from .spherical_harmonics import (
     ComplexArray,
     FloatArray,
     MissingPolicy,
+    Spharmt,
     ValidationError,
     _apply_lap_operator_shared,
     _call_backend,
@@ -47,6 +48,7 @@ _private_vars = (
     "rsphere",
     "gridtype",
     "legfunc",
+    "max_ntrunc",
     "precision",
     "layout",
     "lat_order",
@@ -76,6 +78,7 @@ class ReducedGaussianSpharmt:
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         self.pl = self._validate_pl(pl)
         self.nlat = int(self.pl.size)
@@ -83,6 +86,7 @@ class ReducedGaussianSpharmt:
         self.rsphere = float(rsphere)
         self.gridtype = "reduced_gaussian"
         self.legfunc = self._validate_legfunc(legfunc)
+        self.max_ntrunc = Spharmt._validate_max_ntrunc(self.nlat, max_ntrunc)
         self.precision = self._validate_precision(precision)
         self.layout = _validate_layout(layout)
         self.lat_order, self.south_to_north = _resolve_lat_order(
@@ -91,8 +95,10 @@ class ReducedGaussianSpharmt:
         self.missing_policy = _validate_missing_policy(missing_policy)
         self.gridfill_kwargs = _validate_gridfill_kwargs(gridfill_kwargs)
 
-        if self.rsphere <= 0.0:
-            raise ValidationError(f"rsphere must be positive, got {rsphere}")
+        if not math.isfinite(self.rsphere) or self.rsphere <= 0.0:
+            raise ValidationError(
+                f"rsphere must be positive and finite, got {rsphere}"
+            )
 
         self._core = _call_backend(
             _spharm_rs.RustReducedSpharmCore,
@@ -142,22 +148,29 @@ class ReducedGaussianSpharmt:
         del self.__dict__[key]
 
     def __repr__(self) -> str:
+        if getattr(self, "max_ntrunc", self.nlat - 1) == self.nlat - 1:
+            return (
+                f"{type(self).__name__}(nlat={self.nlat:d}, "
+                f"npoints={self.npoints:d}, rsphere={self.rsphere:e}, "
+                f"precision='{self.precision}')"
+            )
         return (
             f"{type(self).__name__}(nlat={self.nlat:d}, "
             f"npoints={self.npoints:d}, rsphere={self.rsphere:e}, "
-            f"precision='{self.precision}')"
+            f"precision='{self.precision}', max_ntrunc={self.max_ntrunc:d})"
         )
 
     def close(self) -> None:
         """Compatibility no-op for callers that manage transform lifetimes."""
 
     def _validate_ntrunc(self, ntrunc: int | None) -> int:
+        max_allowed = getattr(self, "max_ntrunc", self.nlat - 1)
         if ntrunc is None:
-            return self.nlat - 1
+            return max_allowed
         ntrunc = int(ntrunc)
-        if ntrunc < 0 or ntrunc > self.nlat - 1:
+        if ntrunc < 0 or ntrunc > max_allowed:
             raise ValidationError(
-                f"ntrunc must be between 0 and {self.nlat - 1}, got {ntrunc}"
+                f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}"
             )
         return ntrunc
 
@@ -265,7 +278,7 @@ class ReducedGaussianSpharmt:
         return _prepare_spectral_2d(
             arr,
             self.layout,
-            self.nlat - 1,
+            getattr(self, "max_ntrunc", self.nlat - 1),
             self.precision,
             operation_name,
             target_dtype=target_dtype,
@@ -1360,7 +1373,7 @@ class ReducedGaussianSpharmt:
         spec_2d = _call_backend(
             self._core.grdtospec,
             grid_2d,
-            ntrunc=self.nlat - 1,
+            ntrunc=self.max_ntrunc,
             south_to_north=self.south_to_north,
             operation_name="reduced Gaussian specsmooth grdtospec",
         )
@@ -1393,6 +1406,7 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         super().__init__(
             pl=pl,
@@ -1404,4 +1418,5 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
             lat=lat,
             missing_policy=missing_policy,
             gridfill_kwargs=gridfill_kwargs,
+            max_ntrunc=max_ntrunc,
         )

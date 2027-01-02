@@ -151,7 +151,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert wheels, "No Linux wheels built"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:
@@ -233,7 +233,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert len(wheels) == 6, f"Expected 6 macOS wheels, got {len(wheels)}: {[w.name for w in wheels]}"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:
@@ -319,7 +319,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert len(wheels) == 6, f"Expected 6 Windows wheels, got {len(wheels)}: {[w.name for w in wheels]}"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:

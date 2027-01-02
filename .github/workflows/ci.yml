@@ -279,7 +279,7 @@ jobs:
           assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB limit: {size_mb:.2f} MiB"
 
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           with zipfile.ZipFile(whl) as zf:
