@@ -1176,7 +1176,6 @@ dependencies = [
  "num-complex",
  "numpy",
  "pyo3",
- "rayon",
  "realfft",
  "rustfft",
  "spharm-math",
@@ -1187,6 +1186,7 @@ name = "spharm-math"
 version = "0.2.3"
 dependencies = [
  "rayon",
+ "realfft",
 ]
 
 [[package]]

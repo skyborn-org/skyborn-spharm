@@ -38,11 +38,18 @@
 //!   `zfin1`/`zvin1`/`zwin1`.
 //! - Rows are stored `[n * imid + i]` (C order) rather than Fortran `z(imid, nlat, 3)`.
 
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+use realfft::num_complex::Complex;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+
 use crate::parallel::{par_chunks_mut, par_chunks_mut_init, par_map_vec, par_slice_mut};
 
 use crate::legendre::dnlfk;
 
 const REGULAR_STRIP_SIZE: usize = 16;
+const DIRECT_CONV_THRESHOLD: usize = 32;
 
 /// Fourier coefficients `cv[0..ncv]` of $\bar V_n^m(\theta)$ from those of $\bar P_n^m$.
 ///
@@ -183,6 +190,7 @@ fn dwbk(m: usize, n: usize, cw: &mut [f64], work: &mut [f64]) {
 /// The four `(n, m)` parity cases are commented inline.
 ///
 /// Fortran: sphcom.f / dnzfk
+#[cfg(test)]
 fn dnzfk(nlat: usize, m: usize, n: usize, cz: &mut [f64], work: &mut [f64]) {
     let lc = (nlat + 1) / 2;
     let sc1 = 2.0 / ((nlat - 1) as f64);
@@ -423,6 +431,7 @@ fn dnzft(nlat: usize, m: usize, n: usize, trig: &RegularLatTrig, cz: &[f64]) -> 
 /// Difference from Fortran: for `n == 0` Fortran returns without touching `czv`; here `czv[..lc]`
 /// is explicitly zeroed.
 /// Compute Clenshaw-Curtis vector V analysis coefficients `czv[0..lc]` matching SPHEREPACK `dzvk`.
+#[cfg(test)]
 fn dzvk(nlat: usize, m: usize, n: usize, czv: &mut [f64], cv: &mut [f64], work: &mut [f64]) {
     let lc = (nlat + 1) / 2;
     if n == 0 {
@@ -629,6 +638,7 @@ fn dzvt(nlat: usize, m: usize, n: usize, trig: &RegularLatTrig, czv: &[f64]) -> 
 /// Difference from Fortran: Fortran returns early only for `n <= 0`; here `czw[..lc]` is zeroed
 /// and returned for both `n == 0` and `m == 0`.
 /// Compute Clenshaw-Curtis vector W analysis coefficients `czw[0..lc]` matching SPHEREPACK `dzwk`.
+#[cfg(test)]
 fn dzwk(nlat: usize, m: usize, n: usize, czw: &mut [f64], cw: &mut [f64], work: &mut [f64]) {
     let lc = (nlat + 1) / 2;
     if n == 0 || m == 0 {
@@ -1352,11 +1362,483 @@ fn build_strip_ranges(imid: usize) -> Vec<(usize, usize)> {
     ranges
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeriesKind {
+    EvenCos,
+    EvenSin,
+    OddCos,
+    OddSin,
+}
+
+struct ConvFftPlan {
+    len: usize,
+    r2c: Arc<dyn RealToComplex<f64>>,
+    c2r: Arc<dyn ComplexToReal<f64>>,
+    h_hat_re: Vec<f64>,
+}
+
+struct RegularSeedPlan {
+    nlat: usize,
+    lc: usize,
+    sc1: f64,
+    work_len: usize,
+    g: Vec<f64>,
+    conv_fft: Option<ConvFftPlan>,
+    synth_c2r: Option<Arc<dyn ComplexToReal<f64>>>,
+    lat_trig: Vec<RegularLatTrig>,
+}
+
+struct SeedScratch {
+    cz: Vec<f64>,
+    cvw: Vec<f64>,
+    work: Vec<f64>,
+    conv_real: Vec<f64>,
+    conv_spec: Vec<Complex<f64>>,
+    conv_r2c_scratch: Vec<Complex<f64>>,
+    conv_c2r_scratch: Vec<Complex<f64>>,
+    synth_spec: Vec<Complex<f64>>,
+    synth_real: Vec<f64>,
+    synth_scratch: Vec<Complex<f64>>,
+}
+
+fn is_equispaced_regular_colats(nlat: usize, colats_nh: &[f64]) -> bool {
+    if nlat < 2 || colats_nh.len() > nlat {
+        return false;
+    }
+    let dt = PI / ((nlat - 1) as f64);
+    colats_nh
+        .iter()
+        .enumerate()
+        .all(|(i, &th)| (th - (i as f64) * dt).abs() <= 1e-12)
+}
+
+impl RegularSeedPlan {
+    fn new(nlat: usize, max_n: usize, colats_nh: &[f64]) -> Self {
+        let lc = (nlat + 1) / 2;
+        let sc1 = 2.0 / ((nlat - 1) as f64);
+        let work_len = max_n.max(nlat) / 2 + 2;
+        let max_lag = lc + max_n / 2;
+
+        let mut g = Vec::with_capacity(max_lag + 1);
+        for q in 0..=max_lag {
+            let two_q = (2 * q) as f64;
+            g.push(1.0 / (1.0 - two_q * two_q));
+        }
+
+        let mut planner = RealFftPlanner::<f64>::new();
+        let conv_fft = if max_n / 2 + 1 > DIRECT_CONV_THRESHOLD {
+            let len = (2 * max_lag).next_power_of_two().max(4);
+            let r2c = planner.plan_fft_forward(len);
+            let c2r = planner.plan_fft_inverse(len);
+            let mut h = vec![0.0_f64; len];
+            h[0] = g[0];
+            for q in 1..=max_lag {
+                h[q] = g[q];
+                h[len - q] = g[q];
+            }
+            let mut h_spec = r2c.make_output_vec();
+            let mut h_scratch = r2c.make_scratch_vec();
+            if r2c
+                .process_with_scratch(&mut h, &mut h_spec, &mut h_scratch)
+                .is_ok()
+            {
+                let scale = sc1 / (len as f64);
+                let h_hat_re = h_spec.iter().map(|c| c.re * scale).collect();
+                Some(ConvFftPlan {
+                    len,
+                    r2c,
+                    c2r,
+                    h_hat_re,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (synth_c2r, lat_trig) = if is_equispaced_regular_colats(nlat, colats_nh) {
+            let synth_len = 2 * (nlat - 1);
+            (Some(planner.plan_fft_inverse(synth_len)), Vec::new())
+        } else {
+            (None, build_regular_lat_trig(nlat, colats_nh))
+        };
+
+        Self {
+            nlat,
+            lc,
+            sc1,
+            work_len,
+            g,
+            conv_fft,
+            synth_c2r,
+            lat_trig,
+        }
+    }
+
+    fn make_scratch(&self, need_cvw: bool) -> SeedScratch {
+        let (conv_real, conv_spec, conv_r2c_scratch, conv_c2r_scratch) =
+            if let Some(conv) = &self.conv_fft {
+                (
+                    vec![0.0_f64; conv.len],
+                    conv.r2c.make_output_vec(),
+                    conv.r2c.make_scratch_vec(),
+                    conv.c2r.make_scratch_vec(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+        let (synth_spec, synth_real, synth_scratch) = if let Some(c2r) = &self.synth_c2r {
+            (
+                c2r.make_input_vec(),
+                c2r.make_output_vec(),
+                c2r.make_scratch_vec(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        SeedScratch {
+            cz: vec![0.0_f64; self.lc],
+            cvw: if need_cvw {
+                vec![0.0_f64; self.work_len]
+            } else {
+                Vec::new()
+            },
+            work: vec![0.0_f64; self.work_len],
+            conv_real,
+            conv_spec,
+            conv_r2c_scratch,
+            conv_c2r_scratch,
+            synth_spec,
+            synth_real,
+            synth_scratch,
+        }
+    }
+
+    fn compute_coeffs_direct(
+        &self,
+        series: SeriesKind,
+        has_k0: bool,
+        coeffs: &[f64],
+        cz: &mut [f64],
+    ) {
+        let lc = self.lc;
+        let sc1 = self.sc1;
+        let g = &self.g;
+        if coeffs.is_empty() {
+            cz[..lc].fill(0.0);
+            return;
+        }
+        match series {
+            SeriesKind::EvenCos => {
+                if has_k0 {
+                    let c0 = coeffs[0];
+                    let rest = &coeffs[1..];
+                    for idx in 0..lc {
+                        let mut sum = c0 * g[idx];
+                        for (k_off, &c) in rest.iter().enumerate() {
+                            let k = k_off + 1;
+                            sum += c * (g[idx.abs_diff(k)] + g[idx + k]);
+                        }
+                        cz[idx] = sc1 * sum;
+                    }
+                } else {
+                    for idx in 0..lc {
+                        let mut sum = 0.0_f64;
+                        for (k_off, &c) in coeffs.iter().enumerate() {
+                            let k = k_off + 1;
+                            sum += c * (g[idx.abs_diff(k)] + g[idx + k]);
+                        }
+                        cz[idx] = sc1 * sum;
+                    }
+                }
+            }
+            SeriesKind::EvenSin => {
+                for idx in 0..lc {
+                    let mut sum = 0.0_f64;
+                    for (k_off, &c) in coeffs.iter().enumerate() {
+                        let k = k_off + 1;
+                        sum += c * (g[idx.abs_diff(k)] - g[idx + k]);
+                    }
+                    cz[idx] = sc1 * sum;
+                }
+            }
+            SeriesKind::OddCos => {
+                for idx in 0..lc {
+                    let mut sum = 0.0_f64;
+                    for (j, &c) in coeffs.iter().enumerate() {
+                        sum += c * (g[idx.abs_diff(j)] + g[idx + j + 1]);
+                    }
+                    cz[idx] = sc1 * sum;
+                }
+            }
+            SeriesKind::OddSin => {
+                cz[0] = 0.0;
+                for r in 0..lc.saturating_sub(1) {
+                    let mut sum = 0.0_f64;
+                    for (j, &c) in coeffs.iter().enumerate() {
+                        sum += c * (g[r.abs_diff(j)] - g[r + j + 1]);
+                    }
+                    cz[r + 1] = sc1 * sum;
+                }
+            }
+        }
+    }
+
+    fn compute_coeffs_from_slice(
+        &self,
+        series: SeriesKind,
+        has_k0: bool,
+        coeffs: &[f64],
+        cz: &mut [f64],
+        conv_real: &mut [f64],
+        conv_spec: &mut [Complex<f64>],
+        conv_r2c_scratch: &mut [Complex<f64>],
+        conv_c2r_scratch: &mut [Complex<f64>],
+    ) {
+        if coeffs.len() <= DIRECT_CONV_THRESHOLD {
+            self.compute_coeffs_direct(series, has_k0, coeffs, cz);
+            return;
+        }
+        let Some(conv) = &self.conv_fft else {
+            self.compute_coeffs_direct(series, has_k0, coeffs, cz);
+            return;
+        };
+
+        let len = conv.len;
+        conv_real.fill(0.0);
+        match series {
+            SeriesKind::EvenCos => {
+                if has_k0 {
+                    conv_real[0] = coeffs[0];
+                    for (k_off, &c) in coeffs[1..].iter().enumerate() {
+                        let k = k_off + 1;
+                        conv_real[k] = c;
+                        conv_real[len - k] = c;
+                    }
+                } else {
+                    for (k_off, &c) in coeffs.iter().enumerate() {
+                        let k = k_off + 1;
+                        conv_real[k] = c;
+                        conv_real[len - k] = c;
+                    }
+                }
+            }
+            SeriesKind::EvenSin => {
+                for (k_off, &c) in coeffs.iter().enumerate() {
+                    let k = k_off + 1;
+                    conv_real[k] = c;
+                    conv_real[len - k] = -c;
+                }
+            }
+            SeriesKind::OddCos => {
+                for (j, &c) in coeffs.iter().enumerate() {
+                    conv_real[j] = c;
+                    conv_real[len - (j + 1)] = c;
+                }
+            }
+            SeriesKind::OddSin => {
+                for (j, &c) in coeffs.iter().enumerate() {
+                    conv_real[j] = c;
+                    conv_real[len - (j + 1)] = -c;
+                }
+            }
+        }
+
+        if conv
+            .r2c
+            .process_with_scratch(conv_real, conv_spec, conv_r2c_scratch)
+            .is_err()
+        {
+            self.compute_coeffs_direct(series, has_k0, coeffs, cz);
+            return;
+        }
+        for (s, &hr) in conv_spec.iter_mut().zip(conv.h_hat_re.iter()) {
+            s.re *= hr;
+            s.im *= hr;
+        }
+        conv_spec[0].im = 0.0;
+        conv_spec[len / 2].im = 0.0;
+        if conv
+            .c2r
+            .process_with_scratch(conv_spec, conv_real, conv_c2r_scratch)
+            .is_err()
+        {
+            self.compute_coeffs_direct(series, has_k0, coeffs, cz);
+            return;
+        }
+
+        match series {
+            SeriesKind::OddSin => {
+                cz[0] = 0.0;
+                let lq = self.lc.saturating_sub(1);
+                cz[1..1 + lq].copy_from_slice(&conv_real[..lq]);
+            }
+            SeriesKind::EvenCos | SeriesKind::EvenSin | SeriesKind::OddCos => {
+                cz[..self.lc].copy_from_slice(&conv_real[..self.lc]);
+            }
+        }
+    }
+
+    fn synthesize_row(
+        &self,
+        kind: RegularKind,
+        series: SeriesKind,
+        m: usize,
+        n: usize,
+        scratch: &mut SeedScratch,
+        dst: &mut [f64],
+    ) {
+        if let Some(c2r) = &self.synth_c2r {
+            scratch.synth_spec.fill(Complex::new(0.0, 0.0));
+            match series {
+                SeriesKind::EvenCos => {
+                    for j in 0..self.lc {
+                        scratch.synth_spec[2 * j] = Complex::new(0.5 * scratch.cz[j], 0.0);
+                    }
+                }
+                SeriesKind::EvenSin => {
+                    let k_max = (self.nlat - 2) / 2;
+                    for k in 1..=k_max {
+                        scratch.synth_spec[2 * k] = Complex::new(0.0, -0.5 * scratch.cz[k]);
+                    }
+                }
+                SeriesKind::OddCos => {
+                    for j in 0..(self.nlat / 2) {
+                        scratch.synth_spec[2 * j + 1] = Complex::new(0.5 * scratch.cz[j], 0.0);
+                    }
+                }
+                SeriesKind::OddSin => {
+                    for j in 0..((self.nlat - 1) / 2) {
+                        scratch.synth_spec[2 * j + 1] = Complex::new(0.0, -0.5 * scratch.cz[j + 1]);
+                    }
+                }
+            }
+            if c2r
+                .process_with_scratch(
+                    &mut scratch.synth_spec,
+                    &mut scratch.synth_real,
+                    &mut scratch.synth_scratch,
+                )
+                .is_ok()
+            {
+                dst.copy_from_slice(&scratch.synth_real[..dst.len()]);
+                dst[0] *= 0.5;
+                return;
+            }
+        }
+
+        match kind {
+            RegularKind::ScalarZ => {
+                for (i, trig) in self.lat_trig.iter().enumerate() {
+                    dst[i] = dnzft(self.nlat, m, n, trig, &scratch.cz);
+                }
+            }
+            RegularKind::VectorZv => {
+                for (i, trig) in self.lat_trig.iter().enumerate() {
+                    dst[i] = dzvt(self.nlat, m, n, trig, &scratch.cz);
+                }
+            }
+            RegularKind::VectorZw => {
+                for (i, trig) in self.lat_trig.iter().enumerate() {
+                    dst[i] = dzwt(self.nlat, m, n, trig, &scratch.cz);
+                }
+            }
+        }
+        dst[0] *= 0.5;
+    }
+
+    fn eval_scalar_seed(&self, m: usize, n: usize, scratch: &mut SeedScratch, dst: &mut [f64]) {
+        dnlfk(m as isize, n, &mut scratch.work);
+        let (series, has_k0, len) = if n % 2 == 0 {
+            if m % 2 == 0 {
+                (SeriesKind::EvenCos, true, n / 2 + 1)
+            } else {
+                (SeriesKind::EvenSin, false, n / 2)
+            }
+        } else if m % 2 == 0 {
+            (SeriesKind::OddCos, false, (n + 1) / 2)
+        } else {
+            (SeriesKind::OddSin, false, (n + 1) / 2)
+        };
+        self.compute_coeffs_from_slice(
+            series,
+            has_k0,
+            &scratch.work[..len],
+            &mut scratch.cz,
+            &mut scratch.conv_real,
+            &mut scratch.conv_spec,
+            &mut scratch.conv_r2c_scratch,
+            &mut scratch.conv_c2r_scratch,
+        );
+        self.synthesize_row(RegularKind::ScalarZ, series, m, n, scratch, dst);
+    }
+
+    fn eval_vector_v_seed(&self, m: usize, n: usize, scratch: &mut SeedScratch, dst: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        dvbk(m, n, &mut scratch.cvw, &mut scratch.work);
+        let (series, len) = if n % 2 == 0 {
+            if m % 2 == 0 {
+                (SeriesKind::EvenSin, n / 2)
+            } else {
+                (SeriesKind::EvenCos, n / 2)
+            }
+        } else if m % 2 == 0 {
+            (SeriesKind::OddSin, (n + 1) / 2)
+        } else {
+            (SeriesKind::OddCos, (n + 1) / 2)
+        };
+        self.compute_coeffs_from_slice(
+            series,
+            false,
+            &scratch.cvw[..len],
+            &mut scratch.cz,
+            &mut scratch.conv_real,
+            &mut scratch.conv_spec,
+            &mut scratch.conv_r2c_scratch,
+            &mut scratch.conv_c2r_scratch,
+        );
+        self.synthesize_row(RegularKind::VectorZv, series, m, n, scratch, dst);
+    }
+
+    fn eval_vector_w_seed(&self, m: usize, n: usize, scratch: &mut SeedScratch, dst: &mut [f64]) {
+        if n == 0 || m == 0 {
+            return;
+        }
+        dwbk(m, n, &mut scratch.cvw, &mut scratch.work);
+        let (series, has_k0, len) = if n % 2 == 0 {
+            if m % 2 == 0 {
+                (SeriesKind::OddSin, false, n / 2)
+            } else {
+                (SeriesKind::OddCos, false, n / 2)
+            }
+        } else if m % 2 == 0 {
+            (SeriesKind::EvenSin, false, (n - 1) / 2)
+        } else {
+            (SeriesKind::EvenCos, true, (n + 1) / 2)
+        };
+        self.compute_coeffs_from_slice(
+            series,
+            has_k0,
+            &scratch.cvw[..len],
+            &mut scratch.cz,
+            &mut scratch.conv_real,
+            &mut scratch.conv_spec,
+            &mut scratch.conv_r2c_scratch,
+            &mut scratch.conv_c2r_scratch,
+        );
+        self.synthesize_row(RegularKind::VectorZw, series, m, n, scratch, dst);
+    }
+}
+
 /// Compute scalar Clenshaw-Curtis quadrature basis $Z_n^m(\theta_i)$ in `f64` up to degree `max_n`,
 /// emitting Rayon-computed windows `m_start..m_end` via `on_window(m_start, m_end, n_stride, buf)`.
 ///
 /// The slice `buf` has layout `((m - m_start) * n_stride + n) * imid + i` with `n_stride = max_n + 1`
-/// and `imid = colats_nh.len()`. Seeds `m = 0, 1` are evaluated in parallel via `dnzfk`/`dnzft`,
+/// and `imid = colats_nh.len()`. Seeds `m = 0, 1` are evaluated in parallel via FFT Clenshaw-Curtis
+/// convolution and equispaced inverse FFT synthesis (with exact fallback for non-equispaced colatitudes),
 /// and `m >= 2` advance in parallel over L2-resident latitude strips.
 pub fn stream_regular_scalar_z_windowed<F>(
     nlat: usize,
@@ -1374,7 +1856,7 @@ pub fn stream_regular_scalar_z_windowed<F>(
         return;
     }
 
-    let lat_trig = build_regular_lat_trig(nlat, colats_nh);
+    let seed_plan = RegularSeedPlan::new(nlat, max_n, colats_nh);
     let n_stride = max_n + 1;
     let m_01 = m_cap.min(2);
     let mut seed_buf = vec![0.0_f64; m_01 * n_stride * imid];
@@ -1382,18 +1864,14 @@ pub fn stream_regular_scalar_z_windowed<F>(
     par_chunks_mut_init(
         &mut seed_buf,
         imid,
-        || (vec![0.0_f64; imid + 1], vec![0.0_f64; nlat / 2 + 2]),
-        |(cz, work), idx, dst| {
+        || seed_plan.make_scratch(false),
+        |scratch, idx, dst| {
             let m = idx / n_stride;
             let n = idx % n_stride;
             if n < m {
                 return;
             }
-            dnzfk(nlat, m, n, cz, work);
-            for (i, trig) in lat_trig.iter().enumerate() {
-                dst[i] = dnzft(nlat, m, n, trig, cz);
-            }
-            dst[0] *= 0.5;
+            seed_plan.eval_scalar_seed(m, n, scratch, dst);
         },
     );
 
@@ -1455,7 +1933,7 @@ pub fn stream_regular_vector_zw_windowed<FV, FW>(
         return;
     }
 
-    let lat_trig = build_regular_lat_trig(nlat, colats_nh);
+    let seed_plan = RegularSeedPlan::new(nlat, max_n, colats_nh);
     let n_stride = max_n + 1;
     let win_m = window_m.max(2) + (window_m.max(2) % 2);
     let strip_ranges = build_strip_ranges(imid);
@@ -1466,24 +1944,14 @@ pub fn stream_regular_vector_zw_windowed<FV, FW>(
     par_chunks_mut_init(
         &mut seed_v_buf,
         imid,
-        || {
-            (
-                vec![0.0_f64; imid + 1],
-                vec![0.0_f64; nlat / 2 + 2],
-                vec![0.0_f64; nlat / 2 + 2],
-            )
-        },
-        |(cz, cv, work), idx, dst| {
+        || seed_plan.make_scratch(true),
+        |scratch, idx, dst| {
             let m = idx / n_stride;
             let n = idx % n_stride;
-            if n < m {
+            if n < m || n == 0 {
                 return;
             }
-            dzvk(nlat, m, n, cz, cv, work);
-            for (i, trig) in lat_trig.iter().enumerate() {
-                dst[i] = dzvt(nlat, m, n, trig, cz);
-            }
-            dst[0] *= 0.5;
+            seed_plan.eval_vector_v_seed(m, n, scratch, dst);
         },
     );
     on_v_window(0, m_01, n_stride, &seed_v_buf);
@@ -1532,24 +2000,14 @@ pub fn stream_regular_vector_zw_windowed<FV, FW>(
     par_chunks_mut_init(
         &mut seed_w_buf,
         imid,
-        || {
-            (
-                vec![0.0_f64; imid + 1],
-                vec![0.0_f64; nlat / 2 + 2],
-                vec![0.0_f64; nlat / 2 + 2],
-            )
-        },
-        |(cz, cw, work), idx, dst| {
+        || seed_plan.make_scratch(true),
+        |scratch, idx, dst| {
             let m = idx / n_stride;
             let n = idx % n_stride;
             if m == 0 || n < m {
                 return;
             }
-            dzwk(nlat, m, n, cz, cw, work);
-            for (i, trig) in lat_trig.iter().enumerate() {
-                dst[i] = dzwt(nlat, m, n, trig, cz);
-            }
-            dst[0] *= 0.5;
+            seed_plan.eval_vector_w_seed(m, n, scratch, dst);
         },
     );
     on_w_window(0, m_012, n_stride, &seed_w_buf);

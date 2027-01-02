@@ -9,6 +9,7 @@ description = "Pure-Rust SPHEREPACK-compatible mathematical kernels (Gaussian qu
 
 [dependencies]
 rayon = "1.12"
+realfft = "3.5"
 
 [lints]
 workspace = true
