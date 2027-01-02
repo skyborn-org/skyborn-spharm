@@ -1835,12 +1835,10 @@ impl RustReducedSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<Py<PyAny>> {
-        let mut out = vec![T::ZERO; nt * self.engine.npoints];
-        maybe_detach(
-            py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
-            || self.engine.spectogrd(&vc, &mut out, ntrunc, south_to_north),
-        )
+        let mut out = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine.spectogrd(&vc, &mut out, ntrunc, south_to_north)
+        })
         .map_err(to_py_err)?;
         to_py_grid2(py, nt, self.engine.npoints, out)
     }
@@ -1854,16 +1852,12 @@ impl RustReducedSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let mut out_a = vec![T::ZERO; nt * self.engine.npoints];
-        let mut out_b = vec![T::ZERO; nt * self.engine.npoints];
-        maybe_detach(
-            py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
-            || {
-                self.engine
-                    .spectogrd_pair(&va, &vb, &mut out_a, &mut out_b, ntrunc, south_to_north)
-            },
-        )
+        let mut out_a = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        let mut out_b = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        maybe_detach(py, out_a.len() >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine
+                .spectogrd_pair(&va, &vb, &mut out_a, &mut out_b, ntrunc, south_to_north)
+        })
         .map_err(to_py_err)?;
         Ok((
             to_py_grid2(py, nt, self.engine.npoints, out_a)?,
@@ -1880,16 +1874,12 @@ impl RustReducedSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let mut out_u = vec![T::ZERO; nt * self.engine.npoints];
-        let mut out_v = vec![T::ZERO; nt * self.engine.npoints];
-        maybe_detach(
-            py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
-            || {
-                self.engine
-                    .getuv(&vv, &dv, &mut out_u, &mut out_v, ntrunc, south_to_north)
-            },
-        )
+        let mut out_u = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        let mut out_v = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine
+                .getuv(&vv, &dv, &mut out_u, &mut out_v, ntrunc, south_to_north)
+        })
         .map_err(to_py_err)?;
         Ok((
             to_py_grid2(py, nt, self.engine.npoints, out_u)?,
@@ -1905,16 +1895,12 @@ impl RustReducedSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let mut out_u = vec![T::ZERO; nt * self.engine.npoints];
-        let mut out_v = vec![T::ZERO; nt * self.engine.npoints];
-        maybe_detach(
-            py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
-            || {
-                self.engine
-                    .getgrad(&vc, &mut out_u, &mut out_v, ntrunc, south_to_north)
-            },
-        )
+        let mut out_u = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        let mut out_v = try_alloc_grid_buf::<T>(nt, 1, self.engine.npoints)?;
+        maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine
+                .getgrad(&vc, &mut out_u, &mut out_v, ntrunc, south_to_north)
+        })
         .map_err(to_py_err)?;
         Ok((
             to_py_grid2(py, nt, self.engine.npoints, out_u)?,
@@ -1931,26 +1917,20 @@ impl RustReducedSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
-        let mut au = vec![T::ZERO; nt * self.engine.npoints];
-        let mut av = vec![T::ZERO; nt * self.engine.npoints];
-        let mut bu = vec![T::ZERO; nt * self.engine.npoints];
-        let mut bv = vec![T::ZERO; nt * self.engine.npoints];
-        maybe_detach(
-            py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
-            || {
-                self.engine.getgrad_pair(
-                    &va,
-                    &vb,
-                    &mut au,
-                    &mut av,
-                    &mut bu,
-                    &mut bv,
-                    ntrunc,
-                    south_to_north,
-                )
-            },
-        )
+        let (mut au, mut av, mut bu, mut bv) =
+            try_alloc_grid_buf_4::<T>(nt, 1, self.engine.npoints)?;
+        maybe_detach(py, au.len() >= engine::PAR_WORK_THRESHOLD, || {
+            self.engine.getgrad_pair(
+                &va,
+                &vb,
+                &mut au,
+                &mut av,
+                &mut bu,
+                &mut bv,
+                ntrunc,
+                south_to_north,
+            )
+        })
         .map_err(to_py_err)?;
         Ok((
             to_py_grid2(py, nt, self.engine.npoints, au)?,

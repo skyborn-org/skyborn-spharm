@@ -472,3 +472,94 @@ def test_reduced_gaussian_invlapspec_and_specsmooth_branches():
 
     smoothed = reduced.specsmooth(field, np.ones(reduced.nlat, dtype=np.float32))
     assert smoothed.shape == field.shape
+
+
+@pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
+def test_reduced_gaussian_rejects_oversized_pl_inputs():
+    from skybornspharm import _spharm_rs
+    from skybornspharm.reduced_gaussian import MAX_REDUCED_NLAT, MAX_REDUCED_NPOINTS
+
+    with pytest.raises(ValueError, match="maximum allowed|<= "):
+        ReducedGaussianSpharmt([2_000_000_000] * 100, legfunc="computed")
+
+    with pytest.raises(ValueError, match="maximum allowed"):
+        _spharm_rs.RustReducedSpharmCore([2_000_000_000] * 100, 6.3712e6, "computed")
+
+    with pytest.raises(ValueError, match="at most"):
+        ReducedGaussianSpharmt(np.full(MAX_REDUCED_NLAT + 1, 4, dtype=np.int32))
+
+    with pytest.raises(ValueError, match="at most"):
+        _spharm_rs.RustReducedSpharmCore(
+            np.full(MAX_REDUCED_NLAT + 1, 4, dtype=np.int32), 6.3712e6, "computed"
+        )
+
+    over_cap_row = MAX_REDUCED_NPOINTS // 2 + 1
+    with pytest.raises(ValueError, match="maximum allowed"):
+        ReducedGaussianSpharmt([over_cap_row, over_cap_row, 4], legfunc="computed")
+
+    with pytest.raises(ValueError, match="maximum allowed"):
+        _spharm_rs.RustReducedSpharmCore(
+            np.array([over_cap_row, over_cap_row, 4], dtype=np.int64),
+            6.3712e6,
+            "computed",
+        )
+
+    with pytest.raises(ValueError, match="integer range"):
+        ReducedGaussianSpharmt([10**30, 10**30, 10**30], legfunc="computed")
+
+
+@pytest.mark.skipif(not SPHARM_AVAILABLE, reason="spharm module not available")
+def test_reduced_gaussian_synthesis_empty_batch_and_fallible_alloc():
+    from skybornspharm import _spharm_rs
+
+    pl = np.array([8, 12, 16, 12, 8], dtype=np.int32)
+    core = _spharm_rs.RustReducedSpharmCore(pl, 6.3712e6, "computed")
+    npoints = int(pl.sum())
+
+    # Empty batches (nt == 0) must succeed for all 5 synthesis methods in both precisions.
+    for c_dtype, r_dtype in ((np.complex64, np.float32), (np.complex128, np.float64)):
+        empty = np.zeros((0, 1), dtype=c_dtype)
+        out = core.spectogrd(empty)
+        assert out.shape == (0, npoints) and out.dtype == r_dtype
+
+        a, b = core.spectogrd_pair(empty, empty)
+        assert a.shape == (0, npoints) and b.shape == (0, npoints)
+        assert a.dtype == r_dtype and b.dtype == r_dtype
+
+        u, v = core.getuv(empty, empty)
+        assert u.shape == (0, npoints) and v.shape == (0, npoints)
+        assert u.dtype == r_dtype and v.dtype == r_dtype
+
+        gu, gv = core.getgrad(empty)
+        assert gu.shape == (0, npoints) and gv.shape == (0, npoints)
+        assert gu.dtype == r_dtype and gv.dtype == r_dtype
+
+        au, av, bu, bv = core.getgrad_pair(empty, empty)
+        for arr in (au, av, bu, bv):
+            assert arr.shape == (0, npoints) and arr.dtype == r_dtype
+
+    # Huge batch sizes (zero-stride broadcast) must raise MemoryError or ValueError, never SIGABRT.
+    huge_nt = 10_000_000_000
+    for c_dtype in (np.complex64, np.complex128):
+        huge_spec = np.broadcast_to(np.zeros((1, 1), dtype=c_dtype), (huge_nt, 1))
+        with pytest.raises((MemoryError, ValueError)):
+            core.spectogrd(huge_spec)
+        with pytest.raises((MemoryError, ValueError)):
+            core.spectogrd_pair(huge_spec, huge_spec)
+        with pytest.raises((MemoryError, ValueError)):
+            core.getuv(huge_spec, huge_spec)
+        with pytest.raises((MemoryError, ValueError)):
+            core.getgrad(huge_spec)
+        with pytest.raises((MemoryError, ValueError)):
+            core.getgrad_pair(huge_spec, huge_spec)
+
+    # Overflowing nt * npoints on 64-bit must raise ValueError.
+    overflow_nt = (1 << 62) // npoints + 1
+    overflow_spec = np.broadcast_to(
+        np.zeros((1, 1), dtype=np.complex128), (overflow_nt, 1)
+    )
+    with pytest.raises((ValueError, MemoryError)):
+        core.spectogrd(overflow_spec)
+    with pytest.raises((ValueError, MemoryError)):
+        core.getgrad_pair(overflow_spec, overflow_spec)
+

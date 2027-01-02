@@ -33,6 +33,9 @@ from .spherical_harmonics import (
 
 IntArray = NDArray[np.integer]
 
+MAX_REDUCED_NLAT = 65_536
+MAX_REDUCED_NPOINTS = 200_000_000
+
 __all__ = [
     "ReducedGaussianSpharmt",
     "ReducedGaussianTransform",
@@ -107,14 +110,32 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
 
     @staticmethod
     def _validate_pl(pl: IntArray) -> IntArray:
-        arr = np.asarray(pl, dtype=np.int32)
+        try:
+            arr = np.asarray(pl, dtype=np.int64)
+        except OverflowError as exc:
+            raise ValidationError(
+                f"pl entries exceed supported integer range: {exc}"
+            ) from exc
         if arr.ndim != 1:
             raise ValidationError(f"pl must be rank 1, got shape {arr.shape}")
         if arr.size < 3:
             raise ValidationError(f"pl must contain at least 3 rows, got {arr.size}")
+        if arr.size > MAX_REDUCED_NLAT:
+            raise ValidationError(
+                f"pl must contain at most {MAX_REDUCED_NLAT} rows, got {arr.size}"
+            )
         if np.any(arr < 4):
             raise ValidationError("each reduced Gaussian row must contain >= 4 points")
-        return np.ascontiguousarray(arr)
+        if np.any(arr > MAX_REDUCED_NPOINTS):
+            raise ValidationError(
+                f"each reduced Gaussian row must contain <= {MAX_REDUCED_NPOINTS} points"
+            )
+        total = int(arr.sum(dtype=np.int64))
+        if total > MAX_REDUCED_NPOINTS:
+            raise ValidationError(
+                f"total reduced Gaussian grid points ({total}) exceeds maximum allowed ({MAX_REDUCED_NPOINTS})"
+            )
+        return np.ascontiguousarray(arr, dtype=np.int32)
 
     @staticmethod
     def _validate_legfunc(legfunc: str) -> str:
