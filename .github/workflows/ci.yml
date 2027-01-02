@@ -397,12 +397,17 @@ jobs:
           mypy --cache-dir=/dev/null --python-version 3.12 src/skybornspharm tools/fast_verify.py tools/check_ci_guardrails.py
 
       - name: Run actionlint
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
           mkdir -p "$RUNNER_TEMP/actionlint"
-          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
-          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-delay 2 \
+            -o "$RUNNER_TEMP/actionlint/${ACTIONLINT_ARCHIVE}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_ARCHIVE}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "$RUNNER_TEMP/actionlint/${ACTIONLINT_ARCHIVE}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint/${ACTIONLINT_ARCHIVE}" -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Run CI guardrails & CPD check
