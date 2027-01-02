@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import math
 import sys
+import warnings
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, cast
 
@@ -51,7 +52,6 @@ __all__ = [
     "Spharmt",
     "SpharmTransform",
     "SpherepackError",
-    "SpheremackError",
     "ValidationError",
     "regrid",
     "lap",
@@ -130,9 +130,6 @@ class SpherepackError(Exception):
     """Custom exception for SPHEREPACK / spherical harmonic backend errors."""
 
     pass
-
-
-SpheremackError = SpherepackError
 
 
 class ValidationError(ValueError):
@@ -611,16 +608,264 @@ def _prepare_paired_spectral_2d(
 def _call_backend(
     func: Callable[..., Any], *args: Any, operation_name: str, **kwargs: Any
 ) -> Any:
-    """Invoke a Rust backend function, wrapping unexpected errors as SpheremackError."""
+    """Invoke a Rust backend function, wrapping unexpected errors as SpherepackError."""
     try:
         return func(*args, **kwargs)
-    except (SpheremackError, ValidationError):
+    except (SpherepackError, ValidationError):
         raise
     except Exception as exc:
-        raise SpheremackError(f"{operation_name} failed: {exc}") from exc
+        raise SpherepackError(f"{operation_name} failed: {exc}") from exc
 
 
-class Spharmt:
+class _TransformCommonMixin:
+    """Shared Laplacian, missing-data, and gridfill wrappers for transform classes."""
+
+    gridtype: str
+    rsphere: float
+    layout: str
+    south_to_north: bool
+    precision: str
+    _core: Any
+
+    def _gridfill_pl(self) -> Any | None:
+        return None
+
+    def _gridfill_expected_spatial(self) -> tuple[int, int] | None:
+        return None
+
+    def _gridfill_plan_mask_shape(self) -> tuple[int, ...]:
+        raise NotImplementedError
+
+    def _apply_lap_operator(
+        self,
+        dataspec: ComplexArray,
+        backend_fn: Callable[..., Any],
+        backend_op_name: str,
+        operation_name: str,
+    ) -> ComplexArray:
+        """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
+        return _apply_lap_operator_shared(
+            self, dataspec, backend_fn, backend_op_name, operation_name
+        )
+
+    def _invlapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
+    ) -> ComplexArray:
+        """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
+        return self._apply_lap_operator(
+            dataspec, _spharm_rs.invlap, "invlap", operation_name
+        )
+
+    def _lapspec(
+        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
+    ) -> ComplexArray:
+        """Apply the forward Laplacian to a scalar spectrum and preserve shape."""
+        return self._apply_lap_operator(dataspec, _spharm_rs.lap, "lap", operation_name)
+
+    def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the inverse spherical Laplacian to spectral coefficients."""
+        return self._invlapspec(dataspec, "invlapspec")
+
+    def invlap(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the inverse spherical Laplacian to spectral coefficients."""
+        return self._invlapspec(dataspec, "invlap")
+
+    def lapspec(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the forward spherical Laplacian to spectral coefficients."""
+        return self._lapspec(dataspec, "lapspec")
+
+    def lap(self, dataspec: ComplexArray) -> ComplexArray:
+        """Apply the forward spherical Laplacian to spectral coefficients."""
+        return self._lapspec(dataspec, "lap")
+
+    def _preprocess_scalar_missing(
+        self,
+        datagrid: FloatArray,
+        operation_name: str,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> FloatArray:
+        """Apply instance/per-call missing_policy to scalar grid data."""
+        return _preprocess_scalar_missing_shared(
+            self, datagrid, operation_name, missing_policy, gridfill_kwargs
+        )
+
+    def _preprocess_uv_missing(
+        self,
+        ugrid: FloatArray,
+        vgrid: FloatArray,
+        operation_name: str,
+        missing_policy: MissingPolicy | None = None,
+        gridfill_kwargs: Mapping[str, Any] | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
+        """Apply instance/per-call missing_policy to paired vector winds."""
+        return _preprocess_uv_missing_shared(
+            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
+        )
+
+    def fill_missing(
+        self,
+        data: FloatArray,
+        *,
+        mask: Any | None = None,
+        method: str = "auto",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: int | None = None,
+        spectral_reg: float = 1e-6,
+        inplace: bool = False,
+        return_info: bool = False,
+        plan: Any | None = None,
+        _for_transform: bool = False,
+    ) -> Any:
+        """Fill missing values in a scalar field on this transform's grid."""
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf._gridfill_impl(
+            data,
+            mask=mask,
+            gridtype=self.gridtype,
+            pl=self._gridfill_pl(),
+            rsphere=self.rsphere,
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+            _core=self._core,
+            _expected_spatial=self._gridfill_expected_spatial(),
+            _for_transform=_for_transform,
+        )
+
+    def fill_missing_uv(
+        self,
+        u: FloatArray,
+        v: FloatArray,
+        *,
+        mask: Any | None = None,
+        mask_u: Any | None = None,
+        mask_v: Any | None = None,
+        method: str = "auto",
+        vector_mode: str = "auto",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: int | None = None,
+        spectral_reg: float = 1e-6,
+        inplace: bool = False,
+        return_info: bool = False,
+        plan: Any | None = None,
+        _for_transform: bool = False,
+    ) -> Any:
+        """Fill missing values in paired vector winds ``(u, v)`` on this transform's grid."""
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf._gridfill_vector_impl(
+            u,
+            v,
+            mask=mask,
+            mask_u=mask_u,
+            mask_v=mask_v,
+            gridtype=self.gridtype,
+            pl=self._gridfill_pl(),
+            rsphere=self.rsphere,
+            method=method,
+            vector_mode=vector_mode,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+            _core=self._core,
+            _expected_spatial=self._gridfill_expected_spatial(),
+            _for_transform=_for_transform,
+        )
+
+    def gridfill_plan(
+        self,
+        mask: Any,
+        *,
+        method: str = "auto",
+        init: str = "zonal_mean",
+        initial_value: float = 0.0,
+        tol: str | float = "auto",
+        max_iter: str | int = "auto",
+        relax: float | None = None,
+        length_scale: float | None = None,
+        blend_alpha: float = 0.5,
+        blend_length: float = 0.05,
+        ntrunc: int | None = None,
+        spectral_reg: float = 1e-6,
+        vector_mode: str = "auto",
+    ) -> Any:
+        """Build a reusable `GridFillPlan` bound to this transform's grid and SHT core."""
+        mask_arr = np.asarray(mask, dtype=bool)
+        expected_shape = self._gridfill_plan_mask_shape()
+        if mask_arr.shape != expected_shape:
+            raise ValidationError(
+                f"gridfill_plan mask must have shape {expected_shape}, got {mask_arr.shape}"
+            )
+        gf = _gridfill_module()
+        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
+        return gf.GridFillPlan(
+            mask_arr,
+            gridtype=self.gridtype,
+            pl=self._gridfill_pl(),
+            rsphere=self.rsphere,
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=self.layout,
+            lat_order=lat_ord,
+            precision=self.precision,
+            vector_mode=vector_mode,
+            _core=self._core,
+        )
+
+
+class Spharmt(_TransformCommonMixin):
     """
     Spherical harmonic transform class backed by the Pure-Rust `_spharm_rs` engine.
 
@@ -681,7 +926,7 @@ class Spharmt:
 
         Raises:
             ValidationError: If input parameters are invalid
-            SpheremackError: If Rust engine initialization fails
+            SpherepackError: If Rust engine initialization fails
         """
         self._validate_inputs(nlon, nlat, rsphere, gridtype, legfunc)
 
@@ -715,7 +960,10 @@ class Spharmt:
     ) -> None:
         """Validate all constructor parameters with descriptive error messages."""
         validators = [
-            (rsphere > 0.0, f"rsphere must be positive, got {rsphere}"),
+            (
+                math.isfinite(rsphere) and rsphere > 0.0,
+                f"rsphere must be positive and finite, got {rsphere}",
+            ),
             (nlon >= MIN_NLON, f"nlon must be >= {MIN_NLON}, got {nlon}"),
             (nlat >= MIN_NLAT, f"nlat must be >= {MIN_NLAT}, got {nlat}"),
             (
@@ -1036,229 +1284,11 @@ class Spharmt:
             self._restore_grid_output(grids[nt:], resolved_layout, batch_shape),
         )
 
-    def _apply_lap_operator(
-        self,
-        dataspec: ComplexArray,
-        backend_fn: Callable[..., Any],
-        backend_op_name: str,
-        operation_name: str,
-    ) -> ComplexArray:
-        """Apply a spherical Laplacian or inverse Laplacian to a scalar spectrum."""
-        return _apply_lap_operator_shared(
-            self, dataspec, backend_fn, backend_op_name, operation_name
-        )
+    def _gridfill_expected_spatial(self) -> tuple[int, int] | None:
+        return (self.nlat, self.nlon)
 
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
-    ) -> ComplexArray:
-        """Apply the inverse Laplacian to a scalar spectrum and preserve shape."""
-        return self._apply_lap_operator(
-            dataspec, _spharm_rs.invlap, "invlap", operation_name
-        )
-
-    def _lapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
-    ) -> ComplexArray:
-        """Apply the forward Laplacian to a scalar spectrum and preserve shape."""
-        return self._apply_lap_operator(dataspec, _spharm_rs.lap, "lap", operation_name)
-
-    def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlapspec")
-
-    def invlap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlap")
-
-    def lapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lapspec")
-
-    def lap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lap")
-
-    def _preprocess_scalar_missing(
-        self,
-        datagrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> FloatArray:
-        """Apply instance/per-call missing_policy to scalar grid data."""
-        return _preprocess_scalar_missing_shared(
-            self, datagrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def _preprocess_uv_missing(
-        self,
-        ugrid: FloatArray,
-        vgrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> tuple[FloatArray, FloatArray]:
-        """Apply instance/per-call missing_policy to paired vector winds."""
-        return _preprocess_uv_missing_shared(
-            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def fill_missing(
-        self,
-        data: FloatArray,
-        *,
-        mask: Any | None = None,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in a scalar field on this transform's grid."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_impl(
-            data,
-            mask=mask,
-            gridtype=self.gridtype,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _expected_spatial=(self.nlat, self.nlon),
-            _for_transform=_for_transform,
-        )
-
-    def fill_missing_uv(
-        self,
-        u: FloatArray,
-        v: FloatArray,
-        *,
-        mask: Any | None = None,
-        mask_u: Any | None = None,
-        mask_v: Any | None = None,
-        method: str = "auto",
-        vector_mode: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in paired vector winds ``(u, v)`` on this transform's grid."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_vector_impl(
-            u,
-            v,
-            mask=mask,
-            mask_u=mask_u,
-            mask_v=mask_v,
-            gridtype=self.gridtype,
-            rsphere=self.rsphere,
-            method=method,
-            vector_mode=vector_mode,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _expected_spatial=(self.nlat, self.nlon),
-            _for_transform=_for_transform,
-        )
-
-    def gridfill_plan(
-        self,
-        mask: Any,
-        *,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        vector_mode: str = "auto",
-    ) -> Any:
-        """Build a reusable `GridFillPlan` bound to this transform's grid and SHT core."""
-        mask_arr = np.asarray(mask, dtype=bool)
-        if mask_arr.shape != (self.nlat, self.nlon):
-            raise ValidationError(
-                f"gridfill_plan mask must have shape ({self.nlat}, {self.nlon}), got {mask_arr.shape}"
-            )
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf.GridFillPlan(
-            mask_arr,
-            gridtype=self.gridtype,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            vector_mode=vector_mode,
-            _core=self._core,
-        )
+    def _gridfill_plan_mask_shape(self) -> tuple[int, ...]:
+        return (self.nlat, self.nlon)
 
     def _getuv_spec_component(
         self, dataspec: ComplexArray, component: str, operation_name: str
@@ -2076,7 +2106,7 @@ def gaussian_lats_wts(nlat: int) -> tuple[FloatArray, FloatArray]:
     try:
         lats, wts = _spharm_rs.gaussian_lats_wts(int(nlat))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute Gaussian latitudes: {exc}") from exc
+        raise SpherepackError(f"Failed to compute Gaussian latitudes: {exc}") from exc
     return np.asarray(lats, dtype=np.float64), np.asarray(wts, dtype=np.float64)
 
 
@@ -2106,7 +2136,7 @@ def getgeodesicpts(m: int) -> tuple[FloatArray, FloatArray]:
     try:
         lats, lons = _spharm_rs.ihgeod(int(m))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute geodesic points: {exc}") from exc
+        raise SpherepackError(f"Failed to compute geodesic points: {exc}") from exc
 
     return np.asarray(lats, dtype=np.float32), np.asarray(lons, dtype=np.float32)
 
@@ -2122,7 +2152,7 @@ def legendre(lat: float, ntrunc: int) -> FloatArray:
     try:
         return np.asarray(_spharm_rs.getlegfunc(float(lat), int(ntrunc)))
     except Exception as exc:
-        raise SpheremackError(f"Failed to compute Legendre functions: {exc}") from exc
+        raise SpherepackError(f"Failed to compute Legendre functions: {exc}") from exc
 
 
 def specintrp(
@@ -2155,4 +2185,16 @@ def specintrp(
             np.ascontiguousarray(leg_arr, dtype=leg_dtype),
         )
     except Exception as exc:
-        raise SpheremackError(f"Spectral interpolation failed: {exc}") from exc
+        raise SpherepackError(f"Spectral interpolation failed: {exc}") from exc
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SpheremackError":
+        warnings.warn(
+            "SpheremackError is deprecated and will be removed in a future release; "
+            "use SpherepackError instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return SpherepackError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

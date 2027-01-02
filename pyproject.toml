@@ -100,7 +100,6 @@ check_untyped_defs = true
 
 [[tool.mypy.overrides]]
 module = [
-    "skybornspharm._spharm_rs",
     "skybornbackend",
     "skybornbackend.*",
     "matplotlib",

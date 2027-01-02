@@ -2,9 +2,7 @@ name: Build and publish wheels
 
 on:
   push:
-    branches: [main]
-    tags:
-      - "v*"
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -43,7 +41,7 @@ jobs:
           INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
           PR_HAS_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
-          if { [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; } || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; } || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FULL_MATRIX" = "true" ]; } || [ "$PR_HAS_FULL_CI" = "true" ]; then
+          if { [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; } || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_FULL_MATRIX" = "true" ]; } || [ "$PR_HAS_FULL_CI" = "true" ]; then
             echo "full_matrix=true" >> "$GITHUB_OUTPUT"
           else
             echo "full_matrix=false" >> "$GITHUB_OUTPUT"
@@ -151,7 +149,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert wheels, "No Linux wheels built"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:
@@ -233,7 +231,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert len(wheels) == 6, f"Expected 6 macOS wheels, got {len(wheels)}: {[w.name for w in wheels]}"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:
@@ -319,7 +317,7 @@ jobs:
           wheels = sorted(pathlib.Path("dist").glob("*.whl"))
           assert len(wheels) == 6, f"Expected 6 Windows wheels, got {len(wheels)}: {[w.name for w in wheels]}"
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           for whl in wheels:

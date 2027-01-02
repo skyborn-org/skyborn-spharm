@@ -33,6 +33,8 @@
 
 use std::f64::consts::PI;
 
+use crate::alloc::{try_vec_filled, MAX_LEGENDRE_NTRUNC};
+
 /// Scaling constant $2^{10}$ (Fortran `sc10`), the building block of `SC20` and `SC40`.
 const SC10: f64 = 1024.0;
 /// Scaling constant $2^{20}$ (Fortran `sc20`): the start value of the running product in `dnlfk` is `1/SC20`, and the product is rescaled when it exceeds `SC20`.
@@ -330,16 +332,33 @@ pub fn legendre_pbar(ntrunc: usize, colat_rad: f64) -> Result<Vec<f64>, String> 
     if !colat_rad.is_finite() || colat_rad < -1e-12 || colat_rad > PI + 1e-12 {
         return Err(format!("colat_rad must be in [0, pi], got {colat_rad}"));
     }
+    if ntrunc > MAX_LEGENDRE_NTRUNC {
+        return Err(format!(
+            "ntrunc must be <= {MAX_LEGENDRE_NTRUNC}, got {ntrunc}"
+        ));
+    }
     let theta = colat_rad.clamp(0.0, PI);
     // nmdim: number of (n, m) pairs with 0 <= m <= n <= ntrunc.
-    let nmdim = (ntrunc + 1) * (ntrunc + 2) / 2;
-    let mut out = vec![0.0_f64; nmdim];
+    let stride = ntrunc
+        .checked_add(1)
+        .ok_or_else(|| format!("ntrunc is too large: {ntrunc}"))?;
+    let ntrunc_plus_2 = ntrunc
+        .checked_add(2)
+        .ok_or_else(|| format!("ntrunc is too large: {ntrunc}"))?;
+    let nmdim = stride
+        .checked_mul(ntrunc_plus_2)
+        .map(|v| v / 2)
+        .ok_or_else(|| format!("ntrunc is too large: {ntrunc}"))?;
+    let ring_len = stride
+        .checked_mul(3)
+        .ok_or_else(|| format!("ntrunc is too large: {ntrunc}"))?;
+
+    let mut out = try_vec_filled(0.0_f64, nmdim)?;
 
     let (sin_th, cos_th) = theta.sin_cos();
     // Fortran `lfim1` keeps the same three levels as p1 (n-2), p2 (n-1) and p3 (n), copying p2 -> p1 and p3 -> p2 after each n; here the three slots rotate by index instead.
     // 3 rolling n-levels: nm2 (n-2), nm1 (n-1), curr (n), each of length ntrunc + 1.
-    let stride = ntrunc + 1;
-    let mut ring = vec![0.0_f64; 3 * stride];
+    let mut ring = try_vec_filled(0.0_f64, ring_len)?;
 
     // P_0^0 = 1/sqrt(2) (Fortran lfim1: ssqrt2 = 1./sqrt(2.)).
     // n = 0

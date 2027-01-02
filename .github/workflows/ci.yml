@@ -141,14 +141,14 @@ jobs:
           cargo clippy --workspace --no-default-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
           cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
-  rust-clippy-cross-os:
-    name: Rust Clippy (${{ matrix.os }})
+  rust-test:
+    name: Rust Tests (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.rust_quality == 'true'
+    if: needs.changes.outputs.rust_test == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -167,11 +167,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          shared-key: "clippy-${{ matrix.os }}"
+          shared-key: "rust-test-${{ matrix.os }}"
 
       - name: Clippy Tier 2 (cross-OS)
+        if: runner.os != 'Linux' && needs.changes.outputs.rust_quality == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           TIER2_FLAGS=(
             -A clippy::all -D clippy::correctness -D clippy::suspicious
             -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
@@ -183,32 +185,6 @@ jobs:
           cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
           cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
           cargo clippy --workspace --no-default-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-
-  rust-test:
-    name: Rust Tests (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.rust_test == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          shared-key: "rust-test-${{ matrix.os }}"
 
       - uses: taiki-e/install-action@v2
         with:
@@ -279,7 +255,7 @@ jobs:
           assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB limit: {size_mb:.2f} MiB"
 
           allowed = (
-              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
+              re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           with zipfile.ZipFile(whl) as zf:

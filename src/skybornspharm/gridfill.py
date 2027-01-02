@@ -14,6 +14,7 @@ fixed-mask plans (``GridFillPlan``), and convergence metadata
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -912,6 +913,183 @@ def _create_sht_core(geom: _GridGeometry, rsphere: float) -> Any:
     )
 
 
+def _make_spectral_info_dict(
+    *,
+    converged: bool,
+    n_iter: int,
+    rel_residual: float,
+    abs_residual: float,
+    est_error: float,
+    gap_radius: int,
+    n_missing: int,
+) -> dict[str, Any]:
+    return {
+        "converged": converged,
+        "n_iter": n_iter,
+        "rel_residual": rel_residual,
+        "abs_residual": abs_residual,
+        "est_error": est_error,
+        "gap_radius": gap_radius,
+        "omega_used": 0.0,
+        "n_missing": n_missing,
+    }
+
+
+def _solve_preconditioned_cg(
+    rhs: tuple[np.ndarray, ...],
+    pinv: np.ndarray,
+    apply_op: Callable[[tuple[np.ndarray, ...]], tuple[np.ndarray, ...]],
+    dot: Callable[[tuple[np.ndarray, ...], tuple[np.ndarray, ...]], np.ndarray],
+    rtol: float,
+    max_iter: int,
+) -> tuple[
+    tuple[np.ndarray, ...], np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Run preconditioned CG over a tuple of spectral component batches."""
+    x = tuple(np.zeros_like(b) for b in rhs)
+    r = tuple(b.copy() for b in rhs)
+    z = tuple(rk * pinv[None, :] for rk in r)
+    p = tuple(zk.copy() for zk in z)
+
+    rz_old = dot(r, z)
+    b_norm = np.sqrt(np.maximum(dot(rhs, rhs), 0.0))
+
+    n_grp = rhs[0].shape[0]
+    converged = b_norm <= 1e-30
+    dead = np.zeros(n_grp, dtype=bool)
+    n_iters = np.zeros(n_grp, dtype=np.int64)
+    rel_res = np.where(converged, 0.0, 1.0)
+    abs_res = np.zeros(n_grp, dtype=np.float64)
+
+    active_idx = np.flatnonzero(~converged)
+    for it in range(1, max_iter + 1):
+        if active_idx.size == 0:
+            break
+        p_act = tuple(pk[active_idx] for pk in p)
+        ap_act = apply_op(p_act)
+
+        denom = dot(p_act, ap_act)
+        valid_step = denom > 1e-30
+        if not np.all(valid_step):
+            dead[active_idx[~valid_step]] = True
+        if not np.any(valid_step):
+            break
+        step_idx = active_idx[valid_step]
+        alpha = rz_old[step_idx] / denom[valid_step]
+        for xk, rk, pk, apk in zip(x, r, p, ap_act):
+            xk[step_idx] += alpha[:, None] * pk[step_idx]
+            rk[step_idx] -= alpha[:, None] * apk[valid_step]
+
+        r_step = tuple(rk[step_idx] for rk in r)
+        r_norm = np.sqrt(np.maximum(dot(r_step, r_step), 0.0))
+        rel_step = r_norm / b_norm[step_idx]
+        n_iters[step_idx] = it
+        rel_res[step_idx] = rel_step
+        abs_res[step_idx] = r_norm
+
+        done_now = rel_step <= rtol
+        converged[step_idx[done_now]] = True
+
+        cont_idx = step_idx[~done_now]
+        if cont_idx.size > 0:
+            r_cont = tuple(rk[cont_idx] for rk in r)
+            z_cont = tuple(rk * pinv[None, :] for rk in r_cont)
+            rz_new = dot(r_cont, z_cont)
+            beta = np.where(
+                rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0
+            )
+            for pk, zk, zck in zip(p, z, z_cont):
+                pk[cont_idx] = zck + beta[:, None] * pk[cont_idx]
+                zk[cont_idx] = zck
+            rz_old[cont_idx] = rz_new
+        active_idx = np.flatnonzero(~converged & ~dead & (b_norm > 1e-30))
+
+    return x, converged, n_iters, rel_res, abs_res
+
+
+def _run_spectral_fill_groups(
+    *,
+    nt: int,
+    mask_c: np.ndarray,
+    shared_mask: np.ndarray | None,
+    geom: _GridGeometry,
+    return_info: bool,
+    fill_all_missing: Callable[[np.ndarray], None],
+    solve_non_trivial: Callable[
+        [np.ndarray, np.ndarray],
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ],
+) -> GridFillInfo:
+    """Dispatch shared/per-slice masks, trivial-mask shortcuts, and info aggregation."""
+    if nt == 0:
+        return _aggregate_infos([], "spectral")
+
+    plane_size = geom.npoints
+
+    def _solve_group(
+        indices: np.ndarray, mask_slice: np.ndarray
+    ) -> list[dict[str, Any]]:
+        n_miss = int(np.count_nonzero(mask_slice))
+        if n_miss == 0:
+            return [
+                _make_spectral_info_dict(
+                    converged=True,
+                    n_iter=0,
+                    rel_residual=0.0,
+                    abs_residual=0.0,
+                    est_error=0.0,
+                    gap_radius=0,
+                    n_missing=0,
+                )
+                for _ in indices
+            ]
+
+        gap_rad = (
+            _compute_gap_radius_fallback(mask_slice, geom.is_reduced)
+            if return_info
+            else 0
+        )
+        if n_miss == plane_size:
+            fill_all_missing(indices)
+            return [
+                _make_spectral_info_dict(
+                    converged=True,
+                    n_iter=0,
+                    rel_residual=0.0,
+                    abs_residual=0.0,
+                    est_error=0.0,
+                    gap_radius=gap_rad,
+                    n_missing=n_miss,
+                )
+                for _ in indices
+            ]
+
+        valid = ~mask_slice
+        converged, n_iters, rel_res, abs_res, scale = solve_non_trivial(
+            indices, valid
+        )
+        return [
+            _make_spectral_info_dict(
+                converged=bool(converged[local_i]),
+                n_iter=int(n_iters[local_i]),
+                rel_residual=float(rel_res[local_i]),
+                abs_residual=float(abs_res[local_i]),
+                est_error=float(rel_res[local_i] * scale[local_i]),
+                gap_radius=gap_rad,
+                n_missing=n_miss,
+            )
+            for local_i in range(len(indices))
+        ]
+
+    if shared_mask is not None:
+        all_infos = _solve_group(np.arange(nt), shared_mask)
+    else:
+        all_infos = []
+        for k in range(nt):
+            all_infos.extend(_solve_group(np.array([k]), mask_c[k]))
+    return _aggregate_infos(all_infos, "spectral")
+
+
 def _spectral_fill_scalar_batch(
     work_c: np.ndarray,
     mask_c: np.ndarray,
@@ -936,52 +1114,18 @@ def _spectral_fill_scalar_batch(
     nn1 = (indxn * (indxn + 1)).astype(np.float64)
     reg_diag = spectral_reg * (nn1**2)
     s2n = geom.south_to_north
-    plane_size = geom.npoints
 
-    def _solve_group(
-        indices: np.ndarray, mask_slice: np.ndarray
-    ) -> list[dict[str, Any]]:
-        n_miss = int(np.count_nonzero(mask_slice))
-        valid = ~mask_slice
-        grp_infos: list[dict[str, Any]] = []
-        if n_miss == 0:
-            for _ in indices:
-                grp_infos.append(
-                    {
-                        "converged": True,
-                        "n_iter": 0,
-                        "rel_residual": 0.0,
-                        "abs_residual": 0.0,
-                        "est_error": 0.0,
-                        "gap_radius": 0,
-                        "omega_used": 0.0,
-                        "n_missing": 0,
-                    }
-                )
-            return grp_infos
+    def _dot(
+        a: tuple[np.ndarray, ...], b: tuple[np.ndarray, ...]
+    ) -> np.ndarray:
+        return np.sum(mw[None, :] * np.real(np.conj(a[0]) * b[0]), axis=1)
 
-        gap_rad = (
-            _compute_gap_radius_fallback(mask_slice, geom.is_reduced)
-            if return_info
-            else 0
-        )
-        if n_miss == plane_size:
-            work_c[indices] = initial_value
-            for _ in indices:
-                grp_infos.append(
-                    {
-                        "converged": True,
-                        "n_iter": 0,
-                        "rel_residual": 0.0,
-                        "abs_residual": 0.0,
-                        "est_error": 0.0,
-                        "gap_radius": gap_rad,
-                        "omega_used": 0.0,
-                        "n_missing": n_miss,
-                    }
-                )
-            return grp_infos
+    def _fill_all_missing(indices: np.ndarray) -> None:
+        work_c[indices] = initial_value
 
+    def _solve_non_trivial(
+        indices: np.ndarray, valid: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         orig = np.ascontiguousarray(work_c[indices], dtype=np.float64)
         val_flat = orig[:, valid]
         mu = np.mean(val_flat, axis=1)
@@ -1003,31 +1147,12 @@ def _spectral_fill_scalar_batch(
         f_v = float(np.mean(m_float))
         pinv = 1.0 / np.maximum(f_v + reg_diag, 1e-30)
 
-        x = np.zeros_like(rhs)
-        r = rhs.copy()
-        z = r * pinv[None, :]
-        p = z.copy()
-
-        def _dot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-            return np.sum(mw[None, :] * np.real(np.conj(a) * b), axis=1)
-
-        rz_old = _dot(r, z)
-        b_norm = np.sqrt(np.maximum(_dot(rhs, rhs), 0.0))
-
-        n_grp = len(indices)
-        converged = b_norm <= 1e-30
-        dead = np.zeros(n_grp, dtype=bool)
-        n_iters = np.zeros(n_grp, dtype=np.int64)
-        rel_res = np.where(converged, 0.0, 1.0)
-        abs_res = np.zeros(n_grp, dtype=np.float64)
-
-        active_idx = np.flatnonzero(~converged)
-        for it in range(1, max_iter + 1):
-            if active_idx.size == 0:
-                break
+        def _apply_op(
+            p_act: tuple[np.ndarray, ...],
+        ) -> tuple[np.ndarray, ...]:
             g_act = _call_backend(
                 core.spectogrd,
-                np.ascontiguousarray(p[active_idx], dtype=np.complex128),
+                np.ascontiguousarray(p_act[0], dtype=np.complex128),
                 south_to_north=s2n,
                 operation_name="spectral gridfill spectogrd",
             )
@@ -1039,39 +1164,13 @@ def _spectral_fill_scalar_batch(
                     south_to_north=s2n,
                     operation_name="spectral gridfill grdtospec",
                 )
-                + reg_diag[None, :] * p[active_idx]
+                + reg_diag[None, :] * p_act[0]
             )
-            denom = _dot(p[active_idx], ap_act)
-            valid_step = denom > 1e-30
-            if not np.all(valid_step):
-                dead[active_idx[~valid_step]] = True
-            if not np.any(valid_step):
-                break
-            step_idx = active_idx[valid_step]
-            alpha = rz_old[step_idx] / denom[valid_step]
-            x[step_idx] += alpha[:, None] * p[step_idx]
-            r[step_idx] -= alpha[:, None] * ap_act[valid_step]
+            return (ap_act,)
 
-            r_norm = np.sqrt(np.maximum(_dot(r[step_idx], r[step_idx]), 0.0))
-            rel_step = r_norm / b_norm[step_idx]
-            n_iters[step_idx] = it
-            rel_res[step_idx] = rel_step
-            abs_res[step_idx] = r_norm
-
-            done_now = rel_step <= rtol
-            converged[step_idx[done_now]] = True
-
-            cont_idx = step_idx[~done_now]
-            if cont_idx.size > 0:
-                z_cont = r[cont_idx] * pinv[None, :]
-                rz_new = _dot(r[cont_idx], z_cont)
-                beta = np.where(
-                    rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0
-                )
-                p[cont_idx] = z_cont + beta[:, None] * p[cont_idx]
-                z[cont_idx] = z_cont
-                rz_old[cont_idx] = rz_new
-            active_idx = np.flatnonzero(~converged & ~dead & (b_norm > 1e-30))
+        (x,), converged, n_iters, rel_res, abs_res = _solve_preconditioned_cg(
+            (rhs,), pinv, _apply_op, _dot, rtol, max_iter
+        )
 
         u_rec = _call_backend(
             core.spectogrd,
@@ -1082,29 +1181,17 @@ def _spectral_fill_scalar_batch(
         u_rec = u_rec + mu_bc
         filled = np.where(valid[None, ...], orig, u_rec)
         work_c[indices] = filled.astype(work_c.dtype, copy=False)
+        return converged, n_iters, rel_res, abs_res, scale
 
-        for local_i in range(n_grp):
-            grp_infos.append(
-                {
-                    "converged": bool(converged[local_i]),
-                    "n_iter": int(n_iters[local_i]),
-                    "rel_residual": float(rel_res[local_i]),
-                    "abs_residual": float(abs_res[local_i]),
-                    "est_error": float(rel_res[local_i] * scale[local_i]),
-                    "gap_radius": gap_rad,
-                    "omega_used": 0.0,
-                    "n_missing": n_miss,
-                }
-            )
-        return grp_infos
-
-    if shared_mask is not None:
-        all_infos = _solve_group(np.arange(nt), shared_mask)
-    else:
-        all_infos = []
-        for k in range(nt):
-            all_infos.extend(_solve_group(np.array([k]), mask_c[k]))
-    return _aggregate_infos(all_infos, "spectral")
+    return _run_spectral_fill_groups(
+        nt=nt,
+        mask_c=mask_c,
+        shared_mask=shared_mask,
+        geom=geom,
+        return_info=return_info,
+        fill_all_missing=_fill_all_missing,
+        solve_non_trivial=_solve_non_trivial,
+    )
 
 
 def _spectral_fill_vector_batch(
@@ -1134,59 +1221,20 @@ def _spectral_fill_vector_batch(
     ke_w[indxn == 0] = 0.0
     reg_mult = spectral_reg * (nn1**2)
     s2n = geom.south_to_north
-    plane_size = geom.npoints
 
     def _dot_vec(
-        av: np.ndarray, ad: np.ndarray, bv: np.ndarray, bd: np.ndarray
+        a: tuple[np.ndarray, ...], b: tuple[np.ndarray, ...]
     ) -> np.ndarray:
-        term = np.real(np.conj(av) * bv) + np.real(np.conj(ad) * bd)
+        term = np.real(np.conj(a[0]) * b[0]) + np.real(np.conj(a[1]) * b[1])
         return np.sum(ke_w[None, :] * term, axis=1)
 
-    def _solve_group(
-        indices: np.ndarray, mask_slice: np.ndarray
-    ) -> list[dict[str, Any]]:
-        n_miss = int(np.count_nonzero(mask_slice))
-        valid = ~mask_slice
-        grp_infos: list[dict[str, Any]] = []
-        if n_miss == 0:
-            for _ in indices:
-                grp_infos.append(
-                    {
-                        "converged": True,
-                        "n_iter": 0,
-                        "rel_residual": 0.0,
-                        "abs_residual": 0.0,
-                        "est_error": 0.0,
-                        "gap_radius": 0,
-                        "omega_used": 0.0,
-                        "n_missing": 0,
-                    }
-                )
-            return grp_infos
+    def _fill_all_missing(indices: np.ndarray) -> None:
+        u_c[indices] = initial_value
+        v_c[indices] = initial_value
 
-        gap_rad = (
-            _compute_gap_radius_fallback(mask_slice, geom.is_reduced)
-            if return_info
-            else 0
-        )
-        if n_miss == plane_size:
-            u_c[indices] = initial_value
-            v_c[indices] = initial_value
-            for _ in indices:
-                grp_infos.append(
-                    {
-                        "converged": True,
-                        "n_iter": 0,
-                        "rel_residual": 0.0,
-                        "abs_residual": 0.0,
-                        "est_error": 0.0,
-                        "gap_radius": gap_rad,
-                        "omega_used": 0.0,
-                        "n_missing": n_miss,
-                    }
-                )
-            return grp_infos
-
+    def _solve_non_trivial(
+        indices: np.ndarray, valid: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         u_orig = np.ascontiguousarray(u_c[indices], dtype=np.float64)
         v_orig = np.ascontiguousarray(v_c[indices], dtype=np.float64)
         spd_valid = np.hypot(u_orig[:, valid], v_orig[:, valid])
@@ -1211,33 +1259,13 @@ def _spectral_fill_vector_batch(
         pinv = 1.0 / np.maximum(f_v + reg_mult, 1e-30)
         pinv[indxn == 0] = 0.0
 
-        xv = np.zeros_like(bv)
-        xd = np.zeros_like(bd)
-        rv = bv.copy()
-        rd = bd.copy()
-        zv = rv * pinv[None, :]
-        zd = rd * pinv[None, :]
-        pv = zv.copy()
-        pd = zd.copy()
-
-        rz_old = _dot_vec(rv, rd, zv, zd)
-        b_norm = np.sqrt(np.maximum(_dot_vec(bv, bd, bv, bd), 0.0))
-
-        n_grp = len(indices)
-        converged = b_norm <= 1e-30
-        dead = np.zeros(n_grp, dtype=bool)
-        n_iters = np.zeros(n_grp, dtype=np.int64)
-        rel_res = np.where(converged, 0.0, 1.0)
-        abs_res = np.zeros(n_grp, dtype=np.float64)
-
-        active_idx = np.flatnonzero(~converged)
-        for it in range(1, max_iter + 1):
-            if active_idx.size == 0:
-                break
+        def _apply_op(
+            p_act: tuple[np.ndarray, ...],
+        ) -> tuple[np.ndarray, ...]:
             ug_act, vg_act = _call_backend(
                 core.getuv,
-                np.ascontiguousarray(pv[active_idx], dtype=np.complex128),
-                np.ascontiguousarray(pd[active_idx], dtype=np.complex128),
+                np.ascontiguousarray(p_act[0], dtype=np.complex128),
+                np.ascontiguousarray(p_act[1], dtype=np.complex128),
                 south_to_north=s2n,
                 operation_name="spectral vector gridfill getuv",
             )
@@ -1249,50 +1277,14 @@ def _spectral_fill_vector_batch(
                 south_to_north=s2n,
                 operation_name="spectral vector gridfill getvrtdivspec",
             )
-            apv = apv + reg_mult[None, :] * pv[active_idx]
-            apd = apd + reg_mult[None, :] * pd[active_idx]
-
-            denom = _dot_vec(pv[active_idx], pd[active_idx], apv, apd)
-            valid_step = denom > 1e-30
-            if not np.all(valid_step):
-                dead[active_idx[~valid_step]] = True
-            if not np.any(valid_step):
-                break
-            step_idx = active_idx[valid_step]
-            alpha = rz_old[step_idx] / denom[valid_step]
-            xv[step_idx] += alpha[:, None] * pv[step_idx]
-            xd[step_idx] += alpha[:, None] * pd[step_idx]
-            rv[step_idx] -= alpha[:, None] * apv[valid_step]
-            rd[step_idx] -= alpha[:, None] * apd[valid_step]
-
-            r_norm = np.sqrt(
-                np.maximum(
-                    _dot_vec(rv[step_idx], rd[step_idx], rv[step_idx], rd[step_idx]),
-                    0.0,
-                )
+            return (
+                apv + reg_mult[None, :] * p_act[0],
+                apd + reg_mult[None, :] * p_act[1],
             )
-            rel_step = r_norm / b_norm[step_idx]
-            n_iters[step_idx] = it
-            rel_res[step_idx] = rel_step
-            abs_res[step_idx] = r_norm
 
-            done_now = rel_step <= rtol
-            converged[step_idx[done_now]] = True
-
-            cont_idx = step_idx[~done_now]
-            if cont_idx.size > 0:
-                zv_c = rv[cont_idx] * pinv[None, :]
-                zd_c = rd[cont_idx] * pinv[None, :]
-                rz_new = _dot_vec(rv[cont_idx], rd[cont_idx], zv_c, zd_c)
-                beta = np.where(
-                    rz_old[cont_idx] > 1e-30, rz_new / rz_old[cont_idx], 0.0
-                )
-                pv[cont_idx] = zv_c + beta[:, None] * pv[cont_idx]
-                pd[cont_idx] = zd_c + beta[:, None] * pd[cont_idx]
-                zv[cont_idx] = zv_c
-                zd[cont_idx] = zd_c
-                rz_old[cont_idx] = rz_new
-            active_idx = np.flatnonzero(~converged & ~dead & (b_norm > 1e-30))
+        (xv, xd), converged, n_iters, rel_res, abs_res = _solve_preconditioned_cg(
+            (bv, bd), pinv, _apply_op, _dot_vec, rtol, max_iter
+        )
 
         u_rec, v_rec = _call_backend(
             core.getuv,
@@ -1307,29 +1299,17 @@ def _spectral_fill_vector_batch(
         v_c[indices] = np.where(valid[None, ...], v_orig, v_rec).astype(
             v_c.dtype, copy=False
         )
+        return converged, n_iters, rel_res, abs_res, scale
 
-        for local_i in range(n_grp):
-            grp_infos.append(
-                {
-                    "converged": bool(converged[local_i]),
-                    "n_iter": int(n_iters[local_i]),
-                    "rel_residual": float(rel_res[local_i]),
-                    "abs_residual": float(abs_res[local_i]),
-                    "est_error": float(rel_res[local_i] * scale[local_i]),
-                    "gap_radius": gap_rad,
-                    "omega_used": 0.0,
-                    "n_missing": n_miss,
-                }
-            )
-        return grp_infos
-
-    if shared_mask is not None:
-        all_infos = _solve_group(np.arange(nt), shared_mask)
-    else:
-        all_infos = []
-        for k in range(nt):
-            all_infos.extend(_solve_group(np.array([k]), mask_c[k]))
-    return _aggregate_infos(all_infos, "spectral")
+    return _run_spectral_fill_groups(
+        nt=nt,
+        mask_c=mask_c,
+        shared_mask=shared_mask,
+        geom=geom,
+        return_info=return_info,
+        fill_all_missing=_fill_all_missing,
+        solve_non_trivial=_solve_non_trivial,
+    )
 
 
 def _uv_to_cartesian_batch(
@@ -1800,31 +1780,39 @@ class GridFillPlan:
         _core: Any = None,
     ) -> None:
         mask_arr = np.ascontiguousarray(np.asarray(mask, dtype=bool))
-        req_method = _validate_method(method)
-        self.requested_method = req_method
-        self.vector_mode = _validate_vector_mode(vector_mode)
-        self.init = init
-        self.init_mode, self.initial_value = _validate_init_mode(init, initial_value)
-        self.rsphere = _validate_rsphere(rsphere)
-        self.tol_val = _validate_tol(tol, req_method)
-        self.max_iter_val = _validate_max_iter(max_iter, req_method)
-        self.relax_val = _validate_relax(relax, req_method)
-        (
-            self.length_scale_rad,
-            self.blend_alpha,
-            self.blend_length,
-            self.spectral_reg,
-        ) = _validate_pde_params(
-            req_method,
-            self.rsphere,
-            length_scale,
-            blend_alpha,
-            blend_length,
-            spectral_reg,
+        params = _validate_gridfill_params(
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            rsphere=rsphere,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            spectral_reg=spectral_reg,
+            layout=layout,
+            lat_order=lat_order,
+            precision=precision,
+            vector_mode=vector_mode,
         )
-        self.layout = _validate_layout(layout)
-        _validate_lat_order(lat_order)
-        self.precision = _validate_precision(precision)
+        assert params.vector_mode is not None
+        req_method = params.method
+        self.requested_method = req_method
+        self.vector_mode = params.vector_mode
+        self.init = init
+        self.init_mode, self.initial_value = params.init_mode, params.initial_value
+        self.rsphere = params.rsphere
+        self.tol_val = params.tol_val
+        self.max_iter_val = params.max_iter_val
+        self.relax_val = params.relax_val
+        self.length_scale_rad = params.length_scale_rad
+        self.blend_alpha = params.blend_alpha
+        self.blend_length = params.blend_length
+        self.spectral_reg = params.spectral_reg
+        self.layout = params.layout
+        self.precision = params.precision
 
         if pl is not None:
             if mask_arr.ndim != 1:
@@ -2227,6 +2215,106 @@ class GridFillPlan:
         return (u_res, v_res, info) if return_info else (u_res, v_res)
 
 
+@dataclass(frozen=True)
+class _ValidatedGridFillParams:
+    method: str
+    vector_mode: str | None
+    init_mode: str
+    initial_value: float
+    rsphere: float
+    tol_val: float
+    max_iter_val: int | None
+    relax_val: float | None
+    length_scale_rad: float | None
+    blend_alpha: float
+    blend_length: float
+    spectral_reg: float
+    layout: str
+    precision: str
+
+
+def _validate_gridfill_params(
+    *,
+    method: FillMethod,
+    init: InitMode,
+    initial_value: float,
+    rsphere: float,
+    tol: str | float,
+    max_iter: str | int,
+    relax: float | None,
+    length_scale: float | None,
+    blend_alpha: float,
+    blend_length: float,
+    spectral_reg: float,
+    layout: LayoutMode,
+    lat_order: LatOrderMode,
+    precision: PrecisionMode,
+    vector_mode: VectorMode | None = None,
+) -> _ValidatedGridFillParams:
+    """Validate common scalar, vector, and plan gridfill parameters in exact order."""
+    norm_method = _validate_method(method)
+    norm_vector_mode = (
+        _validate_vector_mode(vector_mode) if vector_mode is not None else None
+    )
+    init_mode, init_val = _validate_init_mode(init, initial_value)
+    rsphere_val = _validate_rsphere(rsphere)
+    tol_val = _validate_tol(tol, norm_method)
+    max_iter_val = _validate_max_iter(max_iter, norm_method)
+    relax_val = _validate_relax(relax, norm_method)
+    length_scale_rad, ba, bl, sr = _validate_pde_params(
+        norm_method,
+        rsphere_val,
+        length_scale,
+        blend_alpha,
+        blend_length,
+        spectral_reg,
+    )
+    norm_layout = _validate_layout(layout)
+    _validate_lat_order(lat_order)
+    norm_precision = _validate_precision(precision)
+    return _ValidatedGridFillParams(
+        method=norm_method,
+        vector_mode=norm_vector_mode,
+        init_mode=init_mode,
+        initial_value=init_val,
+        rsphere=rsphere_val,
+        tol_val=tol_val,
+        max_iter_val=max_iter_val,
+        relax_val=relax_val,
+        length_scale_rad=length_scale_rad,
+        blend_alpha=ba,
+        blend_length=bl,
+        spectral_reg=sr,
+        layout=norm_layout,
+        precision=norm_precision,
+    )
+
+
+def _validate_plan_and_masks(
+    plan: Any,
+    mask: ArrayLike | None,
+    *,
+    mask_u: ArrayLike | None = None,
+    mask_v: ArrayLike | None = None,
+) -> GridFillPlan:
+    """Validate a caller-supplied GridFillPlan and any accompanying mask arguments."""
+    if not isinstance(plan, GridFillPlan):
+        raise ValidationError(
+            f"plan must be a GridFillPlan instance, got {type(plan).__name__}"
+        )
+    if mask is not None:
+        m_check = np.asarray(mask, dtype=bool)
+        if m_check.shape != plan.mask.shape or not np.array_equal(m_check, plan.mask):
+            raise ValidationError(
+                "mask does not match the provided GridFillPlan mask"
+            )
+    if mask_u is not None or mask_v is not None:
+        raise ValidationError(
+            "mask_u/mask_v cannot be passed alongside a fixed GridFillPlan"
+        )
+    return plan
+
+
 def _gridfill_impl(
     data: FloatArray,
     *,
@@ -2258,32 +2346,37 @@ def _gridfill_impl(
 ) -> FloatArray | tuple[FloatArray, GridFillInfo]:
     """Internal scalar gap-filling driver shared by standalone and instance methods."""
     if plan is not None:
-        if not isinstance(plan, GridFillPlan):
-            raise ValidationError(
-                f"plan must be a GridFillPlan instance, got {type(plan).__name__}"
-            )
-        if mask is not None:
-            m_check = np.asarray(mask, dtype=bool)
-            if m_check.shape != plan.mask.shape or not np.array_equal(
-                m_check, plan.mask
-            ):
-                raise ValidationError(
-                    "mask does not match the provided GridFillPlan mask"
-                )
-        return plan.fill(data, inplace=inplace, return_info=return_info)
+        checked_plan = _validate_plan_and_masks(plan, mask)
+        return checked_plan.fill(data, inplace=inplace, return_info=return_info)
 
-    norm_method = _validate_method(method)
-    init_mode, init_val = _validate_init_mode(init, initial_value)
-    rsphere_val = _validate_rsphere(rsphere)
-    tol_val = _validate_tol(tol, norm_method)
-    max_iter_val = _validate_max_iter(max_iter, norm_method)
-    relax_val = _validate_relax(relax, norm_method)
-    length_scale_rad, ba, bl, sr = _validate_pde_params(
-        norm_method, rsphere_val, length_scale, blend_alpha, blend_length, spectral_reg
+    params = _validate_gridfill_params(
+        method=method,
+        init=init,
+        initial_value=initial_value,
+        rsphere=rsphere,
+        tol=tol,
+        max_iter=max_iter,
+        relax=relax,
+        length_scale=length_scale,
+        blend_alpha=blend_alpha,
+        blend_length=blend_length,
+        spectral_reg=spectral_reg,
+        layout=layout,
+        lat_order=lat_order,
+        precision=precision,
     )
-    norm_layout = _validate_layout(layout)
-    _validate_lat_order(lat_order)
-    norm_precision = _validate_precision(precision)
+    norm_method = params.method
+    init_mode, init_val = params.init_mode, params.initial_value
+    rsphere_val = params.rsphere
+    tol_val = params.tol_val
+    max_iter_val = params.max_iter_val
+    relax_val = params.relax_val
+    length_scale_rad = params.length_scale_rad
+    ba = params.blend_alpha
+    bl = params.blend_length
+    sr = params.spectral_reg
+    norm_layout = params.layout
+    norm_precision = params.precision
 
     raw, ma_mask, out_dtype = _extract_raw_and_ma_mask(
         data, inplace, norm_precision, "data"
@@ -2425,23 +2518,10 @@ def _gridfill_vector_impl(
         raise ValidationError("Specify either 'mask' or 'mask_u'/'mask_v', not both")
 
     if plan is not None:
-        if not isinstance(plan, GridFillPlan):
-            raise ValidationError(
-                f"plan must be a GridFillPlan instance, got {type(plan).__name__}"
-            )
-        if mask is not None:
-            m_check = np.asarray(mask, dtype=bool)
-            if m_check.shape != plan.mask.shape or not np.array_equal(
-                m_check, plan.mask
-            ):
-                raise ValidationError(
-                    "mask does not match the provided GridFillPlan mask"
-                )
-        if mask_u is not None or mask_v is not None:
-            raise ValidationError(
-                "mask_u/mask_v cannot be passed alongside a fixed GridFillPlan"
-            )
-        return plan.fill_uv(
+        checked_plan = _validate_plan_and_masks(
+            plan, mask, mask_u=mask_u, mask_v=mask_v
+        )
+        return checked_plan.fill_uv(
             u,
             v,
             inplace=inplace,
@@ -2449,8 +2529,26 @@ def _gridfill_vector_impl(
             vector_mode=None if vector_mode == "auto" else vector_mode,
         )
 
-    norm_method = _validate_method(method)
-    norm_vm = _validate_vector_mode(vector_mode)
+    params = _validate_gridfill_params(
+        method=method,
+        init=init,
+        initial_value=initial_value,
+        rsphere=rsphere,
+        tol=tol,
+        max_iter=max_iter,
+        relax=relax,
+        length_scale=length_scale,
+        blend_alpha=blend_alpha,
+        blend_length=blend_length,
+        spectral_reg=spectral_reg,
+        layout=layout,
+        lat_order=lat_order,
+        precision=precision,
+        vector_mode=vector_mode,
+    )
+    assert params.vector_mode is not None
+    norm_method = params.method
+    norm_vm = params.vector_mode
     eff_vm = norm_vm
     if eff_vm == "auto":
         if norm_method == "spectral":
@@ -2460,17 +2558,17 @@ def _gridfill_vector_impl(
         else:
             eff_vm = "cartesian"
 
-    init_mode, init_val = _validate_init_mode(init, initial_value)
-    rsphere_val = _validate_rsphere(rsphere)
-    tol_val = _validate_tol(tol, norm_method)
-    max_iter_val = _validate_max_iter(max_iter, norm_method)
-    relax_val = _validate_relax(relax, norm_method)
-    length_scale_rad, ba, bl, sr = _validate_pde_params(
-        norm_method, rsphere_val, length_scale, blend_alpha, blend_length, spectral_reg
-    )
-    norm_layout = _validate_layout(layout)
-    _validate_lat_order(lat_order)
-    norm_precision = _validate_precision(precision)
+    init_mode, init_val = params.init_mode, params.initial_value
+    rsphere_val = params.rsphere
+    tol_val = params.tol_val
+    max_iter_val = params.max_iter_val
+    relax_val = params.relax_val
+    length_scale_rad = params.length_scale_rad
+    ba = params.blend_alpha
+    bl = params.blend_length
+    sr = params.spectral_reg
+    norm_layout = params.layout
+    norm_precision = params.precision
 
     u_raw, u_ma_mask, _ = _extract_raw_and_ma_mask(u, inplace, norm_precision, "u")
     v_raw, v_ma_mask, _ = _extract_raw_and_ma_mask(v, inplace, norm_precision, "v")

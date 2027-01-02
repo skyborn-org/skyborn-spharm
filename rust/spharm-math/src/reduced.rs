@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use crate::alloc::{try_vec_with_capacity, MAX_GAUSSIAN_NLAT, MAX_REDUCED_NPOINTS};
 use crate::gauss::gaussian_colats_wts;
 use crate::tables::{stream_pbar_nh, ParityTable};
 use crate::SpharmFloat;
@@ -121,7 +122,15 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         if nlat < 3 {
             return Err(format!("pl must contain at least 3 rows, got {nlat}"));
         }
-        let mut offsets = Vec::with_capacity(nlat + 1);
+        if nlat > MAX_GAUSSIAN_NLAT {
+            return Err(format!(
+                "pl must contain at most {MAX_GAUSSIAN_NLAT} rows, got {nlat}"
+            ));
+        }
+        let offsets_cap = nlat
+            .checked_add(1)
+            .ok_or_else(|| format!("pl length is too large: {nlat}"))?;
+        let mut offsets = try_vec_with_capacity(offsets_cap)?;
         offsets.push(0);
         let mut total = 0usize;
         let mut max_nlon = 0usize;
@@ -129,7 +138,14 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
             if row_nlon < 1 {
                 return Err(format!("pl[{idx}] must be >= 1, got {row_nlon}"));
             }
-            total += row_nlon;
+            total = total
+                .checked_add(row_nlon)
+                .ok_or_else(|| "sum(pl) overflowed usize".to_string())?;
+            if total > MAX_REDUCED_NPOINTS {
+                return Err(format!(
+                    "sum(pl) exceeds maximum supported reduced grid size ({MAX_REDUCED_NPOINTS})"
+                ));
+            }
             if row_nlon > max_nlon {
                 max_nlon = row_nlon;
             }
