@@ -12,6 +12,8 @@
 
 use std::f64::consts::PI;
 
+use crate::alloc::{try_vec_filled, try_vec_with_capacity, MAX_GEODESIC_M};
+
 /// Spherical to Cartesian conversion.
 ///
 /// Parameters: `r` radius, `theta` colatitude in radians, `phi` longitude in radians. Returns
@@ -103,14 +105,30 @@ pub fn icosahedral_geodesic(m: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
     if m < 2 {
         return Err(format!("m must be >= 2, got {m}"));
     }
+    if m > MAX_GEODESIC_M {
+        return Err(format!("m must be <= {MAX_GEODESIC_M}, got {m}"));
+    }
 
     // idp = m + m - 1 and jdp = m are the leading dimensions of the Fortran arrays x, y, z(idp, jdp, 5).
-    let idp = 2 * m - 1;
+    let idp = m
+        .checked_mul(2)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| format!("m is too large: {m}"))?;
     let jdp = m;
-    let len = idp * jdp * 5;
-    let mut x = vec![0.0_f64; len];
-    let mut y = vec![0.0_f64; len];
-    let mut z = vec![0.0_f64; len];
+    let len = idp
+        .checked_mul(jdp)
+        .and_then(|v| v.checked_mul(5))
+        .ok_or_else(|| format!("m is too large: {m}"))?;
+    let m_minus_1 = m - 1;
+    let total_points = m_minus_1
+        .checked_mul(m_minus_1)
+        .and_then(|v| v.checked_mul(10))
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| format!("m is too large: {m}"))?;
+
+    let mut x = try_vec_filled(0.0_f64, len)?;
+    let mut y = try_vec_filled(0.0_f64, len)?;
+    let mut z = try_vec_filled(0.0_f64, len)?;
 
     // 0-based indexer corresponding to Fortran (j, i, k) in (idp, jdp, 5)
     let idx = |j: usize, i: usize, k: usize| -> usize { (k * jdp + i) * idp + j };
@@ -234,9 +252,8 @@ pub fn icosahedral_geodesic(m: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
         }
     }
 
-    let total_points = 10 * (m - 1) * (m - 1) + 2;
-    let mut lats = Vec::with_capacity(total_points);
-    let mut lons = Vec::with_capacity(total_points);
+    let mut lats = try_vec_with_capacity::<f32>(total_points)?;
+    let mut lons = try_vec_with_capacity::<f32>(total_points)?;
     lats.push(90.0_f32);
     lats.push(-90.0_f32);
     lons.push(0.0_f32);

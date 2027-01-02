@@ -27,6 +27,8 @@
 
 use std::f64::consts::PI;
 
+use crate::alloc::{try_vec_filled, MAX_GAUSSIAN_NLAT};
+
 /// Kahan compensated summation for improved accuracy on large arrays.
 ///
 /// No direct Fortran counterpart. The Fortran `gaqd` accumulates the weight sum with a plain loop
@@ -76,17 +78,27 @@ fn kahan_sum(values: &[f64]) -> f64 {
 ///
 /// Difference from Fortran: 0-based indexing (`cp[j - 1]` is Fortran `cp(j)`), and the vectors have
 /// exactly `(n + 1) / 2` entries instead of the `n/2 + 1` dimension declared in Fortran.
-fn cpdp(n: usize) -> (f64, Vec<f64>, Vec<f64>) {
-    let ncp = (n + 1) / 2;
-    let mut cp = vec![0.0_f64; ncp];
-    let mut dcp = vec![0.0_f64; ncp];
+fn cpdp(n: usize) -> Result<(f64, Vec<f64>, Vec<f64>), String> {
+    let ncp = n
+        .checked_add(1)
+        .map(|v| v / 2)
+        .ok_or_else(|| format!("nlat is too large: {n}"))?;
+    let n_plus_1 = n
+        .checked_add(1)
+        .ok_or_else(|| format!("nlat is too large: {n}"))?;
+    let two_n_plus_1 = n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| format!("nlat is too large: {n}"))?;
+    let mut cp = try_vec_filled(0.0_f64, ncp)?;
+    let mut dcp = try_vec_filled(0.0_f64, ncp)?;
 
     // Recurrence state: the four running terms t1..t4 form the ratio t1*t2/(t3*t4) used for each
     // backward step (Fortran `t1 = -1`, `t2 = n + 1`, `t3 = 0`, `t4 = 2n + 1`).
     let mut t1 = -1.0_f64;
-    let mut t2 = (n + 1) as f64;
+    let mut t2 = n_plus_1 as f64;
     let mut t3 = 0.0_f64;
-    let mut t4 = (2 * n + 1) as f64;
+    let mut t4 = two_n_plus_1 as f64;
 
     let cz;
     if n % 2 == 0 {
@@ -126,7 +138,7 @@ fn cpdp(n: usize) -> (f64, Vec<f64>, Vec<f64>) {
         }
     }
 
-    (cz, cp, dcp)
+    Ok((cz, cp, dcp))
 }
 
 /// Evaluate $P_n(\cos\theta)$ and $dP_n(\cos\theta)/d\theta$ matching SPHEREPACK `tpdp`.
@@ -232,6 +244,9 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
     if nlat == 0 {
         return Err("nlat must be >= 1".to_string());
     }
+    if nlat > MAX_GAUSSIAN_NLAT {
+        return Err(format!("nlat must be <= {MAX_GAUSSIAN_NLAT}, got {nlat}"));
+    }
 
     // Compute weights and points analytically when nlat = 1, 2 (Fortran `gaqd` does the same).
     if nlat == 1 {
@@ -242,8 +257,18 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
         return Ok((vec![x.acos(), (-x).acos()], vec![1.0, 1.0]));
     }
 
-    let mut theta = vec![0.0_f64; nlat];
-    let mut wts = vec![0.0_f64; nlat];
+    let nhalf = nlat
+        .checked_add(1)
+        .map(|v| v / 2)
+        .ok_or_else(|| format!("nlat is too large: {nlat}"))?;
+    let two_nlat_plus_1 = nlat
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| format!("nlat is too large: {nlat}"))?;
+    let two_nlat_plus_1_f = two_nlat_plus_1 as f64;
+
+    let mut theta = try_vec_filled(0.0_f64, nlat)?;
+    let mut wts = try_vec_filled(0.0_f64, nlat)?;
 
     // Newton tolerance eps = (machine eps)^(3/4), Fortran: `eps = sqrt(dzeps(1.0d0)); eps = eps*sqrt(eps)`.
     let eps_sqrt = f64::EPSILON.sqrt();
@@ -252,10 +277,9 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
     // mnlat: parity of nlat (1 = odd, an equatorial point exists). ns2: points per hemisphere excluding the equator. nhalf: points in the northern half including the equator.
     let mnlat = nlat % 2;
     let ns2 = nlat / 2;
-    let nhalf = (nlat + 1) / 2;
 
     // Fourier coefficients of P_nlat and its derivative (Fortran stores them in theta(ns2+1) and wts(ns2+1) as scratch).
-    let (cz, cp, dcp) = cpdp(nlat);
+    let (cz, cp, dcp) = cpdp(nlat)?;
 
     // dtheta: nominal point spacing near the equator. dthalf: half of it. cmax: largest Newton correction allowed per step (0.2 * dtheta).
     let dtheta = pis2 / (nhalf as f64);
@@ -311,9 +335,9 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
         let sin_z = zlast.sin();
         if sin_z.abs() > f64::EPSILON * 1000.0 {
             let denom = dpb + pb * zlast.cos() / sin_z;
-            wts[idx] = ((2 * nlat + 1) as f64) / (denom * denom);
+            wts[idx] = two_nlat_plus_1_f / (denom * denom);
         } else {
-            wts[idx] = ((2 * nlat + 1) as f64) / (dpb * dpb);
+            wts[idx] = two_nlat_plus_1_f / (dpb * dpb);
         }
 
         // Starting guess for the next root: after the first root use 3*zero - pi, afterwards linear extrapolation zero + zero - zprev (Fortran lines `if(nix.eq.nhalf-1) zero = 3.0*zero-pi` and `if(nix.lt.nhalf-1) zero = zero+zero-zprev`).
@@ -333,7 +357,7 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
     if mnlat != 0 {
         theta[nhalf - 1] = pis2;
         let (_pb, dpb) = tpdp(nlat, pis2, cz, &cp, &dcp);
-        wts[nhalf - 1] = ((2 * nlat + 1) as f64) / (dpb * dpb);
+        wts[nhalf - 1] = two_nlat_plus_1_f / (dpb * dpb);
     }
 
     // Mirror the northern half: wts(nlat - i + 1) = wts(i) and theta(nlat - i + 1) = pi - theta(i) (1-based Fortran indices).
@@ -365,11 +389,10 @@ pub fn gaussian_colats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> 
 /// length `nlat`; the weights are those of [`gaussian_colats_wts`] and sum to 2. Errors are propagated
 /// from [`gaussian_colats_wts`].
 pub fn gaussian_lats_wts(nlat: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let (colats, wts) = gaussian_colats_wts(nlat)?;
+    let (mut lats, wts) = gaussian_colats_wts(nlat)?;
     let rad_to_deg = 180.0 / PI;
-    let lats = colats
-        .into_iter()
-        .map(|th| 90.0 - th * rad_to_deg)
-        .collect();
+    for th in &mut lats {
+        *th = 90.0 - *th * rad_to_deg;
+    }
     Ok((lats, wts))
 }

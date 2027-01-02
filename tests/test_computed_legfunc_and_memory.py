@@ -441,3 +441,41 @@ def test_synthesis_fallible_output_allocation(dtype: type, huge_nt: int) -> None
         sht.getgrad(spec)
     with pytest.raises((MemoryError, OverflowError)):
         sht.getgrad_pair(spec, spec)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_regular_computed_multitile_matches_stored_and_zero_table_bytes(
+    dtype: np.dtype,
+) -> None:
+    """Verify multi-tile regular-grid computed scalar/vector batches match stored with zero cached tables."""
+    # At nlat=256, nlon=512 in f64, nt=34 exceeds both the old compute_tile_size cap and the 64 MiB
+    # compact vector Fourier budget, exercising the single-pass multi-tile regular OTF path.
+    nlat, nlon, nt = 256, 512, 34
+    ntrunc = nlat - 1
+    rng = np.random.default_rng(202612)
+
+    stored = Spharmt(nlon, nlat, gridtype="regular", legfunc="stored", layout="c")
+    computed = Spharmt(nlon, nlat, gridtype="regular", legfunc="computed", layout="c")
+
+    s_grid = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+    u_grid = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+    v_grid = rng.standard_normal((nt, nlat, nlon)).astype(dtype)
+
+    s_ref = stored.grdtospec(s_grid, ntrunc=ntrunc)
+    s_cmp = computed.grdtospec(s_grid, ntrunc=ntrunc)
+    _assert_close(s_cmp, s_ref, dtype)
+
+    vrt_ref, div_ref = stored.getvrtdivspec(u_grid, v_grid, ntrunc=ntrunc)
+    vrt_cmp, div_cmp = computed.getvrtdivspec(u_grid, v_grid, ntrunc=ntrunc)
+    _assert_close(vrt_cmp, vrt_ref, dtype, scale=10.0)
+    _assert_close(div_cmp, div_ref, dtype, scale=10.0)
+
+    vrt_only_ref = stored.getvrtspec(u_grid, v_grid, ntrunc=ntrunc)
+    vrt_only_cmp = computed.getvrtspec(u_grid, v_grid, ntrunc=ntrunc)
+    _assert_close(vrt_only_cmp, vrt_only_ref, dtype, scale=10.0)
+
+    div_only_ref = stored.getdivspec(u_grid, v_grid, ntrunc=ntrunc)
+    div_only_cmp = computed.getdivspec(u_grid, v_grid, ntrunc=ntrunc)
+    _assert_close(div_only_cmp, div_only_ref, dtype, scale=10.0)
+
+    assert computed._core._cached_table_bytes() == 0

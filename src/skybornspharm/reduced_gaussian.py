@@ -15,18 +15,16 @@ from .spherical_harmonics import (
     ComplexArray,
     FloatArray,
     MissingPolicy,
+    Spharmt,
     ValidationError,
-    _apply_lap_operator_shared,
     _call_backend,
-    _gridfill_module,
     _prepare_paired_spectral_2d,
     _prepare_spectral_2d,
-    _preprocess_scalar_missing_shared,
-    _preprocess_uv_missing_shared,
     _resolve_lat_order,
     _resolve_public_complex_dtype,
     _resolve_public_real_dtype,
     _restore_spectral_nd,
+    _TransformCommonMixin,
     _validate_gridfill_kwargs,
     _validate_layout,
     _validate_missing_policy,
@@ -47,6 +45,7 @@ _private_vars = (
     "rsphere",
     "gridtype",
     "legfunc",
+    "max_ntrunc",
     "precision",
     "layout",
     "lat_order",
@@ -55,7 +54,7 @@ _private_vars = (
 )
 
 
-class ReducedGaussianSpharmt:
+class ReducedGaussianSpharmt(_TransformCommonMixin):
     """
     Spherical harmonic transforms for packed reduced Gaussian grids.
 
@@ -76,6 +75,7 @@ class ReducedGaussianSpharmt:
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         self.pl = self._validate_pl(pl)
         self.nlat = int(self.pl.size)
@@ -83,6 +83,7 @@ class ReducedGaussianSpharmt:
         self.rsphere = float(rsphere)
         self.gridtype = "reduced_gaussian"
         self.legfunc = self._validate_legfunc(legfunc)
+        self.max_ntrunc = Spharmt._validate_max_ntrunc(self.nlat, max_ntrunc)
         self.precision = self._validate_precision(precision)
         self.layout = _validate_layout(layout)
         self.lat_order, self.south_to_north = _resolve_lat_order(
@@ -91,8 +92,10 @@ class ReducedGaussianSpharmt:
         self.missing_policy = _validate_missing_policy(missing_policy)
         self.gridfill_kwargs = _validate_gridfill_kwargs(gridfill_kwargs)
 
-        if self.rsphere <= 0.0:
-            raise ValidationError(f"rsphere must be positive, got {rsphere}")
+        if not math.isfinite(self.rsphere) or self.rsphere <= 0.0:
+            raise ValidationError(
+                f"rsphere must be positive and finite, got {rsphere}"
+            )
 
         self._core = _call_backend(
             _spharm_rs.RustReducedSpharmCore,
@@ -142,22 +145,29 @@ class ReducedGaussianSpharmt:
         del self.__dict__[key]
 
     def __repr__(self) -> str:
+        if getattr(self, "max_ntrunc", self.nlat - 1) == self.nlat - 1:
+            return (
+                f"{type(self).__name__}(nlat={self.nlat:d}, "
+                f"npoints={self.npoints:d}, rsphere={self.rsphere:e}, "
+                f"precision='{self.precision}')"
+            )
         return (
             f"{type(self).__name__}(nlat={self.nlat:d}, "
             f"npoints={self.npoints:d}, rsphere={self.rsphere:e}, "
-            f"precision='{self.precision}')"
+            f"precision='{self.precision}', max_ntrunc={self.max_ntrunc:d})"
         )
 
     def close(self) -> None:
         """Compatibility no-op for callers that manage transform lifetimes."""
 
     def _validate_ntrunc(self, ntrunc: int | None) -> int:
+        max_allowed = getattr(self, "max_ntrunc", self.nlat - 1)
         if ntrunc is None:
-            return self.nlat - 1
+            return max_allowed
         ntrunc = int(ntrunc)
-        if ntrunc < 0 or ntrunc > self.nlat - 1:
+        if ntrunc < 0 or ntrunc > max_allowed:
             raise ValidationError(
-                f"ntrunc must be between 0 and {self.nlat - 1}, got {ntrunc}"
+                f"ntrunc must be between 0 and {max_allowed}, got {ntrunc}"
             )
         return ntrunc
 
@@ -265,7 +275,7 @@ class ReducedGaussianSpharmt:
         return _prepare_spectral_2d(
             arr,
             self.layout,
-            self.nlat - 1,
+            getattr(self, "max_ntrunc", self.nlat - 1),
             self.precision,
             operation_name,
             target_dtype=target_dtype,
@@ -580,211 +590,11 @@ class ReducedGaussianSpharmt:
         )
         return inv if c_order else inv.T
 
-    def _apply_lap_operator(
-        self,
-        dataspec: ComplexArray,
-        backend_fn: Any,
-        backend_op_name: str,
-        operation_name: str,
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, backend_fn, backend_op_name, operation_name
-        )
+    def _gridfill_pl(self) -> IntArray | None:
+        return self.pl
 
-    def _invlapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_invlapspec"
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, _spharm_rs.invlap, "invlap", operation_name
-        )
-
-    def _lapspec(
-        self, dataspec: ComplexArray, operation_name: str = "_lapspec"
-    ) -> ComplexArray:
-        return _apply_lap_operator_shared(
-            self, dataspec, _spharm_rs.lap, "lap", operation_name
-        )
-
-    def _preprocess_scalar_missing(
-        self,
-        datagrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> FloatArray:
-        return _preprocess_scalar_missing_shared(
-            self, datagrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def _preprocess_uv_missing(
-        self,
-        ugrid: FloatArray,
-        vgrid: FloatArray,
-        operation_name: str,
-        missing_policy: MissingPolicy | None = None,
-        gridfill_kwargs: Mapping[str, Any] | None = None,
-    ) -> tuple[FloatArray, FloatArray]:
-        return _preprocess_uv_missing_shared(
-            self, ugrid, vgrid, operation_name, missing_policy, gridfill_kwargs
-        )
-
-    def fill_missing(
-        self,
-        data: FloatArray,
-        *,
-        mask: Any | None = None,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in a packed reduced Gaussian scalar field."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_impl(
-            data,
-            mask=mask,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _for_transform=_for_transform,
-        )
-
-    def fill_missing_uv(
-        self,
-        u: FloatArray,
-        v: FloatArray,
-        *,
-        mask: Any | None = None,
-        mask_u: Any | None = None,
-        mask_v: Any | None = None,
-        method: str = "auto",
-        vector_mode: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        inplace: bool = False,
-        return_info: bool = False,
-        plan: Any | None = None,
-        _for_transform: bool = False,
-    ) -> Any:
-        """Fill missing values in packed reduced Gaussian vector winds ``(u, v)``."""
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf._gridfill_vector_impl(
-            u,
-            v,
-            mask=mask,
-            mask_u=mask_u,
-            mask_v=mask_v,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            vector_mode=vector_mode,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            inplace=inplace,
-            return_info=return_info,
-            plan=plan,
-            _core=self._core,
-            _for_transform=_for_transform,
-        )
-
-    def gridfill_plan(
-        self,
-        mask: Any,
-        *,
-        method: str = "auto",
-        init: str = "zonal_mean",
-        initial_value: float = 0.0,
-        tol: str | float = "auto",
-        max_iter: str | int = "auto",
-        relax: float | None = None,
-        length_scale: float | None = None,
-        blend_alpha: float = 0.5,
-        blend_length: float = 0.05,
-        ntrunc: int | None = None,
-        spectral_reg: float = 1e-6,
-        vector_mode: str = "auto",
-    ) -> Any:
-        """Build a reusable `GridFillPlan` bound to this reduced Gaussian transform."""
-        mask_arr = np.asarray(mask, dtype=bool)
-        if mask_arr.shape != (self.npoints,):
-            raise ValidationError(
-                f"gridfill_plan mask must have shape ({self.npoints},), got {mask_arr.shape}"
-            )
-        gf = _gridfill_module()
-        lat_ord = "south_to_north" if self.south_to_north else "north_to_south"
-        return gf.GridFillPlan(
-            mask_arr,
-            gridtype="reduced_gaussian",
-            pl=self.pl,
-            rsphere=self.rsphere,
-            method=method,
-            init=init,
-            initial_value=initial_value,
-            tol=tol,
-            max_iter=max_iter,
-            relax=relax,
-            length_scale=length_scale,
-            blend_alpha=blend_alpha,
-            blend_length=blend_length,
-            ntrunc=ntrunc,
-            spectral_reg=spectral_reg,
-            layout=self.layout,
-            lat_order=lat_ord,
-            precision=self.precision,
-            vector_mode=vector_mode,
-            _core=self._core,
-        )
+    def _gridfill_plan_mask_shape(self) -> tuple[int, ...]:
+        return (self.npoints,)
 
     # Public API
     def grdtospec(
@@ -1072,22 +882,6 @@ class ReducedGaussianSpharmt:
             self._restore_grid_output(bv, resolved_layout, batch_shape),
         )
 
-    def invlapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlapspec")
-
-    def invlap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the inverse spherical Laplacian to spectral coefficients."""
-        return self._invlapspec(dataspec, "invlap")
-
-    def lapspec(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lapspec")
-
-    def lap(self, dataspec: ComplexArray) -> ComplexArray:
-        """Apply the forward spherical Laplacian to spectral coefficients."""
-        return self._lapspec(dataspec, "lap")
-
     def _psichi_spec_2d(
         self,
         ugrid: FloatArray,
@@ -1360,7 +1154,7 @@ class ReducedGaussianSpharmt:
         spec_2d = _call_backend(
             self._core.grdtospec,
             grid_2d,
-            ntrunc=self.nlat - 1,
+            ntrunc=self.max_ntrunc,
             south_to_north=self.south_to_north,
             operation_name="reduced Gaussian specsmooth grdtospec",
         )
@@ -1393,6 +1187,7 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
         lat: FloatArray | None = None,
         missing_policy: MissingPolicy = "error",
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        max_ntrunc: int | None = None,
     ) -> None:
         super().__init__(
             pl=pl,
@@ -1404,4 +1199,5 @@ class ReducedGaussianTransform(ReducedGaussianSpharmt):
             lat=lat,
             missing_policy=missing_policy,
             gridfill_kwargs=gridfill_kwargs,
+            max_ntrunc=max_ntrunc,
         )
