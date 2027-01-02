@@ -30,6 +30,7 @@ jobs:
   changes:
     name: Plan CI scope
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       rust_quality: ${{ steps.plan.outputs.rust_quality }}
@@ -95,6 +96,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust_quality == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -150,6 +152,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.rust_os_matrix) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -217,6 +220,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -294,6 +298,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:

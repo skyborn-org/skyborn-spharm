@@ -114,6 +114,13 @@ DEPENDABOT_ECOSYSTEM_RE = re.compile(
     r"^\s*-?\s*package-ecosystem\s*:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$"
 )
 
+MAX_WORKFLOW_JOB_TIMEOUT_MINUTES = 60
+_YAML_KEY_RE = re.compile(
+    r"""^(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9_.-]+))\s*:(?:\s*(.*))?$"""
+)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d+|\d+[+-]?|[+-])?$")
+_INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
+
 CPD_SKIP_DIRS = {"tests", "target", "tools", "fortran_ref", "assets"}
 PYTHON_TOKEN_RE = re.compile(
     r"#[^\n]*"
@@ -900,6 +907,158 @@ def run_cpd(
     return True, []
 
 
+def _strip_yaml_inline_comment(value: str) -> str:
+    """Strip trailing unquoted YAML `# ...` comment and surrounding whitespace."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or value[idx - 1].isspace():
+                return value[:idx].strip()
+    return value.strip()
+
+
+def check_workflow_job_timeouts_source(source: str, label: str) -> list[str]:
+    """Require every runnable GitHub Actions job to set timeout-minutes in 1..60."""
+    errors: list[str] = []
+    in_jobs = False
+    job_indent: int | None = None
+    prop_indent: int | None = None
+    block_indent: int | None = None
+
+    cur_job_id: str | None = None
+    cur_job_line = 0
+    cur_has_uses = False
+    cur_has_runs_on = False
+    cur_timeout: tuple[int, str] | None = None
+
+    def _flush_job() -> None:
+        if cur_job_id is None:
+            return
+        if cur_has_uses and not cur_has_runs_on:
+            return
+        if cur_timeout is None:
+            errors.append(
+                f"{label}:{cur_job_line}: workflow job '{cur_job_id}' must declare "
+                f"'timeout-minutes' (1..{MAX_WORKFLOW_JOB_TIMEOUT_MINUTES})"
+            )
+            return
+        timeout_line, raw_val = cur_timeout
+        if not _INT_LITERAL_RE.fullmatch(raw_val):
+            errors.append(
+                f"{label}:{timeout_line}: workflow job '{cur_job_id}' has invalid "
+                f"timeout-minutes={raw_val!r} "
+                f"(expected integer 1..{MAX_WORKFLOW_JOB_TIMEOUT_MINUTES})"
+            )
+            return
+        minutes = int(raw_val)
+        if minutes <= 0 or minutes > MAX_WORKFLOW_JOB_TIMEOUT_MINUTES:
+            errors.append(
+                f"{label}:{timeout_line}: workflow job '{cur_job_id}' has invalid "
+                f"timeout-minutes={minutes} "
+                f"(expected integer 1..{MAX_WORKFLOW_JOB_TIMEOUT_MINUTES})"
+            )
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+
+        if indent == 0:
+            if stripped in ("---", "..."):
+                continue
+            match = _YAML_KEY_RE.match(stripped)
+            key = (
+                (match.group(1) or match.group(2) or match.group(3)) if match else None
+            )
+            if in_jobs:
+                _flush_job()
+                cur_job_id = None
+                in_jobs = False
+                job_indent = None
+                prop_indent = None
+            if key == "jobs":
+                in_jobs = True
+            continue
+
+        if not in_jobs:
+            continue
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            _flush_job()
+            match = _YAML_KEY_RE.match(stripped)
+            if match:
+                cur_job_id = match.group(1) or match.group(2) or match.group(3)
+                cur_job_line = lineno
+                cur_has_uses = False
+                cur_has_runs_on = False
+                cur_timeout = None
+                prop_indent = None
+            else:
+                cur_job_id = None
+                prop_indent = None
+            continue
+
+        if cur_job_id is None or indent < job_indent:
+            continue
+
+        if prop_indent is None:
+            prop_indent = indent
+
+        if indent == prop_indent:
+            match = _YAML_KEY_RE.match(stripped)
+            if not match:
+                continue
+            key = match.group(1) or match.group(2) or match.group(3)
+            raw_val = _strip_yaml_inline_comment(match.group(4) or "")
+            if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_val):
+                block_indent = prop_indent
+            if key == "uses":
+                cur_has_uses = True
+            elif key == "runs-on":
+                cur_has_runs_on = True
+            elif key == "timeout-minutes":
+                cur_timeout = (lineno, raw_val)
+
+    if in_jobs:
+        _flush_job()
+    return errors
+
+
+def scan_workflow_job_timeouts(root: pathlib.Path) -> list[str]:
+    """Fail if any runnable workflow job omits or misconfigures timeout-minutes."""
+    workflows_dir = root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, (".github/workflows",)):
+        if path.parent != workflows_dir or path.suffix.lower() not in {".yml", ".yaml"}:
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_workflow_job_timeouts_source(text, rel))
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -909,6 +1068,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_dead_code_allows(root))
     errors.extend(scan_test_naming(root))
     errors.extend(scan_dependabot_config(root))
+    errors.extend(scan_workflow_job_timeouts(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors

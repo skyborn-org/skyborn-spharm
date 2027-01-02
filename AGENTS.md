@@ -14,7 +14,13 @@ When checking against a base branch or running copy-paste duplication checks, ma
 python3 -B tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 0.5
 ```
 
-The guardrail script uses only the Python standard library and verifies privacy/local-path hygiene, lazy import boundaries, `#[allow(dead_code)]` bans, test naming, PR-diff safety checks, and `.github/dependabot.yml` (`version: 2` with `cargo`, `pip`, and `github-actions` ecosystems).
+The guardrail script uses only the Python standard library and verifies privacy/local-path hygiene, lazy import boundaries, `#[allow(dead_code)]` bans, test naming, PR-diff safety checks, `.github/dependabot.yml` (`version: 2` with `cargo`, `pip`, and `github-actions` ecosystems), and workflow job `timeout-minutes` bounds.
+
+### Workflow Job Timeouts
+
+- Every runnable GitHub Actions job under `.github/workflows/*.yml` and `.github/workflows/*.yaml` must declare an explicit positive integer `timeout-minutes` value of `60` or less.
+- Reusable workflow caller jobs that declare `uses:` without `runs-on:` are exempt because GitHub Actions forbids `timeout-minutes` on caller jobs.
+- Keep `src/`, `tests/`, and `tools/` free of `__pycache__/`, `*.pyc`, `.pytest_cache/`, `.ruff_cache/`, and `.mypy_cache/`.
 
 ## Python and Rust Checks
 
