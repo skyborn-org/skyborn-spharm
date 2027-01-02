@@ -130,25 +130,52 @@ where
     }
 }
 
-/// Borrow a numpy `Complex<T>` array as a contiguous slice; zero-copy when contiguous, otherwise copy into `own` first.
+/// Borrow a numpy array as a contiguous slice; zero-copy when C-contiguous, otherwise
+/// compute element and byte counts with checked arithmetic and fallibly copy into `own`.
+///
+/// No direct Fortran counterpart.
+fn borrow_contiguous_slice<'a, T, D>(
+    arr: &'a PyReadonlyArray<'_, T, D>,
+    own: &'a mut Vec<T>,
+    kind: &str,
+) -> PyResult<&'a [T]>
+where
+    T: Copy + numpy::Element,
+    D: Dimension,
+{
+    if arr.is_c_contiguous() {
+        if let Ok(sl) = arr.as_slice() {
+            return Ok(sl);
+        }
+    }
+    let shape = arr.shape();
+    let len = checked_shape_len(shape, kind).map_err(grid_alloc_err_to_py)?;
+    let desc = format!("{kind} shape {shape:?}");
+    let bytes = checked_alloc_bytes::<T>(len, &desc).map_err(grid_alloc_err_to_py)?;
+    own.clear();
+    own.try_reserve_exact(len).map_err(|err| {
+        PyMemoryError::new_err(format!(
+            "failed to allocate {bytes} bytes for {desc}: {err}"
+        ))
+    })?;
+    own.extend(arr.as_array().iter().copied());
+    Ok(own.as_slice())
+}
+
+/// Borrow a numpy `Complex<T>` array as a contiguous slice; zero-copy when contiguous, otherwise
+/// fallibly copy into `own` first.
 ///
 /// No direct Fortran counterpart.
 fn borrow_complex_slice<'a, T, D>(
     arr: &'a PyReadonlyArray<'_, Complex<T>, D>,
     own: &'a mut Vec<Complex<T>>,
-) -> &'a [Complex<T>]
+) -> PyResult<&'a [Complex<T>]>
 where
     T: crate::precision::ShtFloat,
     Complex<T>: numpy::Element,
     D: Dimension,
 {
-    if arr.is_c_contiguous() {
-        if let Ok(sl) = arr.as_slice() {
-            return sl;
-        }
-    }
-    *own = arr.as_array().iter().copied().collect();
-    own.as_slice()
+    borrow_contiguous_slice(arr, own, "spectral array")
 }
 
 /// Convert an engine error message into a Python `MemoryError` (for allocation failures) or
@@ -167,6 +194,64 @@ enum GridAllocError {
     OutOfMemory(String),
 }
 
+fn grid_alloc_err_to_py(err: GridAllocError) -> PyErr {
+    match err {
+        GridAllocError::Overflow(msg) => PyOverflowError::new_err(msg),
+        GridAllocError::OutOfMemory(msg) => PyMemoryError::new_err(msg),
+    }
+}
+
+/// Compute the product of `shape` dimensions with checked arithmetic.
+fn checked_shape_len(shape: &[usize], kind: &str) -> Result<usize, GridAllocError> {
+    shape.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim).ok_or_else(|| {
+            GridAllocError::Overflow(format!(
+                "{kind} element count overflows usize for shape {shape:?}"
+            ))
+        })
+    })
+}
+
+/// Check that `len * size_of::<T>()` does not overflow `usize` or exceed `isize::MAX`.
+fn checked_alloc_bytes<T>(len: usize, desc: &str) -> Result<usize, GridAllocError> {
+    len.checked_mul(std::mem::size_of::<T>())
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            GridAllocError::Overflow(format!("{desc} byte size overflows allocation limit"))
+        })
+}
+
+/// Fallibly allocate an empty `Vec<T>` with exact capacity `len` after checking byte-size limits.
+fn try_alloc_vec_with_capacity_inner<T>(len: usize, desc: &str) -> Result<Vec<T>, GridAllocError> {
+    let bytes = checked_alloc_bytes::<T>(len, desc)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        GridAllocError::OutOfMemory(format!(
+            "failed to allocate {bytes} bytes for {desc}: {err}"
+        ))
+    })?;
+    Ok(buf)
+}
+
+/// Compute `nt * ncols` with checked arithmetic, ensure the byte size fits within Rust's
+/// `isize::MAX` allocation limit, and fallibly allocate a zero-filled `Vec<T>`.
+fn try_alloc_zeroed_2d_buf_inner<T: Copy>(
+    nt: usize,
+    ncols: usize,
+    zero: T,
+    kind: &str,
+) -> Result<Vec<T>, GridAllocError> {
+    let len = nt.checked_mul(ncols).ok_or_else(|| {
+        GridAllocError::Overflow(format!(
+            "{kind} element count overflows usize for shape ({nt}, {ncols})"
+        ))
+    })?;
+    let desc = format!("{kind} shape ({nt}, {ncols})");
+    let mut buf = try_alloc_vec_with_capacity_inner::<T>(len, &desc)?;
+    buf.resize(len, zero);
+    Ok(buf)
+}
+
 /// Compute `nt * nlat * nlon` with checked arithmetic, ensure the byte size fits within Rust's
 /// `isize::MAX` allocation limit, and fallibly allocate a zero-filled `Vec<T>`.
 fn try_alloc_zeroed_grid_buf_inner<T: Copy>(
@@ -183,20 +268,8 @@ fn try_alloc_zeroed_grid_buf_inner<T: Copy>(
                 "output grid element count overflows usize for shape ({nt}, {nlat}, {nlon})"
             ))
         })?;
-    let bytes = len
-        .checked_mul(std::mem::size_of::<T>())
-        .filter(|&b| isize::try_from(b).is_ok())
-        .ok_or_else(|| {
-            GridAllocError::Overflow(format!(
-                "output grid byte size overflows allocation limit for shape ({nt}, {nlat}, {nlon})"
-            ))
-        })?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len).map_err(|err| {
-        GridAllocError::OutOfMemory(format!(
-            "failed to allocate {bytes} bytes for output grid shape ({nt}, {nlat}, {nlon}): {err}"
-        ))
-    })?;
+    let desc = format!("output grid shape ({nt}, {nlat}, {nlon})");
+    let mut buf = try_alloc_vec_with_capacity_inner::<T>(len, &desc)?;
     buf.resize(len, zero);
     Ok(buf)
 }
@@ -208,10 +281,17 @@ fn try_alloc_grid_buf<T: crate::precision::ShtFloat>(
     nlat: usize,
     nlon: usize,
 ) -> PyResult<Vec<T>> {
-    try_alloc_zeroed_grid_buf_inner(nt, nlat, nlon, T::ZERO).map_err(|err| match err {
-        GridAllocError::Overflow(msg) => PyOverflowError::new_err(msg),
-        GridAllocError::OutOfMemory(msg) => PyMemoryError::new_err(msg),
-    })
+    try_alloc_zeroed_grid_buf_inner(nt, nlat, nlon, T::ZERO).map_err(grid_alloc_err_to_py)
+}
+
+/// Checked fallible allocation of a `(nt, nmdim)` output spectral buffer, mapping arithmetic
+/// overflow to Python `OverflowError` and allocation failure to Python `MemoryError`.
+fn try_alloc_spec_buf<T: crate::precision::ShtFloat>(
+    nt: usize,
+    nmdim: usize,
+) -> PyResult<Vec<Complex<T>>> {
+    try_alloc_zeroed_2d_buf_inner(nt, nmdim, T::complex_zero(), "output spectral")
+        .map_err(grid_alloc_err_to_py)
 }
 
 /// Checked fallible allocation of four `(nt, nlat, nlon)` output grid buffers.
@@ -388,6 +468,23 @@ fn to_py_grid2<'py, T: numpy::Element>(
         .unbind())
 }
 
+/// Fallibly promote a `float32` `ArrayView` to an owned `float64` `Array` with checked element
+/// and byte counts so oversized or broadcast inputs raise `OverflowError`/`MemoryError`.
+fn try_promote_f32_to_f64_inner<D: Dimension>(
+    view: ArrayView<'_, f32, D>,
+) -> Result<Array<f64, D>, GridAllocError> {
+    let shape = view.shape();
+    let len = checked_shape_len(shape, "promoted float64 array")?;
+    let desc = format!("promoted float64 array shape {shape:?}");
+    let mut buf = try_alloc_vec_with_capacity_inner::<f64>(len, &desc)?;
+    buf.extend(view.iter().map(|&x| x as f64));
+    Array::from_shape_vec(view.raw_dim(), buf).map_err(|err| {
+        GridAllocError::Overflow(format!(
+            "failed to build promoted float64 array for shape {shape:?}: {err}"
+        ))
+    })
+}
+
 /// Extract a pair of `float32`/`float64` arrays of rank `D`, promoting `float32` to `float64` on mixed dtypes.
 fn dispatch_paired_float<'py, D, F32, F64, R>(
     first: &Bound<'py, PyAny>,
@@ -417,11 +514,11 @@ where
         (Some(u), None, Some(v), None) => on_f64(u.as_array(), v.as_array()),
         (None, Some(u), None, Some(v)) => on_f32(u.as_array(), v.as_array()),
         (Some(u), None, None, Some(v)) => {
-            let vo = v.as_array().mapv(|x| x as f64);
+            let vo = try_promote_f32_to_f64_inner(v.as_array()).map_err(grid_alloc_err_to_py)?;
             on_f64(u.as_array(), vo.view())
         }
         (None, Some(u), Some(v), None) => {
-            let uo = u.as_array().mapv(|x| x as f64);
+            let uo = try_promote_f32_to_f64_inner(u.as_array()).map_err(grid_alloc_err_to_py)?;
             on_f64(uo.view(), v.as_array())
         }
         _ => Err(PyTypeError::new_err(type_err_msg.to_string())),
@@ -434,7 +531,7 @@ const SPEC_OP_DETACH_THRESHOLD: usize = 262_144;
 /// Run a typed 1-D or 2-D spectral operator on `arr`, using an inline zero-initialized `PyArray`
 /// fast path below `SPEC_OP_DETACH_THRESHOLD` elements and releasing the GIL via `py.detach`
 /// for larger inputs.
-fn run_spec_op_array<'py, T, D, V, F>(
+fn run_spec_op_array<'py, T, D, C, V, F>(
     py: Python<'py>,
     arr: &PyReadonlyArray<'py, Complex<T>, D>,
     nt: usize,
@@ -446,15 +543,20 @@ where
     T: crate::precision::ShtFloat,
     Complex<T>: numpy::Element,
     D: Dimension,
-    V: FnOnce(usize) -> PyResult<()>,
-    F: FnOnce(&[Complex<T>], &mut [Complex<T>], usize, usize, usize) + Send,
+    C: Send,
+    V: FnOnce(usize) -> PyResult<C>,
+    F: FnOnce(&[Complex<T>], &mut [Complex<T>], usize, usize, usize, C) + Send,
 {
     let ntrunc = ntrunc_from_nmdim(nmdim).map_err(to_py_err)?;
-    validate(ntrunc)?;
+    let ctx = validate(ntrunc)?;
+    let total = nt.checked_mul(nmdim).ok_or_else(|| {
+        PyOverflowError::new_err(format!(
+            "output spectral element count overflows usize for shape ({nt}, {nmdim})"
+        ))
+    })?;
     let mut own = Vec::new();
-    let src = borrow_complex_slice(arr, &mut own);
+    let src = borrow_complex_slice(arr, &mut own)?;
     let dim = arr.as_array().raw_dim();
-    let total = nt * nmdim;
     if total < SPEC_OP_DETACH_THRESHOLD {
         let out_arr = PyArray::<Complex<T>, D>::zeros(py, dim, false);
         {
@@ -462,12 +564,12 @@ where
             let dst = rw
                 .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            apply(src, dst, nt, nmdim, ntrunc);
+            apply(src, dst, nt, nmdim, ntrunc, ctx);
         }
         return Ok(out_arr.into_any().unbind());
     }
-    let mut dst = vec![T::complex_zero(); total];
-    py.detach(|| apply(src, &mut dst, nt, nmdim, ntrunc));
+    let mut dst = try_alloc_spec_buf::<T>(nt, nmdim)?;
+    py.detach(|| apply(src, &mut dst, nt, nmdim, ntrunc, ctx));
     Ok(Array::from_shape_vec(dim, dst)
         .map_err(|e| PyValueError::new_err(e.to_string()))?
         .into_pyarray(py)
@@ -477,7 +579,7 @@ where
 
 /// Dispatch a 1-D `(nmdim,)` or 2-D `(nt, nmdim)` `complex64`/`complex128` spectral operator,
 /// reporting `ValueError` for ranks other than 1 or 2 before falling back to `TypeError`.
-fn dispatch_spec_op<'py, V, F32, F64>(
+fn dispatch_spec_op<'py, C, V, F32, F64>(
     py: Python<'py>,
     dataspec: &Bound<'py, PyAny>,
     op_name: &str,
@@ -486,9 +588,10 @@ fn dispatch_spec_op<'py, V, F32, F64>(
     on_c64: F64,
 ) -> PyResult<Py<PyAny>>
 where
-    V: FnOnce(usize) -> PyResult<()>,
-    F32: FnOnce(&[Complex<f32>], &mut [Complex<f32>], usize, usize, usize) + Send,
-    F64: FnOnce(&[Complex<f64>], &mut [Complex<f64>], usize, usize, usize) + Send,
+    C: Send,
+    V: FnOnce(usize) -> PyResult<C>,
+    F32: FnOnce(&[Complex<f32>], &mut [Complex<f32>], usize, usize, usize, C) + Send,
+    F64: FnOnce(&[Complex<f64>], &mut [Complex<f64>], usize, usize, usize, C) + Send,
 {
     if let Ok(arr32_1d) = dataspec.extract::<PyReadonlyArray1<'py, Complex32>>() {
         let nmdim = arr32_1d.len();
@@ -626,20 +729,20 @@ where
 {
     match mode {
         VectorMode::VrtDiv => {
-            let mut vrt = vec![T::complex_zero(); nt * nmdim];
-            let mut div = vec![T::complex_zero(); nt * nmdim];
+            let mut vrt = try_alloc_spec_buf::<T>(nt, nmdim)?;
+            let mut div = try_alloc_spec_buf::<T>(nt, nmdim)?;
             maybe_detach(py, detach, || run(Some(&mut vrt), Some(&mut div))).map_err(to_py_err)?;
             let pv = to_py_spec2(py, nt, nmdim, vrt)?;
             let pd = to_py_spec2(py, nt, nmdim, div)?;
             Ok((pv, pd).into_pyobject(py)?.into_any().unbind())
         }
         VectorMode::VrtOnly => {
-            let mut vrt = vec![T::complex_zero(); nt * nmdim];
+            let mut vrt = try_alloc_spec_buf::<T>(nt, nmdim)?;
             maybe_detach(py, detach, || run(Some(&mut vrt), None)).map_err(to_py_err)?;
             to_py_spec2(py, nt, nmdim, vrt)
         }
         VectorMode::DivOnly => {
-            let mut div = vec![T::complex_zero(); nt * nmdim];
+            let mut div = try_alloc_spec_buf::<T>(nt, nmdim)?;
             maybe_detach(py, detach, || run(None, Some(&mut div))).map_err(to_py_err)?;
             to_py_spec2(py, nt, nmdim, div)
         }
@@ -779,25 +882,17 @@ fn specintrp<'py>(
         F64(&'a [f64]),
     }
 
-    // Borrow each input as a contiguous slice when possible, otherwise copy into an owned Vec (non-contiguous numpy view).
+    // Extract both inputs and validate length constraints before allocating/copying non-contiguous views.
     let sp32 = dataspec.extract::<PyReadonlyArray1<'py, Complex32>>().ok();
     let sp64 = if sp32.is_none() {
         dataspec.extract::<PyReadonlyArray1<'py, Complex64>>().ok()
     } else {
         None
     };
-    let mut sp64_own = Vec::new();
-    let mut sp32_own = Vec::new();
-    let (len_s, sp) = if let Some(ref a) = sp32 {
-        (
-            a.len(),
-            SpecBorrow::C32(borrow_complex_slice(a, &mut sp32_own)),
-        )
+    let len_s = if let Some(ref a) = sp32 {
+        a.len()
     } else if let Some(ref a) = sp64 {
-        (
-            a.len(),
-            SpecBorrow::C64(borrow_complex_slice(a, &mut sp64_own)),
-        )
+        a.len()
     } else {
         return Err(PyTypeError::new_err(
             "dataspec must be a 1D complex64 or complex128 numpy array",
@@ -810,26 +905,10 @@ fn specintrp<'py>(
     } else {
         None
     };
-    let lg64_own: Vec<f64>;
-    let lg32_own: Vec<f32>;
-    let (len_l, lg) = if let Some(ref a) = lg32 {
-        let len = a.len();
-        let b = if let Ok(sl) = a.as_slice() {
-            LegBorrow::F32(sl)
-        } else {
-            lg32_own = a.as_array().iter().copied().collect();
-            LegBorrow::F32(&lg32_own)
-        };
-        (len, b)
+    let len_l = if let Some(ref a) = lg32 {
+        a.len()
     } else if let Some(ref a) = lg64 {
-        let len = a.len();
-        let b = if let Ok(sl) = a.as_slice() {
-            LegBorrow::F64(sl)
-        } else {
-            lg64_own = a.as_array().iter().copied().collect();
-            LegBorrow::F64(&lg64_own)
-        };
-        (len, b)
+        a.len()
     } else {
         return Err(PyTypeError::new_err(
             "legfuncs must be a 1D float32 or float64 numpy array",
@@ -843,6 +922,30 @@ fn specintrp<'py>(
         )));
     }
     let ntrunc = ntrunc_from_nmdim(len_s).map_err(to_py_err)?;
+
+    let mut sp64_own = Vec::new();
+    let mut sp32_own = Vec::new();
+    let sp = if let Some(ref a) = sp32 {
+        SpecBorrow::C32(borrow_complex_slice(a, &mut sp32_own)?)
+    } else if let Some(ref a) = sp64 {
+        SpecBorrow::C64(borrow_complex_slice(a, &mut sp64_own)?)
+    } else {
+        return Err(PyTypeError::new_err(
+            "dataspec must be a 1D complex64 or complex128 numpy array",
+        ));
+    };
+
+    let mut lg64_own = Vec::new();
+    let mut lg32_own = Vec::new();
+    let lg = if let Some(ref a) = lg32 {
+        LegBorrow::F32(borrow_contiguous_slice(a, &mut lg32_own, "legfuncs array")?)
+    } else if let Some(ref a) = lg64 {
+        LegBorrow::F64(borrow_contiguous_slice(a, &mut lg64_own, "legfuncs array")?)
+    } else {
+        return Err(PyTypeError::new_err(
+            "legfuncs must be a 1D float32 or float64 numpy array",
+        ));
+    };
     // Release the GIL only for large inputs.
     let detach = len_s >= 65_536;
 
@@ -899,8 +1002,8 @@ fn run_lap_like<'py>(
         dataspec,
         op_name,
         |_| Ok(()),
-        |src, dst, nt, nmdim, ntrunc| apply(src, dst, nt, nmdim, ntrunc, rsphere, inverse),
-        |src, dst, nt, nmdim, ntrunc| apply(src, dst, nt, nmdim, ntrunc, rsphere, inverse),
+        |src, dst, nt, nmdim, ntrunc, ()| apply(src, dst, nt, nmdim, ntrunc, rsphere, inverse),
+        |src, dst, nt, nmdim, ntrunc, ()| apply(src, dst, nt, nmdim, ntrunc, rsphere, inverse),
     )
 }
 
@@ -951,22 +1054,40 @@ fn multsmoothfact<'py>(
     dataspec: &Bound<'py, PyAny>,
     smooth: &Bound<'py, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    #[derive(Copy, Clone)]
-    enum SmoothBorrow<'a> {
-        F32(&'a [f32]),
-        F64(&'a [f64]),
+    enum SmoothData<'a> {
+        F32Slice(&'a [f32]),
+        F32Owned(Vec<f32>),
+        F64Slice(&'a [f64]),
+        F64Owned(Vec<f64>),
+    }
+    fn borrow_smooth_prefix<'a, T: Copy + numpy::Element>(
+        arr: &'a PyReadonlyArray1<'_, T>,
+        needed: usize,
+    ) -> PyResult<Result<&'a [T], Vec<T>>> {
+        if arr.is_c_contiguous() {
+            if let Ok(sl) = arr.as_slice() {
+                return Ok(Ok(sl));
+            }
+        }
+        let desc = format!("smooth prefix length ({needed})");
+        let mut buf =
+            try_alloc_vec_with_capacity_inner::<T>(needed, &desc).map_err(grid_alloc_err_to_py)?;
+        buf.extend(arr.as_array().iter().take(needed).copied());
+        Ok(Err(buf))
     }
     fn apply<T: crate::precision::ShtFloat>(
         src: &[Complex<T>],
-        sm: SmoothBorrow<'_>,
+        sm: &SmoothData<'_>,
         dst: &mut [Complex<T>],
         nt: usize,
         nmdim: usize,
         ntrunc: usize,
     ) {
         match sm {
-            SmoothBorrow::F32(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
-            SmoothBorrow::F64(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+            SmoothData::F32Slice(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+            SmoothData::F32Owned(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+            SmoothData::F64Slice(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
+            SmoothData::F64Owned(s) => apply_multsmoothfact_batch(src, s, dst, nt, nmdim, ntrunc),
         }
     }
 
@@ -976,26 +1097,10 @@ fn multsmoothfact<'py>(
     } else {
         None
     };
-    let sm64_own: Vec<f64>;
-    let sm32_own: Vec<f32>;
-    let (smooth_len, sm) = if let Some(ref a) = sm32 {
-        let len = a.len();
-        let b = if let Ok(sl) = a.as_slice() {
-            SmoothBorrow::F32(sl)
-        } else {
-            sm32_own = a.as_array().iter().copied().collect();
-            SmoothBorrow::F32(&sm32_own)
-        };
-        (len, b)
+    let smooth_len = if let Some(ref a) = sm32 {
+        a.len()
     } else if let Some(ref a) = sm64 {
-        let len = a.len();
-        let b = if let Ok(sl) = a.as_slice() {
-            SmoothBorrow::F64(sl)
-        } else {
-            sm64_own = a.as_array().iter().copied().collect();
-            SmoothBorrow::F64(&sm64_own)
-        };
-        (len, b)
+        a.len()
     } else {
         return Err(PyTypeError::new_err(
             "smooth must be a 1D float32 or float64 numpy array",
@@ -1007,16 +1112,32 @@ fn multsmoothfact<'py>(
         dataspec,
         "multsmoothfact",
         |ntrunc| {
-            if smooth_len <= ntrunc {
+            let needed = ntrunc.checked_add(1).ok_or_else(|| {
+                PyOverflowError::new_err(format!("ntrunc + 1 overflows usize for ntrunc={ntrunc}"))
+            })?;
+            if smooth_len < needed {
                 return Err(PyValueError::new_err(format!(
-                    "smooth length ({smooth_len}) must be >= ntrunc + 1 ({})",
-                    ntrunc + 1
+                    "smooth length ({smooth_len}) must be >= ntrunc + 1 ({needed})"
                 )));
             }
-            Ok(())
+            if let Some(ref a) = sm32 {
+                match borrow_smooth_prefix(a, needed)? {
+                    Ok(sl) => Ok(SmoothData::F32Slice(sl)),
+                    Err(v) => Ok(SmoothData::F32Owned(v)),
+                }
+            } else if let Some(ref a) = sm64 {
+                match borrow_smooth_prefix(a, needed)? {
+                    Ok(sl) => Ok(SmoothData::F64Slice(sl)),
+                    Err(v) => Ok(SmoothData::F64Owned(v)),
+                }
+            } else {
+                Err(PyTypeError::new_err(
+                    "smooth must be a 1D float32 or float64 numpy array",
+                ))
+            }
         },
-        |src, dst, nt, nmdim, ntrunc| apply(src, sm, dst, nt, nmdim, ntrunc),
-        |src, dst, nt, nmdim, ntrunc| apply(src, sm, dst, nt, nmdim, ntrunc),
+        |src, dst, nt, nmdim, ntrunc, sm| apply(src, &sm, dst, nt, nmdim, ntrunc),
+        |src, dst, nt, nmdim, ntrunc, sm| apply(src, &sm, dst, nt, nmdim, ntrunc),
     )
 }
 
@@ -1055,7 +1176,7 @@ impl RustSpharmCore {
             "grdtospec",
         )?;
         let nmdim = nmdim_from_ntrunc(ntrunc);
-        let mut out = vec![T::complex_zero(); nt * nmdim];
+        let mut out = try_alloc_spec_buf::<T>(nt, nmdim)?;
         let detach = nt
             .saturating_mul(self.engine.nlat)
             .saturating_mul(self.engine.nlon)
@@ -1137,8 +1258,14 @@ impl RustSpharmCore {
                 // Two spectral work buffers per field (vrt -> psispec, div -> chispec in place).
                 let per_field_bytes = 2 * nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
-                let mut vrt = vec![T::complex_zero(); tile_max * nmdim];
-                let mut div = vec![T::complex_zero(); tile_max * nmdim];
+                let tile_spec_len = tile_max.checked_mul(nmdim).ok_or_else(|| {
+                    spharm_math::alloc::format_alloc_error(
+                        tile_max,
+                        std::mem::size_of::<Complex<T>>(),
+                    )
+                })?;
+                let mut vrt = spharm_math::alloc::try_vec_filled(T::complex_zero(), tile_spec_len)?;
+                let mut div = spharm_math::alloc::try_vec_filled(T::complex_zero(), tile_spec_len)?;
 
                 for start in (0..nt).step_by(tile_max) {
                     let t = (nt - start).min(tile_max);
@@ -1210,7 +1337,14 @@ impl RustSpharmCore {
             maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
                 let per_field_bytes = nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
-                let mut spec = vec![T::complex_zero(); tile_max * nmdim];
+                let tile_spec_len = tile_max.checked_mul(nmdim).ok_or_else(|| {
+                    spharm_math::alloc::format_alloc_error(
+                        tile_max,
+                        std::mem::size_of::<Complex<T>>(),
+                    )
+                })?;
+                let mut spec =
+                    spharm_math::alloc::try_vec_filled(T::complex_zero(), tile_spec_len)?;
 
                 for start in (0..nt).step_by(tile_max) {
                     let t = (nt - start).min(tile_max);
@@ -1844,10 +1978,10 @@ impl RustReducedSpharmCore {
         let view = grid.as_array();
         let nt = validate_reduced_grid2(view.shape(), self.engine.npoints, "grdtospec")?;
         let nmdim = nmdim_from_ntrunc(ntrunc);
-        let mut out = vec![T::complex_zero(); nt * nmdim];
+        let mut out = try_alloc_spec_buf::<T>(nt, nmdim)?;
         maybe_detach(
             py,
-            nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD,
+            nt.saturating_mul(self.engine.npoints) >= engine::PAR_WORK_THRESHOLD,
             || {
                 self.engine
                     .grdtospec(&view, &mut out, ntrunc, south_to_north)
@@ -1882,7 +2016,7 @@ impl RustReducedSpharmCore {
             )));
         }
         let nmdim = nmdim_from_ntrunc(ntrunc);
-        let detach = nt * self.engine.npoints >= engine::PAR_WORK_THRESHOLD;
+        let detach = nt.saturating_mul(self.engine.npoints) >= engine::PAR_WORK_THRESHOLD;
         run_vec_mode(py, nt, nmdim, detach, mode, |vrt, div| {
             self.engine
                 .getvrtdivspec(&u, &v, vrt, div, ntrunc, south_to_north, mode)
@@ -2042,30 +2176,67 @@ impl RustReducedSpharmCore {
     #[new]
     #[pyo3(signature = (pl, rsphere=6371200.0, legfunc="stored"))]
     fn new(pl: &Bound<'_, PyAny>, rsphere: f64, legfunc: &str) -> PyResult<Self> {
+        fn validate_reduced_nlat(nlat: usize) -> PyResult<()> {
+            if nlat > crate::reduced::MAX_REDUCED_NLAT {
+                return Err(PyValueError::new_err(format!(
+                    "pl must contain at most {} rows, got {nlat}",
+                    crate::reduced::MAX_REDUCED_NLAT
+                )));
+            }
+            Ok(())
+        }
+        fn extract_pl_array<T>(arr: &PyReadonlyArray1<'_, T>, min_points: T) -> PyResult<Vec<usize>>
+        where
+            T: Copy + PartialOrd + TryInto<usize> + numpy::Element,
+        {
+            let nlat = arr.len();
+            validate_reduced_nlat(nlat)?;
+            let mut pl_vec = try_alloc_vec_with_capacity_inner::<usize>(nlat, "reduced grid pl")
+                .map_err(grid_alloc_err_to_py)?;
+            for &x in arr.as_array().iter() {
+                if x < min_points {
+                    return Err(PyValueError::new_err(
+                        "each reduced Gaussian row must contain >= 4 points",
+                    ));
+                }
+                let val = x.try_into().map_err(|_| {
+                    PyOverflowError::new_err("reduced Gaussian row point count overflows usize")
+                })?;
+                pl_vec.push(val);
+            }
+            Ok(pl_vec)
+        }
+
         let pl_vec: Vec<usize> = if let Ok(arr) = pl.extract::<PyReadonlyArray1<'_, i32>>() {
-            let v = arr.as_array();
-            if v.iter().any(|&x| x < 4) {
-                return Err(PyValueError::new_err(
-                    "each reduced Gaussian row must contain >= 4 points",
-                ));
-            }
-            v.iter().map(|&x| x as usize).collect()
+            extract_pl_array(&arr, 4)?
         } else if let Ok(arr) = pl.extract::<PyReadonlyArray1<'_, i64>>() {
-            let v = arr.as_array();
-            if v.iter().any(|&x| x < 4) {
-                return Err(PyValueError::new_err(
-                    "each reduced Gaussian row must contain >= 4 points",
-                ));
-            }
-            v.iter().map(|&x| x as usize).collect()
+            extract_pl_array(&arr, 4)?
         } else {
-            let v: Vec<isize> = pl.extract()?;
-            if v.iter().any(|&x| x < 4) {
-                return Err(PyValueError::new_err(
-                    "each reduced Gaussian row must contain >= 4 points",
-                ));
+            let cap = if let Ok(nlat) = pl.len() {
+                validate_reduced_nlat(nlat)?;
+                nlat
+            } else {
+                0
+            };
+            let iter = pl.try_iter()?;
+            let mut pl_vec = try_alloc_vec_with_capacity_inner::<usize>(cap, "reduced grid pl")
+                .map_err(grid_alloc_err_to_py)?;
+            for item in iter {
+                let x: isize = item?.extract()?;
+                if x < 4 {
+                    return Err(PyValueError::new_err(
+                        "each reduced Gaussian row must contain >= 4 points",
+                    ));
+                }
+                if pl_vec.len() >= crate::reduced::MAX_REDUCED_NLAT {
+                    return Err(PyValueError::new_err(format!(
+                        "pl must contain at most {} rows",
+                        crate::reduced::MAX_REDUCED_NLAT
+                    )));
+                }
+                pl_vec.push(x as usize);
             }
-            v.into_iter().map(|x| x as usize).collect()
+            pl_vec
         };
         let engine = ReducedEngine::new(pl_vec, rsphere, legfunc.to_string()).map_err(to_py_err)?;
         Ok(Self { engine })
@@ -2371,7 +2542,13 @@ fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod alloc_tests {
-    use super::{try_alloc_zeroed_grid_buf_inner, GridAllocError};
+    use num_complex::Complex;
+    use numpy::ndarray::{Array2, ArrayView2};
+
+    use super::{
+        checked_shape_len, try_alloc_vec_with_capacity_inner, try_alloc_zeroed_2d_buf_inner,
+        try_alloc_zeroed_grid_buf_inner, try_promote_f32_to_f64_inner, GridAllocError,
+    };
 
     #[test]
     fn grid_buf_allocates_valid_and_empty_shapes() {
@@ -2400,6 +2577,74 @@ mod alloc_tests {
         let result = try_alloc_zeroed_grid_buf_inner::<f64>(huge_nt, 4, 8, 0.0);
         assert!(matches!(
             result,
+            Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn spec_buf_2d_allocates_and_rejects_overflow_and_oom() {
+        let zero = Complex::new(0.0_f64, 0.0_f64);
+        let buf = try_alloc_zeroed_2d_buf_inner(3, 10, zero, "output spectral");
+        assert_eq!(buf.as_ref().map(Vec::len), Ok(30));
+
+        let empty = try_alloc_zeroed_2d_buf_inner(0, 10, zero, "output spectral");
+        assert_eq!(empty.as_ref().map(Vec::len), Ok(0));
+
+        let elem_overflow = try_alloc_zeroed_2d_buf_inner(usize::MAX, 10, zero, "output spectral");
+        assert!(matches!(elem_overflow, Err(GridAllocError::Overflow(_))));
+
+        let byte_overflow_nt = (isize::MAX as usize) / std::mem::size_of::<Complex<f64>>() + 1;
+        let byte_overflow =
+            try_alloc_zeroed_2d_buf_inner(byte_overflow_nt, 1, zero, "output spectral");
+        assert!(matches!(byte_overflow, Err(GridAllocError::Overflow(_))));
+
+        // 1 PiB of Complex<f64> elements: fits in isize::MAX bytes on 64-bit, impossible to allocate.
+        let huge_nt = (1usize << 46) / 10;
+        let oom = try_alloc_zeroed_2d_buf_inner(huge_nt, 10, zero, "output spectral");
+        assert!(matches!(
+            oom,
+            Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn checked_shape_and_vec_capacity_reject_overflow_and_oom() {
+        assert_eq!(checked_shape_len(&[2, 4, 8], "test"), Ok(64));
+        assert!(matches!(
+            checked_shape_len(&[usize::MAX, 2], "test"),
+            Err(GridAllocError::Overflow(_))
+        ));
+
+        let byte_overflow_len = (isize::MAX as usize) / std::mem::size_of::<f64>() + 1;
+        assert!(matches!(
+            try_alloc_vec_with_capacity_inner::<f64>(byte_overflow_len, "test"),
+            Err(GridAllocError::Overflow(_))
+        ));
+
+        let huge_len = 1usize << 47;
+        assert!(matches!(
+            try_alloc_vec_with_capacity_inner::<f64>(huge_len, "test"),
+            Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
+        ));
+    }
+
+    #[test]
+    fn promote_f32_to_f64_handles_valid_and_strided_views() {
+        let src = Array2::from_shape_vec((2, 3), vec![1.0_f32, 2.5, -3.0, 4.0, 5.5, 6.0])
+            .expect("valid shape");
+        let promoted = try_promote_f32_to_f64_inner(src.view()).expect("promotion succeeds");
+        assert_eq!(promoted.shape(), &[2, 3]);
+        assert_eq!(promoted[[0, 1]], 2.5_f64);
+        assert_eq!(promoted[[1, 2]], 6.0_f64);
+
+        // Broadcast view with huge virtual shape (stride 0 on axis 0) fails cleanly with OOM/Overflow.
+        let one_row = Array2::<f32>::zeros((1, 8));
+        let broadcast_huge: ArrayView2<'_, f32> = one_row
+            .broadcast((1usize << 44, 8))
+            .expect("valid broadcast");
+        let res = try_promote_f32_to_f64_inner(broadcast_huge);
+        assert!(matches!(
+            res,
             Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
         ));
     }
