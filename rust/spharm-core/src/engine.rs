@@ -61,8 +61,50 @@ use crate::spectral::spectral_offset;
 
 /// Upper bound on the number of fields (`nt` slices) processed together in one tile.
 pub(crate) const MAX_TILE_SIZE: usize = 32;
-/// Scratch-memory budget in bytes (64 MiB) used by `compute_tile_size` to cap the tile size.
-pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Default scratch-memory budget in bytes (64 MiB) for analysis transforms so FFT writes stay
+/// cache-friendly.
+pub(crate) const MAX_ANALYSIS_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Compatibility alias for `otf_engine.rs` analysis scratch budget.
+pub(crate) const MAX_SCRATCH_BYTES: usize = MAX_ANALYSIS_SCRATCH_BYTES;
+/// Default scratch-memory budget in bytes (256 MiB) for synthesis transforms to maximize batched
+/// GEMM throughput across high-resolution multi-level workloads.
+pub(crate) const MAX_SYNTHESIS_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+/// Environment variable name to override the analysis scratch budget (positive integer MiB).
+const ANALYSIS_SCRATCH_ENV: &str = "SKYBORN_SPHARM_ANALYSIS_SCRATCH_MB";
+/// Environment variable name to override the synthesis scratch budget (positive integer MiB).
+const SYNTHESIS_SCRATCH_ENV: &str = "SKYBORN_SPHARM_SYNTHESIS_SCRATCH_MB";
+
+/// Parses an optional positive MiB override string into bytes, falling back to `default_bytes`
+/// if missing, invalid, zero, or overflowing.
+#[inline]
+fn parse_scratch_budget_mb(raw: Option<&str>, default_bytes: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .unwrap_or(default_bytes)
+}
+
+/// Active analysis scratch budget in bytes, optionally overridden once via
+/// `SKYBORN_SPHARM_ANALYSIS_SCRATCH_MB` (positive integer MiB).
+#[inline]
+pub(crate) fn analysis_scratch_budget_bytes() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var(ANALYSIS_SCRATCH_ENV).ok();
+        parse_scratch_budget_mb(raw.as_deref(), MAX_ANALYSIS_SCRATCH_BYTES)
+    })
+}
+
+/// Active synthesis scratch budget in bytes, optionally overridden once via
+/// `SKYBORN_SPHARM_SYNTHESIS_SCRATCH_MB` (positive integer MiB).
+#[inline]
+pub(crate) fn synthesis_scratch_budget_bytes() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var(SYNTHESIS_SCRATCH_ENV).ok();
+        parse_scratch_budget_mb(raw.as_deref(), MAX_SYNTHESIS_SCRATCH_BYTES)
+    })
+}
 /// Work-size threshold (in array elements) above which tile loops run in parallel with `rayon`.
 ///
 /// No direct Fortran counterpart (SPHEREPACK is serial).
@@ -786,22 +828,114 @@ pub(crate) fn fold_fft_vector_tile<T: TypedTables>(
     Ok(())
 }
 
-/// Number of fields to process per tile so that scratch memory stays within `MAX_SCRATCH_BYTES`.
+/// Number of fields to process per tile so that scratch memory stays within `max_scratch_bytes`.
+///
+/// - `per_field_bytes`: estimated tile-scoped scratch bytes needed per field.
+/// - `nt`: total number of fields (the third index `k = 1, ..., nt` of the Fortran arrays).
+/// - `max_scratch_bytes`: scratch-memory budget in bytes.
+///
+/// Returns `0` if `nt == 0`, otherwise `min(nt, clamp(max_scratch_bytes / per_field_bytes, 1, 32))`.
+///
+/// No direct Fortran counterpart. Difference from Fortran: `shaec` and friends hold all `nt`
+/// fields in `work` (sized by `lwork`), whereas here the batch is tiled to bound memory.
+#[inline]
+pub fn compute_tile_size_with_budget(
+    per_field_bytes: usize,
+    nt: usize,
+    max_scratch_bytes: usize,
+) -> usize {
+    if nt == 0 {
+        return 0;
+    }
+    let cap = (max_scratch_bytes / per_field_bytes.max(1)).clamp(1, MAX_TILE_SIZE);
+    cap.min(nt)
+}
+
+/// Number of fields to process per tile under the default analysis scratch budget.
 ///
 /// - `per_field_bytes`: estimated scratch bytes needed per field.
 /// - `nt`: total number of fields (the third index `k = 1, ..., nt` of the Fortran arrays).
 ///
-/// Returns `0` if `nt == 0`, otherwise `min(nt, clamp(MAX_SCRATCH_BYTES / per_field_bytes, 1, 32))`.
+/// Returns `0` if `nt == 0`, otherwise `min(nt, clamp(budget / per_field_bytes, 1, 32))`.
 ///
 /// No direct Fortran counterpart. Difference from Fortran: `shaec` and friends hold all `nt`
 /// fields in `work` (sized by `lwork`), whereas here the batch is tiled to bound memory.
 #[inline]
 pub fn compute_tile_size(per_field_bytes: usize, nt: usize) -> usize {
-    if nt == 0 {
-        return 0;
-    }
-    let cap = (MAX_SCRATCH_BYTES / per_field_bytes.max(1)).clamp(1, MAX_TILE_SIZE);
-    cap.min(nt)
+    compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes())
+}
+
+/// Tile-scoped scratch bytes per field for scalar analysis (`grdtospec`):
+/// `f_even` + `f_odd` (`2 * mmax * (imid + imm1)`), `fft_even_ki` + `fft_odd_ki`
+/// (`2 * mmax * (imid + imm1)`), and `spec_tri` (`2 * spec_len`).
+#[inline]
+pub(crate) fn scalar_analysis_per_field_bytes(
+    mmax: usize,
+    imid: usize,
+    imm1: usize,
+    spec_len: usize,
+    elem_bytes: usize,
+) -> usize {
+    4usize
+        .saturating_mul(mmax)
+        .saturating_mul(imid.saturating_add(imm1))
+        .saturating_add(2usize.saturating_mul(spec_len))
+        .saturating_mul(elem_bytes)
+}
+
+/// Tile-scoped scratch bytes per field for scalar synthesis (`spectogrd_batch`):
+/// `f_even` + `f_odd` (`2 * mmax * (imid + imm1) * nfields_per_k`).
+#[inline]
+pub(crate) fn scalar_synthesis_per_field_bytes(
+    mmax: usize,
+    imid: usize,
+    imm1: usize,
+    nfields_per_k: usize,
+    elem_bytes: usize,
+) -> usize {
+    2usize
+        .saturating_mul(mmax)
+        .saturating_mul(imid.saturating_add(imm1))
+        .saturating_mul(nfields_per_k)
+        .saturating_mul(elem_bytes)
+}
+
+/// Tile-scoped scratch bytes per field for vector analysis (`getvrtdivspec`):
+/// 4 complex FFT-output buffers (`4 * mmax * (imid + imm1)`), 4 RHS buffers
+/// (`2 * col_mult * mmax * (imid + imm1)`), and `spec_tri` (`col_mult * spec_len`).
+#[inline]
+pub(crate) fn vector_analysis_per_field_bytes(
+    mmax: usize,
+    imid: usize,
+    imm1: usize,
+    spec_len: usize,
+    col_mult: usize,
+    elem_bytes: usize,
+) -> usize {
+    let parity_mult = 4usize.saturating_add(2usize.saturating_mul(col_mult));
+    parity_mult
+        .saturating_mul(mmax)
+        .saturating_mul(imid.saturating_add(imm1))
+        .saturating_add(col_mult.saturating_mul(spec_len))
+        .saturating_mul(elem_bytes)
+}
+
+/// Tile-scoped scratch bytes per field for full-grid vector synthesis (`getuv_or_grad_batch`):
+/// `vw_e_buf` + `vw_o_buf` (`col_mult * mmax * (imid + imm1) * nfields_per_k`).
+#[inline]
+fn full_vector_synthesis_per_field_bytes(
+    mmax: usize,
+    imid: usize,
+    imm1: usize,
+    col_mult: usize,
+    nfields_per_k: usize,
+    elem_bytes: usize,
+) -> usize {
+    col_mult
+        .saturating_mul(mmax)
+        .saturating_mul(imid.saturating_add(imm1))
+        .saturating_mul(nfields_per_k)
+        .saturating_mul(elem_bytes)
 }
 
 /// Which vector spectra `getvrtdivspec` and `getuv` compute or use.
@@ -1044,7 +1178,6 @@ impl FullGridEngine {
         let mmax = tables.mmax_scalar.min(ntrunc + 1);
         let nlat = self.nlat;
         let nlon = self.nlon;
-        let nfreq = nlon / 2 + 1;
         // For even nlon the m = nlon/2 Fourier term is the Nyquist term; Fortran halves it: ge(i,nlon,k) = .5*ge(i,nlon,k) (loop 36), and then uses only the cosine coefficient a (mdo = mmax-1 rule).
         let has_nyquist = nlon % 2 == 0 && (nlon / 2) < mmax;
         // Fortran scales the folded rows by tsn = 2/nlon (fsn = 4/nlon for hemispheric input); using 1/nlon yields the 0.5 * (a + i b) normalization of twodtooned.f.
@@ -1053,8 +1186,15 @@ impl FullGridEngine {
         let inv_nlon = T::from_real(1.0 / (nlon as f64));
         let weights_scale = &tables.weights_div_nlon;
 
-        let per_field_bytes = (nlat * nlon + 2 * mmax * imid * 2 + 2 * nlat * nfreq) * T::BYTES;
-        let max_tile = compute_tile_size(per_field_bytes, nt);
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
+        let per_field_bytes =
+            scalar_analysis_per_field_bytes(mmax, imid, imm1, m_active_len, T::BYTES);
+        let max_tile =
+            compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes());
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let r2c = &fft_pair.r2c;
@@ -1063,11 +1203,6 @@ impl FullGridEngine {
         let max_cols = 2 * max_tile;
         let max_fe_stride = padded_stride(imid * max_cols);
         let max_fo_stride = padded_stride(imm1 * max_cols);
-        let m_active_len = if mmax == 0 {
-            0
-        } else {
-            spectral_offset(mmax, ntrunc)
-        };
 
         // Allocate reusable tile buffers once
         let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
@@ -1350,8 +1485,9 @@ impl FullGridEngine {
         let plane = nlat * nlon;
 
         let per_field_bytes =
-            (plane + 2 * mmax * imid * 2 + 2 * nlat * nfreq) * T::BYTES * nfields_per_k;
-        let max_tile = compute_tile_size(per_field_bytes, nt);
+            scalar_synthesis_per_field_bytes(mmax, imid, imm1, nfields_per_k, T::BYTES);
+        let max_tile =
+            compute_tile_size_with_budget(per_field_bytes, nt, synthesis_scratch_budget_bytes());
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
@@ -1768,7 +1904,6 @@ impl FullGridEngine {
         let mmax = tables.mmax_vector.min(ntrunc + 1);
         let nlat = self.nlat;
         let nlon = self.nlon;
-        let nfreq = nlon / 2 + 1;
         // The 0.5 scale of twodtooned_vrtdiv.f (scale = 0.5) is absorbed by folding with 1/nlon instead of the Fortran tsn = 2/nlon.
         // For Gaussian grids, fold the northern-hemisphere quadrature weight directly into the row scale.
         let is_gaussian = self.gridtype == GridType::Gaussian;
@@ -1784,8 +1919,23 @@ impl FullGridEngine {
             n_factors[n] = T::from_real((nf * (nf + 1.0)).sqrt() * inv_r);
         }
 
-        let per_field_bytes = (4 * nlat * nlon + 8 * mmax * imid * 2 + 4 * nlat * nfreq) * T::BYTES;
-        let max_tile = compute_tile_size(per_field_bytes, nt);
+        // Number of GEMM RHS columns per block:
+        // VrtDiv -> 4*tile (B_re, B_im, C_re, C_im)
+        // DivOnly -> 2*tile (B_re, B_im)
+        // VrtOnly -> 2*tile (C_re, C_im)
+        let col_mult = match mode {
+            VectorMode::VrtDiv => 4,
+            VectorMode::DivOnly | VectorMode::VrtOnly => 2,
+        };
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
+        let per_field_bytes =
+            vector_analysis_per_field_bytes(mmax, imid, imm1, m_active_len, col_mult, T::BYTES);
+        let max_tile =
+            compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes());
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let r2c = &fft_pair.r2c;
@@ -1797,22 +1947,9 @@ impl FullGridEngine {
         let mut we_ki = vec![T::complex_zero(); max_tile * imid * mmax];
         let mut wo_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
 
-        // Number of GEMM RHS columns per block:
-        // VrtDiv -> 4*tile (B_re, B_im, C_re, C_im)
-        // DivOnly -> 2*tile (B_re, B_im)
-        // VrtOnly -> 2*tile (C_re, C_im)
-        let col_mult = match mode {
-            VectorMode::VrtDiv => 4,
-            VectorMode::DivOnly | VectorMode::VrtOnly => 2,
-        };
         let max_cols = col_mult * max_tile;
         let max_imm1_stride = padded_stride(imm1 * max_cols);
         let max_imid_stride = padded_stride(imid * max_cols);
-        let m_active_len = if mmax == 0 {
-            0
-        } else {
-            spectral_offset(mmax, ntrunc)
-        };
 
         let mut rhs_zv_even = vec![T::ZERO; mmax * max_imm1_stride];
         let mut rhs_zw_even = vec![T::ZERO; mmax * max_imid_stride];
@@ -2344,9 +2481,16 @@ impl FullGridEngine {
         }
 
         let col_mult = 4usize;
-        let per_field_bytes =
-            (4 * plane + 2 * col_mult * mmax * imid + 4 * nlat * nfreq) * T::BYTES * nfields_per_k;
-        let max_tile = compute_tile_size(per_field_bytes, nt);
+        let per_field_bytes = full_vector_synthesis_per_field_bytes(
+            mmax,
+            imid,
+            imm1,
+            col_mult,
+            nfields_per_k,
+            T::BYTES,
+        );
+        let max_tile =
+            compute_tile_size_with_budget(per_field_bytes, nt, synthesis_scratch_budget_bytes());
 
         let fft_pair = self.fft::<T>().get_or_plan(nlon);
         let c2r = &fft_pair.c2r;
@@ -3274,5 +3418,149 @@ mod tests {
             Some(0),
         );
         assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn test_compute_tile_size_with_budget_bounds() {
+        assert_eq!(
+            compute_tile_size_with_budget(1024, 0, MAX_ANALYSIS_SCRATCH_BYTES),
+            0
+        );
+        assert_eq!(
+            compute_tile_size_with_budget(0, 64, MAX_ANALYSIS_SCRATCH_BYTES),
+            MAX_TILE_SIZE
+        );
+        assert_eq!(
+            compute_tile_size_with_budget(1024, 12, MAX_ANALYSIS_SCRATCH_BYTES),
+            12
+        );
+        assert_eq!(
+            compute_tile_size_with_budget(usize::MAX, 16, MAX_ANALYSIS_SCRATCH_BYTES),
+            1
+        );
+        assert_eq!(compute_tile_size_with_budget(1024, 16, 0), 1);
+    }
+
+    #[test]
+    fn test_parse_scratch_budget_mb() {
+        assert_eq!(
+            parse_scratch_budget_mb(None, MAX_SYNTHESIS_SCRATCH_BYTES),
+            MAX_SYNTHESIS_SCRATCH_BYTES
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(Some("128"), MAX_SYNTHESIS_SCRATCH_BYTES),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(Some("  64 \n"), MAX_SYNTHESIS_SCRATCH_BYTES),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(Some("0"), MAX_SYNTHESIS_SCRATCH_BYTES),
+            MAX_SYNTHESIS_SCRATCH_BYTES
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(Some("-32"), MAX_SYNTHESIS_SCRATCH_BYTES),
+            MAX_SYNTHESIS_SCRATCH_BYTES
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(Some("abc"), MAX_SYNTHESIS_SCRATCH_BYTES),
+            MAX_SYNTHESIS_SCRATCH_BYTES
+        );
+        assert_eq!(
+            parse_scratch_budget_mb(
+                Some("999999999999999999999999"),
+                MAX_SYNTHESIS_SCRATCH_BYTES
+            ),
+            MAX_SYNTHESIS_SCRATCH_BYTES
+        );
+    }
+
+    #[test]
+    fn test_n320_f64_tile_sizes_synthesis_and_analysis() {
+        // N320 Gaussian grid: nlat = 640, nlon = 1280, imid = imm1 = 320, f64 (8 bytes).
+        let nlat = 640usize;
+        let nlon = 1280usize;
+        let imid = nlat / 2;
+        let imm1 = nlat / 2;
+        let nfreq = nlon / 2 + 1;
+        let plane = nlat * nlon;
+        let elem_bytes = std::mem::size_of::<f64>();
+        let nt = 32usize;
+
+        // N320 T639 synthesis vector (getuv / getgrad): mmax = 640, col_mult = 4.
+        let mmax_639 = 640usize;
+        let syn_vec_single =
+            full_vector_synthesis_per_field_bytes(mmax_639, imid, imm1, 4, 1, elem_bytes);
+        assert_eq!(syn_vec_single, 12_500 * 1024 * 1024 / 1000); // 12.50 MiB = 13_107_200 bytes
+        let max_tile_syn_single =
+            compute_tile_size_with_budget(syn_vec_single, nt, MAX_SYNTHESIS_SCRATCH_BYTES);
+        assert!(
+            max_tile_syn_single >= 8,
+            "expected N320 f64 synthesis vector max_tile >= 8, got {max_tile_syn_single}"
+        );
+
+        // Paired synthesis vector (nfields_per_k = 2) also stays >= 8 under 256 MiB.
+        let syn_vec_pair =
+            full_vector_synthesis_per_field_bytes(mmax_639, imid, imm1, 4, 2, elem_bytes);
+        let max_tile_syn_pair =
+            compute_tile_size_with_budget(syn_vec_pair, nt, MAX_SYNTHESIS_SCRATCH_BYTES);
+        assert!(
+            max_tile_syn_pair >= 8,
+            "expected N320 f64 paired synthesis vector max_tile >= 8, got {max_tile_syn_pair}"
+        );
+
+        // Verify the old overcounted synthesis formula collapsed to 1 under 64 MiB.
+        let old_syn_vec = (4 * plane + 2 * 4 * mmax_639 * imid + 4 * nlat * nfreq) * elem_bytes;
+        assert_eq!(
+            compute_tile_size_with_budget(old_syn_vec, nt, MAX_ANALYSIS_SCRATCH_BYTES),
+            1
+        );
+
+        // N320 T319 analysis vector (getvrtdivspec): mmax = 320, ntrunc = 319.
+        let mmax_319 = 320usize;
+        let spec_len_319 = spectral_offset(mmax_319, 319);
+        let ana_vec_single =
+            vector_analysis_per_field_bytes(mmax_319, imid, imm1, spec_len_319, 2, elem_bytes);
+        let max_tile_ana_single =
+            compute_tile_size_with_budget(ana_vec_single, nt, MAX_ANALYSIS_SCRATCH_BYTES);
+        assert!(
+            max_tile_ana_single >= 4,
+            "expected N320 T319 f64 single-component analysis vector max_tile >= 4, got {max_tile_ana_single}"
+        );
+
+        let ana_vec_vrtdiv =
+            vector_analysis_per_field_bytes(mmax_319, imid, imm1, spec_len_319, 4, elem_bytes);
+        let max_tile_ana_vrtdiv =
+            compute_tile_size_with_budget(ana_vec_vrtdiv, nt, MAX_ANALYSIS_SCRATCH_BYTES);
+        assert!(
+            max_tile_ana_vrtdiv >= 3,
+            "expected N320 T319 f64 VrtDiv analysis vector max_tile >= 3, got {max_tile_ana_vrtdiv}"
+        );
+
+        // Verify the old overcounted analysis formula collapsed to 1 under 64 MiB.
+        let old_ana_vec =
+            (4 * nlat * nlon + 8 * mmax_319 * imid * 2 + 4 * nlat * nfreq) * elem_bytes;
+        assert_eq!(
+            compute_tile_size_with_budget(old_ana_vec, nt, MAX_ANALYSIS_SCRATCH_BYTES),
+            1
+        );
+
+        // N320 scalar analysis (T639) also stays >= 4 under 64 MiB.
+        let spec_len_639 = spectral_offset(mmax_639, 639);
+        let ana_scalar =
+            scalar_analysis_per_field_bytes(mmax_639, imid, imm1, spec_len_639, elem_bytes);
+        let max_tile_ana_scalar =
+            compute_tile_size_with_budget(ana_scalar, nt, MAX_ANALYSIS_SCRATCH_BYTES);
+        assert!(
+            max_tile_ana_scalar >= 4,
+            "expected N320 T639 f64 scalar analysis max_tile >= 4, got {max_tile_ana_scalar}"
+        );
+
+        // N320 scalar synthesis (T639) hits MAX_TILE_SIZE under 256 MiB.
+        let syn_scalar = scalar_synthesis_per_field_bytes(mmax_639, imid, imm1, 1, elem_bytes);
+        let max_tile_syn_scalar =
+            compute_tile_size_with_budget(syn_scalar, nt, MAX_SYNTHESIS_SCRATCH_BYTES);
+        assert_eq!(max_tile_syn_scalar, MAX_TILE_SIZE);
     }
 }

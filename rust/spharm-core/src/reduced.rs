@@ -75,7 +75,9 @@ use spharm_math::alloc::{try_vec_filled, try_vec_with_capacity};
 use spharm_math::ReducedRowBasis;
 
 use crate::engine::{
-    compute_tile_size, padded_stride, split_triangular_mut, FaerGemmFloat, VectorMode,
+    analysis_scratch_budget_bytes, compute_tile_size_with_budget, padded_stride,
+    scalar_analysis_per_field_bytes, scalar_synthesis_per_field_bytes, split_triangular_mut,
+    synthesis_scratch_budget_bytes, vector_analysis_per_field_bytes, FaerGemmFloat, VectorMode,
     PAR_WORK_THRESHOLD,
 };
 use crate::fft::{run_c2r, run_r2c, FftCache, FftPair};
@@ -103,6 +105,25 @@ pub const fn max_reduced_npoints() -> usize {
     } else {
         f64_cap
     }
+}
+
+/// Tile-scoped scratch bytes per field for reduced-grid vector synthesis (`getuv`, `getgrad_batch`):
+/// `sp_e`, `sp_o`, `sdp_e`, `sdp_o` (`2 * col_mult * mmax * (imid + imm1) * nfields_per_k`).
+#[inline]
+fn reduced_vector_synthesis_per_field_bytes(
+    mmax: usize,
+    imid: usize,
+    imm1: usize,
+    col_mult: usize,
+    nfields_per_k: usize,
+    elem_bytes: usize,
+) -> usize {
+    2usize
+        .saturating_mul(col_mult)
+        .saturating_mul(mmax)
+        .saturating_mul(imid.saturating_add(imm1))
+        .saturating_mul(nfields_per_k)
+        .saturating_mul(elem_bytes)
 }
 
 /// Cached per-row real FFT plans and maximum scratch lengths for [`ReducedEngine`].
@@ -431,15 +452,17 @@ impl ReducedEngine {
         let plans = &row_plans.plans;
         let max_r2c_scratch = row_plans.max_r2c_scratch;
 
-        // Fields are processed in tiles of `max_tile` to bound scratch memory.
-        let per_field_bytes = (self.npoints + 2 * mmax * imid * 2) * T::BYTES;
-        let max_tile = compute_tile_size(per_field_bytes, nt);
         let contiguous = grid.as_slice();
         let nthreads = rayon::current_num_threads().max(1);
 
         // Symmetric `pl`: fold ring pair (j, nlat - 1 - j) into even and odd parts, FFT each part,
         // then Legendre-analyse each parity with one product per wavenumber `m`.
         if self.symmetric_pl {
+            // Fields are processed in tiles of `max_tile` to bound scratch memory.
+            let per_field_bytes =
+                scalar_analysis_per_field_bytes(mmax, imid, imm1, nmdim, T::BYTES);
+            let max_tile =
+                compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes());
             let max_cols = 2 * max_tile;
             let max_fe_stride = padded_stride(imid * max_cols);
             let max_fo_stride = padded_stride(imm1 * max_cols);
@@ -971,8 +994,13 @@ impl ReducedEngine {
 
         // Symmetric `pl` (Fortran `symmetric_pl` branch over `pair_count` ring pairs).
         if self.symmetric_pl {
-            let per_field_bytes = (self.npoints + 2 * mmax * imid * 2) * T::BYTES * nfields_per_k;
-            let max_tile = compute_tile_size(per_field_bytes, nt);
+            let per_field_bytes =
+                scalar_synthesis_per_field_bytes(mmax, imid, imm1, nfields_per_k, T::BYTES);
+            let max_tile = compute_tile_size_with_budget(
+                per_field_bytes,
+                nt,
+                synthesis_scratch_budget_bytes(),
+            );
             let max_cols = 2 * max_tile * nfields_per_k;
             let max_fe_stride = padded_stride(imid * max_cols);
             let max_fo_stride = padded_stride(imm1 * max_cols);
@@ -1417,18 +1445,20 @@ impl ReducedEngine {
         let nthreads = rayon::current_num_threads().max(1);
 
         if self.symmetric_pl {
-            let per_field_bytes = (2 * self.npoints + 8 * mmax * imid * 2) * T::BYTES;
-            let max_tile = compute_tile_size(per_field_bytes, nt);
+            let col_mult = match mode {
+                VectorMode::VrtDiv => 4,
+                VectorMode::DivOnly | VectorMode::VrtOnly => 2,
+            };
+            let per_field_bytes =
+                vector_analysis_per_field_bytes(mmax, imid, imm1, nmdim, col_mult, T::BYTES);
+            let max_tile =
+                compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes());
 
             let mut u_sum_ki = vec![T::complex_zero(); max_tile * imid * mmax];
             let mut u_diff_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
             let mut v_sum_ki = vec![T::complex_zero(); max_tile * imid * mmax];
             let mut v_diff_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
 
-            let col_mult = match mode {
-                VectorMode::VrtDiv => 4,
-                VectorMode::DivOnly | VectorMode::VrtOnly => 2,
-            };
             let max_cols = col_mult * max_tile;
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
@@ -2248,8 +2278,13 @@ impl ReducedEngine {
             let nthreads = rayon::current_num_threads().max(1);
             let invlap_deg: Vec<T> = build_invlap_factors(ntrunc, self.rsphere);
 
-            let per_field_bytes = (2 * self.npoints + 4 * mmax * imid * 2) * T::BYTES * 2;
-            let max_tile = compute_tile_size(per_field_bytes, nt);
+            let per_field_bytes =
+                reduced_vector_synthesis_per_field_bytes(mmax, imid, imm1, 4, 1, T::BYTES);
+            let max_tile = compute_tile_size_with_budget(
+                per_field_bytes,
+                nt,
+                synthesis_scratch_budget_bytes(),
+            );
             let max_cols = 4 * max_tile;
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
@@ -2890,9 +2925,19 @@ impl ReducedEngine {
         let nthreads = rayon::current_num_threads().max(1);
 
         if self.symmetric_pl {
-            let per_field_bytes =
-                (2 * self.npoints + 4 * mmax * imid * 2) * T::BYTES * nfields_per_k;
-            let max_tile = compute_tile_size(per_field_bytes, nt);
+            let per_field_bytes = reduced_vector_synthesis_per_field_bytes(
+                mmax,
+                imid,
+                imm1,
+                2,
+                nfields_per_k,
+                T::BYTES,
+            );
+            let max_tile = compute_tile_size_with_budget(
+                per_field_bytes,
+                nt,
+                synthesis_scratch_budget_bytes(),
+            );
             let max_cols = 2 * max_tile * nfields_per_k;
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
@@ -3543,5 +3588,54 @@ mod tests {
             .err()
             .expect("expected error for excessive nlat");
         assert!(err.contains("at most"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_reduced_o320_f64_getuv_tile_size_and_scratch_accounting() {
+        use crate::engine::{MAX_ANALYSIS_SCRATCH_BYTES, MAX_SYNTHESIS_SCRATCH_BYTES};
+
+        // O320 octahedral reduced Gaussian grid: 640 latitudes, pl[j] = 20 + 4*j mirrored.
+        let mut pl = Vec::with_capacity(640);
+        for j in 0..320 {
+            pl.push(20 + 4 * j);
+        }
+        for j in (0..320).rev() {
+            pl.push(20 + 4 * j);
+        }
+        let npoints: usize = pl.iter().sum();
+        assert_eq!(npoints, 421_120);
+
+        let imid = 320usize;
+        let imm1 = 320usize;
+        let mmax_639 = 640usize;
+        let elem_bytes = std::mem::size_of::<f64>();
+        let nt = 16usize;
+
+        // Accurate getuv per_field_bytes at O320 T639 f64 is 25.00 MiB (sp_e, sp_o, sdp_e, sdp_o).
+        let getuv_bytes =
+            reduced_vector_synthesis_per_field_bytes(mmax_639, imid, imm1, 4, 1, elem_bytes);
+        assert_eq!(getuv_bytes, 25 * 1024 * 1024);
+        let max_tile = compute_tile_size_with_budget(getuv_bytes, nt, MAX_SYNTHESIS_SCRATCH_BYTES);
+        assert!(
+            max_tile >= 8,
+            "expected ReducedEngine::getuv at O320 f64 to select max_tile >= 8, got {max_tile}"
+        );
+
+        // Verify the old overcounted formula including caller-owned 2 * npoints collapsed to 1 under 64 MiB.
+        let old_getuv_bytes = (2 * npoints + 4 * mmax_639 * imid * 2) * elem_bytes * 2;
+        assert_eq!(
+            compute_tile_size_with_budget(old_getuv_bytes, nt, MAX_ANALYSIS_SCRATCH_BYTES),
+            1
+        );
+
+        // Verify getgrad_batch single (12.50 MiB) and paired (25.00 MiB) at O320 T639 f64.
+        let grad_single =
+            reduced_vector_synthesis_per_field_bytes(mmax_639, imid, imm1, 2, 1, elem_bytes);
+        let grad_pair =
+            reduced_vector_synthesis_per_field_bytes(mmax_639, imid, imm1, 2, 2, elem_bytes);
+        assert_eq!(grad_single, 13_107_200);
+        assert_eq!(grad_pair, 26_214_400);
+        assert!(compute_tile_size_with_budget(grad_single, nt, MAX_SYNTHESIS_SCRATCH_BYTES) >= 16);
+        assert!(compute_tile_size_with_budget(grad_pair, nt, MAX_SYNTHESIS_SCRATCH_BYTES) >= 8);
     }
 }
