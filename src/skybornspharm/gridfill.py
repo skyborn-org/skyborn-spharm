@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import weakref
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -114,12 +115,48 @@ def _gridfill_backend():
     return mod
 
 
-def _map_backend_init_mode(init_mode: str) -> str:
+_BACKEND_GLOBAL_MEAN_SUPPORT: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+
+
+def _backend_supports_global_mean(gf_be: Any) -> bool:
+    """Return True when ``gf_be`` natively supports ``init_mode='global_mean'``."""
+    try:
+        cached = _BACKEND_GLOBAL_MEAN_SUPPORT.get(gf_be)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+
+    probe_grid = np.zeros((1, 3, 3), dtype=np.float64)
+    probe_mask = np.zeros((3, 3), dtype=np.int32)
+    try:
+        gf_be.poisson_fill_corder(
+            probe_grid,
+            masks=probe_mask,
+            relaxc=0.6,
+            tolerance=1e-4,
+            itermax=1,
+            cyclic=True,
+            init_mode="global_mean",
+            initial_value=0.0,
+        )
+        supported = True
+    except ValueError:
+        supported = False
+
+    try:
+        _BACKEND_GLOBAL_MEAN_SUPPORT[gf_be] = supported
+    except TypeError:
+        pass
+    return supported
+
+
+def _map_backend_init_mode(init_mode: str, *, supports_global_mean: bool = False) -> str:
     """Map public `init` modes onto `skybornbackend` `init_mode` values."""
     if init_mode == "value":
         return "constant"
     if init_mode == "global_mean":
-        return "zonal_mean"
+        return "global_mean" if supports_global_mean else "zonal_mean"
     return init_mode
 
 
@@ -1308,12 +1345,13 @@ def _run_pde_or_poisson_scalar(
         return _aggregate_infos([], method)
 
     gf_be = _gridfill_backend()
+    supports_global_mean = _backend_supports_global_mean(gf_be)
     masks_arg = (
         np.ascontiguousarray(shared_mask, dtype=np.int32)
         if shared_mask is not None
         else np.ascontiguousarray(mask_c, dtype=np.int32)
     )
-    be_init_mode = _map_backend_init_mode(init_mode)
+    be_init_mode = _map_backend_init_mode(init_mode, supports_global_mean=supports_global_mean)
 
     if method == "poisson":
         if not np.isfinite(work_c).all():
@@ -1356,7 +1394,7 @@ def _run_pde_or_poisson_scalar(
 
         relaxc_used = 0.6 if relax_val is None else relax_val
         itermax_used = 500 if max_iter_val is None else max_iter_val
-        if init_mode == "global_mean":
+        if init_mode == "global_mean" and not supports_global_mean:
             numiter_list: list[int] = []
             resmax_list: list[float] = []
             for k in range(nt):
@@ -1418,7 +1456,7 @@ def _run_pde_or_poisson_scalar(
 
     if geom.is_reduced:
         pl_i64 = np.ascontiguousarray(geom.pl_data, dtype=np.int64)
-        if init_mode == "global_mean":
+        if init_mode == "global_mean" and not supports_global_mean:
             all_infos: list[dict[str, Any]] = []
             for k in range(nt):
                 mk = shared_mask if shared_mask is not None else mask_c[k]
@@ -1469,7 +1507,7 @@ def _run_pde_or_poisson_scalar(
         )
         return _normalize_backend_infos(raw_info, nt, method)
 
-    if init_mode == "global_mean":
+    if init_mode == "global_mean" and not supports_global_mean:
         all_infos = []
         for k in range(nt):
             mk = shared_mask if shared_mask is not None else mask_c[k]
@@ -1543,12 +1581,13 @@ def _run_pde_or_poisson_vector(
         return _aggregate_infos([], method)
 
     gf_be = _gridfill_backend()
+    supports_global_mean = _backend_supports_global_mean(gf_be)
     masks_arg = (
         np.ascontiguousarray(shared_mask, dtype=np.int32)
         if shared_mask is not None
         else np.ascontiguousarray(mask_c, dtype=np.int32)
     )
-    be_init_mode = _map_backend_init_mode(init_mode)
+    be_init_mode = _map_backend_init_mode(init_mode, supports_global_mean=supports_global_mean)
 
     if eff_vector_mode == "component":
         info_u = _run_pde_or_poisson_scalar(
@@ -1926,7 +1965,8 @@ class GridFillPlan:
             )
         else:
             assert self._rust_plan is not None
-            if self.init_mode == "global_mean":
+            supports_global_mean = _backend_supports_global_mean(_gridfill_backend())
+            if self.init_mode == "global_mean" and not supports_global_mean:
                 all_infos: list[dict[str, Any]] = []
                 for k in range(nt):
                     mean_k = _slice_global_valid_mean(work_c[k], self.mask)
@@ -1952,7 +1992,9 @@ class GridFillPlan:
                     self._rust_plan.fill,
                     work_c,
                     method=self.method,
-                    init_mode=_map_backend_init_mode(self.init_mode),
+                    init_mode=_map_backend_init_mode(
+                        self.init_mode, supports_global_mean=supports_global_mean
+                    ),
                     initial_value=self.initial_value,
                     tol=self.tol_val,
                     max_iter=self.max_iter_val,
@@ -2079,7 +2121,8 @@ class GridFillPlan:
             )
         elif eff_vm == "cartesian" and self.method in _PDE_METHODS:
             assert self._rust_plan is not None
-            be_init_mode = _map_backend_init_mode(self.init_mode)
+            supports_global_mean = _backend_supports_global_mean(_gridfill_backend())
+            be_init_mode = _map_backend_init_mode(self.init_mode, supports_global_mean=supports_global_mean)
             if self._geom.is_reduced:
                 raw_info = _call_backend(
                     self._rust_plan.fill_uv,
