@@ -244,9 +244,16 @@ jobs:
           python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy pytest matplotlib pandas xarray
           mkdir -p "$RUNNER_TEMP/wheels"
           py_bin="$(command -v python || command -v python3)"
-          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$py_bin"
+          CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="${RUSTFLAGS:-} -C strip=none" maturin build --release --out "$RUNNER_TEMP/wheels" -i "$py_bin"
           whl="$(find "$RUNNER_TEMP/wheels" -maxdepth 1 -name '*.whl' -print -quit)"
           test -n "$whl"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            test -f "${CARGO_TARGET_DIR:-target}/release/lib_spharm_rs.so"
+            # --release uses thin LTO + codegen-units=4 (more duplicated stubs than dist fat/cgu=1)
+            python -B tools/check_elf_profile.py --wheel "$whl" --so "${CARGO_TARGET_DIR:-target}/release/lib_spharm_rs.so" --strip-wheel --max-wheel-mib 5.0 --max-so-mib 12.0 --max-rayon-syms 300 --require-symbols --summary "$GITHUB_STEP_SUMMARY"
+          else
+            python -B tools/check_elf_profile.py --wheel "$whl" --max-wheel-mib 5.0 --max-so-mib 8.0 --max-rayon-syms 300 --summary "$GITHUB_STEP_SUMMARY"
+          fi
           python -B - "$whl" <<'PY'
           import pathlib
           import re
@@ -256,7 +263,7 @@ jobs:
           whl = pathlib.Path(sys.argv[1])
           size_mb = whl.stat().st_size / (1024 * 1024)
           print(f"Built wheel: {whl.name} ({size_mb:.2f} MiB)")
-          assert size_mb <= 30.0, f"Wheel {whl.name} exceeds 30 MiB limit: {size_mb:.2f} MiB"
+          assert size_mb <= 5.0, f"Wheel {whl.name} exceeds 5 MiB limit: {size_mb:.2f} MiB"
 
           allowed = (
               re.compile(r"^skybornspharm/(__init__\.py|spherical_harmonics\.py|reduced_gaussian\.py|gridfill\.py|py\.typed|README\.md|LICENSE\.spherepack|_spharm_rs[^/]*)$"),

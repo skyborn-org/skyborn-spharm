@@ -23,10 +23,8 @@ pub mod precision;
 pub mod reduced;
 pub mod spectral;
 
-use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
 
 use num_complex::Complex;
 use numpy::ndarray::{
@@ -39,6 +37,7 @@ use numpy::{
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
+use spharm_math::parallel::{active_threads, run_with_workers_or_fallback};
 use spharm_math::GridType;
 
 use crate::engine::{compute_tile_size, FullGridEngine, TypedTables, VectorMode};
@@ -50,81 +49,6 @@ use crate::spectral::{
 
 static ACTIVE_WORKER_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static WORKERS_CONTEXT_VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
-/// Return the default number of Rayon worker threads (from the global Rayon pool).
-#[inline]
-pub fn default_num_threads() -> usize {
-    rayon::current_num_threads().max(1)
-}
-
-/// Upper bound on distinct cached pool thread counts (logical CPU count, at least global pool size).
-#[inline]
-pub fn max_pool_threads() -> usize {
-    let logical = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
-    logical.max(default_num_threads()).max(1)
-}
-
-fn pool_cache() -> &'static RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>> {
-    static CACHE: OnceLock<RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-fn get_or_create_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
-    let target = num_threads.min(max_pool_threads()).max(1);
-    {
-        let guard = pool_cache()
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pool) = guard.get(&target) {
-            return Ok(Arc::clone(pool));
-        }
-    }
-    let built = rayon::ThreadPoolBuilder::new()
-        .num_threads(target)
-        .thread_name(move |idx| format!("spharm-w{target}-{idx}"))
-        .build()
-        .map(Arc::new)
-        .map_err(|err| format!("failed to build Rayon thread pool ({target} threads): {err}"))?;
-    let mut guard = pool_cache()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = guard.entry(target).or_insert_with(|| Arc::clone(&built));
-    Ok(Arc::clone(entry))
-}
-
-/// Execute `f` inside a cached bounded Rayon thread pool when `workers` is `Some(n)`,
-/// or directly on the global Rayon pool with zero dispatch overhead when `workers` is `None`.
-pub fn run_with_workers<F, R>(workers: Option<usize>, f: F) -> Result<R, String>
-where
-    F: FnOnce() -> R + Send,
-    R: Send,
-{
-    match workers {
-        None => Ok(f()),
-        Some(0) => Err("workers must not be zero".to_string()),
-        Some(n) => {
-            let pool = get_or_create_pool(n)?;
-            Ok(pool.install(f))
-        }
-    }
-}
-
-#[inline]
-fn run_with_workers_or_fallback<F, R>(workers: Option<usize>, f: F) -> R
-where
-    F: FnOnce() -> R + Send,
-    R: Send,
-{
-    match workers {
-        None | Some(0) => f(),
-        Some(n) => match get_or_create_pool(n) {
-            Ok(pool) => pool.install(f),
-            Err(_) => f(),
-        },
-    }
-}
 
 #[inline]
 fn current_active_workers(py: Python<'_>) -> Option<usize> {
@@ -172,12 +96,12 @@ fn _exit_worker_scope() {
 
 #[pyfunction]
 fn _default_rayon_threads() -> usize {
-    default_num_threads()
+    active_threads()
 }
 
 #[pyfunction]
 fn _active_rayon_threads(py: Python<'_>) -> usize {
-    maybe_detach(py, true, rayon::current_num_threads)
+    maybe_detach(py, true, active_threads)
 }
 
 /// Run `f`, releasing the Python GIL around it when `detach` is true and honoring any active `set_workers` scope.
@@ -2482,21 +2406,15 @@ mod alloc_tests {
 
 #[cfg(test)]
 mod worker_pool_tests {
-    use super::*;
+    use spharm_math::parallel::{active_threads, max_pool_threads, run_with_workers};
 
     #[test]
     fn test_run_with_workers_none_and_scoped() {
-        let global_threads = rayon::current_num_threads();
-        assert_eq!(
-            run_with_workers(None, rayon::current_num_threads),
-            Ok(global_threads)
-        );
+        let global_threads = active_threads();
+        assert_eq!(run_with_workers(None, active_threads), Ok(global_threads));
         assert!(run_with_workers(Some(0), || 1usize).is_err());
-        assert_eq!(run_with_workers(Some(1), rayon::current_num_threads), Ok(1));
+        assert_eq!(run_with_workers(Some(1), active_threads), Ok(1));
         let expected_two = 2usize.min(max_pool_threads());
-        assert_eq!(
-            run_with_workers(Some(2), rayon::current_num_threads),
-            Ok(expected_two)
-        );
+        assert_eq!(run_with_workers(Some(2), active_threads), Ok(expected_two));
     }
 }

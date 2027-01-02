@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import Counter
 
@@ -60,13 +63,21 @@ def parse_nm_symbols(output: str) -> tuple[int, int, int, int, list[tuple[str, i
     return sum(counts.values()), sum(totals.values()), rayon_syms, rayon_bytes, top
 
 
-def _run_tool(cmd: list[str]) -> str | None:
-    if shutil.which(cmd[0]) is None:
-        return None
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+def _run_tool_verbose(cmd: list[str]) -> tuple[str | None, str]:
+    exe = shutil.which(cmd[0])
+    if exe is None:
+        return None, f"{cmd[0]} not found in PATH"
+    proc = subprocess.run([exe, *cmd[1:]], check=False, capture_output=True, text=True)
     if proc.returncode != 0:
-        return None
-    return proc.stdout
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = detail[0] if detail else f"exit={proc.returncode}"
+        return None, f"{cmd[0]} exit={proc.returncode}: {msg}"
+    return proc.stdout, ""
+
+
+def _run_tool(cmd: list[str]) -> str | None:
+    out, _ = _run_tool_verbose(cmd)
+    return out
 
 
 def extract_so_bytes_from_wheel(whl: pathlib.Path, out_path: pathlib.Path) -> pathlib.Path | None:
@@ -77,6 +88,41 @@ def extract_so_bytes_from_wheel(whl: pathlib.Path, out_path: pathlib.Path) -> pa
                 out_path.write_bytes(zf.read(name))
                 return out_path
     return None
+
+
+def strip_wheel_extension(whl: pathlib.Path) -> None:
+    """Strip `_spharm_rs*.so` inside `whl` in-place and update `dist-info/RECORD`."""
+    strip_bin = shutil.which("strip")
+    if strip_bin is None:
+        raise RuntimeError("`strip` binary not found in PATH")
+    updated_hashes: dict[str, tuple[str, int]] = {}
+    with tempfile.TemporaryDirectory(prefix="whl_strip_") as tmp_dir:
+        tmp_root = pathlib.Path(tmp_dir)
+        tmp_whl = tmp_root / whl.name
+        with zipfile.ZipFile(whl, "r") as zin, zipfile.ZipFile(tmp_whl, "w") as zout:
+            for info in zin.infolist():
+                data = zin.read(info.filename)
+                if "_spharm_rs" in info.filename and info.filename.endswith(".so"):
+                    so_tmp = tmp_root / pathlib.Path(info.filename).name
+                    so_tmp.write_bytes(data)
+                    subprocess.run([strip_bin, "--strip-all", str(so_tmp)], check=True)
+                    data = so_tmp.read_bytes()
+                    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+                    updated_hashes[info.filename] = (f"sha256={digest}", len(data))
+                    zout.writestr(info, data)
+                elif info.filename.endswith(".dist-info/RECORD"):
+                    lines = []
+                    for line in data.decode("utf-8").splitlines():
+                        parts = line.split(",", 2)
+                        if len(parts) == 3 and parts[0] in updated_hashes:
+                            h, sz = updated_hashes[parts[0]]
+                            lines.append(f"{parts[0]},{h},{sz}")
+                        else:
+                            lines.append(line)
+                    zout.writestr(info, ("\n".join(lines) + "\n").encode("utf-8"))
+                else:
+                    zout.writestr(info, data)
+        shutil.move(str(tmp_whl), str(whl))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,11 +137,24 @@ def main(argv: list[str] | None = None) -> int:
         default=250,
         help="Maximum allowed Rayon symbol count when symbol table is present.",
     )
+    parser.add_argument(
+        "--require-symbols",
+        action="store_true",
+        help="Fail loudly if `nm` is unavailable or returns zero defined symbols.",
+    )
+    parser.add_argument(
+        "--strip-wheel",
+        action="store_true",
+        help="Strip `_spharm_rs*.so` inside `--wheel` in-place (updating RECORD) before checking wheel size.",
+    )
     parser.add_argument("--summary", type=pathlib.Path, default=None, help="Optional Markdown summary path.")
     args = parser.parse_args(argv)
 
     errors: list[str] = []
     md: list[str] = ["### ELF & Wheel Size Profile", ""]
+
+    if args.strip_wheel and args.wheel is not None:
+        strip_wheel_extension(args.wheel)
 
     so_path: pathlib.Path | None = args.so
     temp_so: pathlib.Path | None = None
@@ -136,8 +195,11 @@ def main(argv: list[str] | None = None) -> int:
                         md.append(f"| `{sec}` | {kib:,.1f} KiB |")
                         print(f"  {sec:18s} {kib:8.1f} KiB")
 
-            nm_out = _run_tool(["nm", "-S", "--defined-only", "--demangle", "--size-sort", "-t", "d", str(so_path)])
-            if nm_out:
+            nm_cmd = "nm" if shutil.which("nm") else "llvm-nm"
+            nm_out, nm_err = _run_tool_verbose(
+                [nm_cmd, "-S", "--defined-only", "--demangle", "--size-sort", "-t", "d", str(so_path)]
+            )
+            if nm_out is not None:
                 total_syms, total_bytes, rayon_syms, rayon_bytes, top = parse_nm_symbols(nm_out)
                 if total_syms > 0:
                     md.append("")
@@ -151,17 +213,21 @@ def main(argv: list[str] | None = None) -> int:
                         f"Rayon: {rayon_syms} ({rayon_bytes / 1024.0:.1f} KiB, cap: {args.max_rayon_syms})"
                     )
                     if rayon_syms > args.max_rayon_syms:
-                        errors.append(
-                            f"Rayon symbol count {rayon_syms} exceeds cap {args.max_rayon_syms}"
-                        )
+                        errors.append(f"Rayon symbol count {rayon_syms} exceeds cap {args.max_rayon_syms}")
                     if top:
                         md.append("")
                         md.append("| Prefix | Size | Syms |")
                         md.append("| --- | ---: | ---: |")
                         for prefix, sz, cnt in top:
                             md.append(f"| `{prefix}` | {sz / 1024.0:,.1f} KiB | {cnt} |")
+                elif args.require_symbols:
+                    errors.append(
+                        f"expected defined symbols in {so_path.name} but `{nm_cmd}` returned 0 symbols"
+                    )
                 else:
                     print("  Symbols: stripped (skipping Rayon symbol-count check)")
+            elif args.require_symbols:
+                errors.append(f"`{nm_cmd}` failed while inspecting {so_path.name}: {nm_err}")
     finally:
         if temp_so is not None and temp_so.exists():
             temp_so.unlink()

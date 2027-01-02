@@ -7,13 +7,122 @@
 //! claiming. All `unsafe` disjoint-slice plumbing is isolated inside this single module.
 
 use std::cell::UnsafeCell;
+use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Return the active Rayon thread pool size (always at least `1`).
 #[inline(never)]
 pub fn active_threads() -> usize {
     rayon::current_num_threads().max(1)
+}
+
+/// Upper bound on distinct cached pool thread counts (logical CPU count, at least global pool size).
+#[inline]
+pub fn max_pool_threads() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    logical.max(active_threads()).max(1)
+}
+
+fn pool_cache() -> &'static RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>> {
+    static CACHE: OnceLock<RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn get_or_create_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    let target = num_threads.min(max_pool_threads()).max(1);
+    {
+        let guard = pool_cache()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool) = guard.get(&target) {
+            return Ok(Arc::clone(pool));
+        }
+    }
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(target)
+        .thread_name(move |idx| format!("spharm-w{target}-{idx}"))
+        .build()
+        .map(Arc::new)
+        .map_err(|err| format!("failed to build Rayon thread pool ({target} threads): {err}"))?;
+    let mut guard = pool_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.entry(target).or_insert_with(|| Arc::clone(&built));
+    Ok(Arc::clone(entry))
+}
+
+#[inline(never)]
+fn run_on_pool_erased(
+    num_threads: usize,
+    fallback_inline: bool,
+    body: &mut (dyn FnMut() + Send),
+) -> Result<(), String> {
+    match get_or_create_pool(num_threads) {
+        Ok(pool) => {
+            pool.install(|| body());
+            Ok(())
+        }
+        Err(_) if fallback_inline => {
+            body();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Execute `f` inside a cached bounded Rayon thread pool when `workers` is `Some(n)`,
+/// or directly on the global Rayon pool with zero dispatch overhead when `workers` is `None`.
+pub fn run_with_workers<F, R>(workers: Option<usize>, f: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match workers {
+        None => Ok(f()),
+        Some(0) => Err("workers must not be zero".to_string()),
+        Some(n) => {
+            let mut func = Some(f);
+            let mut out: Option<R> = None;
+            let mut runner = || {
+                if let Some(work) = func.take() {
+                    out = Some(work());
+                }
+            };
+            run_on_pool_erased(n, false, &mut runner)?;
+            out.ok_or_else(|| "scoped worker closure did not execute".to_string())
+        }
+    }
+}
+
+/// Execute `f` inside a cached bounded Rayon thread pool when `workers` is `Some(n)`,
+/// falling back to the global pool if building the scoped pool fails.
+#[inline]
+pub fn run_with_workers_or_fallback<F, R>(workers: Option<usize>, f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match workers {
+        None | Some(0) => f(),
+        Some(n) => {
+            let mut func = Some(f);
+            let mut out = MaybeUninit::<R>::uninit();
+            let mut runner = || {
+                if let Some(work) = func.take() {
+                    out.write(work());
+                }
+            };
+            let _ = run_on_pool_erased(n, true, &mut runner);
+            // SAFETY: With `fallback_inline = true`, `run_on_pool_erased` always invokes `runner`
+            // exactly once before returning (or unwinds without reaching this point), so `out` is
+            // initialized.
+            unsafe { out.assume_init() }
+        }
+    }
 }
 
 /// Choose the number of workers for `n_items` independent work units.
@@ -230,10 +339,17 @@ impl<'a, T> DisjointSlice<'a, T> {
     }
 }
 
+#[repr(align(128))]
+struct AlignedSlot<S>(UnsafeCell<Option<S>>);
+
 /// Lock-free per-worker scratch pool reused across repeated parallel waves
 /// (for example `m`-windows and V/W phases in regular on-the-fly transforms).
+///
+/// Each slot is 128-byte aligned to avoid false sharing across cache lines and adjacent-line
+/// prefetchers; `with_slot` moves `S` onto the calling worker's stack for the duration of the
+/// callback and restores it via a drop guard.
 pub struct WorkerScratch<S> {
-    slots: Vec<UnsafeCell<Option<S>>>,
+    slots: Vec<AlignedSlot<S>>,
 }
 
 // SAFETY: Each slot `wid` is accessed exclusively by the worker holding unique `wid` during a
@@ -246,7 +362,7 @@ impl<S> WorkerScratch<S> {
         let cap = n_workers.max(1);
         let mut slots = Vec::with_capacity(cap);
         for _ in 0..cap {
-            slots.push(UnsafeCell::new(None));
+            slots.push(AlignedSlot(UnsafeCell::new(None)));
         }
         Self { slots }
     }
@@ -258,9 +374,11 @@ impl<S> WorkerScratch<S> {
     {
         debug_assert!(wid < self.slots.len());
         // SAFETY: Caller guarantees unique access to slot `wid` inside `run_workers`.
-        let slot = unsafe { &mut *self.slots[wid].get() };
-        let val = slot.get_or_insert_with(init);
-        f(val)
+        let slot = unsafe { &mut *self.slots[wid].0.get() };
+        let mut value = slot.take().unwrap_or_else(init);
+        let res = f(&mut value);
+        *slot = Some(value);
+        res
     }
 
     /// Number of worker slots managed by this pool.
@@ -496,6 +614,9 @@ pub fn par_zip4_slice_mut_init<A: Send, B: Send, C: Send, D: Send, S, Init, F>(
 }
 
 /// Apply `body(chunk_idx, &mut chunk)` to each `chunk_size` chunk of `slice` in parallel.
+///
+/// Uses coarse atomic batch claiming when `n_chunks` greatly exceeds the active thread count so
+/// large homogeneous row loops keep contiguous cache locality and avoid per-row atomic contention.
 #[inline]
 pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     slice: &mut [T],
@@ -506,8 +627,14 @@ pub fn par_chunks_mut<T: Send, F: Fn(usize, &mut [T]) + Sync>(
         return;
     }
     let n_chunks = slice.len().div_ceil(chunk_size);
+    let n_workers = worker_count(n_chunks);
+    let batch = if n_workers > 1 {
+        (n_chunks / n_workers.saturating_mul(8)).max(1)
+    } else {
+        1
+    };
     let slots = DisjointSlice::new(slice);
-    par_for_each_index(n_chunks, 1, |idx| {
+    par_for_each_index(n_chunks, batch, |idx| {
         // SAFETY: Each `idx` in `0..n_chunks` maps to a unique disjoint chunk.
         let chunk = unsafe { slots.chunk_mut(idx, chunk_size) };
         body(idx, chunk);
