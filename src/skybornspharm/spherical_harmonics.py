@@ -48,9 +48,9 @@ import os
 import sys
 import threading
 import warnings
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
+from types import TracebackType
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -61,6 +61,7 @@ from . import _spharm_rs
 try:
     from skybornbackend._workers import _WORKERS_VAR as _WORKERS_VAR
     from skybornbackend._workers import _register_worker_scope_hooks as _register_worker_scope_hooks
+    from skybornbackend._workers import canonicalize_workers as canonicalize_workers
     from skybornbackend._workers import get_workers as get_workers
     from skybornbackend._workers import set_workers as set_workers
 except ImportError:  # pragma: no cover - fallback when standalone backend lacks _workers
@@ -69,16 +70,57 @@ except ImportError:  # pragma: no cover - fallback when standalone backend lacks
     )
     _HOOK_LOCK = threading.Lock()
     _SCOPE_HOOKS: list[tuple[Callable[[], None], Callable[[], None]]] = []
-    _ACTIVE_DEPTH = 0
+    _ACTIVE_SCOPES = 0
 
-    def _register_worker_scope_hooks(on_enter: Callable[[], None], on_exit: Callable[[], None]) -> None:
+    def _register_worker_scope_hooks(
+        on_enter: Callable[[], None],
+        on_exit: Callable[[], None],
+    ) -> None:
         with _HOOK_LOCK:
             pair = (on_enter, on_exit)
             if pair in _SCOPE_HOOKS:
                 return
             _SCOPE_HOOKS.append(pair)
-            for _ in range(_ACTIVE_DEPTH):
+            for _ in range(_ACTIVE_SCOPES):
                 on_enter()
+
+    def _notify_enter() -> None:
+        global _ACTIVE_SCOPES
+        with _HOOK_LOCK:
+            _ACTIVE_SCOPES += 1
+            hooks = tuple(_SCOPE_HOOKS)
+        for on_enter, _ in hooks:
+            on_enter()
+
+    def _notify_exit() -> None:
+        global _ACTIVE_SCOPES
+        with _HOOK_LOCK:
+            _ACTIVE_SCOPES = max(0, _ACTIVE_SCOPES - 1)
+            hooks = tuple(_SCOPE_HOOKS)
+        for _, on_exit in hooks:
+            on_exit()
+
+    def _cpu_count() -> int:
+        return max(1, os.cpu_count() or 1)
+
+    def canonicalize_workers(workers: int) -> int:
+        """Validate and canonicalize a SciPy-style ``workers`` integer."""
+        if isinstance(workers, bool):
+            raise TypeError("workers must be an integer, not bool")
+        try:
+            val = operator.index(workers)
+        except TypeError as exc:
+            raise TypeError(f"workers must be an integer, got {type(workers).__name__}") from exc
+
+        if val == 0:
+            raise ValueError("workers must not be zero")
+        if val < 0:
+            cpus = _cpu_count()
+            resolved = val + cpus + 1
+            if resolved <= 0:
+                raise ValueError(f"workers value out of range; got {val}, must not be less than {-cpus}")
+            return resolved
+        return val
 
     def get_workers() -> int:
         val = _WORKERS_VAR.get()
@@ -86,38 +128,34 @@ except ImportError:  # pragma: no cover - fallback when standalone backend lacks
             return val
         default_threads = getattr(_spharm_rs, "_default_rayon_threads", None)
         if callable(default_threads):
-            return int(default_threads())
-        return max(1, os.cpu_count() or 1)
+            return max(1, int(default_threads()))
+        return _cpu_count()
 
-    @contextmanager
-    def set_workers(n: int | None) -> Iterator[int]:
-        global _ACTIVE_DEPTH
-        if n is None:
-            target: int | None = None
-        elif isinstance(n, bool):
-            raise ValueError("workers must be a positive integer or None, not bool")
-        else:
-            idx = operator.index(n)
-            if idx <= 0:
-                raise ValueError(f"workers must be >= 1, got {idx}")
-            target = idx
-        token = _WORKERS_VAR.set(target)
-        entered = False
-        try:
-            if target is not None:
-                with _HOOK_LOCK:
-                    _ACTIVE_DEPTH += 1
-                    entered = True
-                    for on_enter, _ in _SCOPE_HOOKS:
-                        on_enter()
-            yield get_workers()
-        finally:
-            if entered:
-                with _HOOK_LOCK:
-                    _ACTIVE_DEPTH = max(0, _ACTIVE_DEPTH - 1)
-                    for _, on_exit in reversed(_SCOPE_HOOKS):
-                        on_exit()
-            _WORKERS_VAR.reset(token)
+    class set_workers:  # type: ignore[no-redef]
+        """Context manager to bound Rayon worker threads in the current thread/task."""
+
+        def __init__(self, workers: int) -> None:
+            self._workers = canonicalize_workers(workers)
+            self._tokens: list[Token[int | None]] = []
+
+        def __enter__(self) -> int:
+            token = _WORKERS_VAR.set(self._workers)
+            self._tokens.append(token)
+            _notify_enter()
+            return self._workers
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            if self._tokens:
+                token = self._tokens.pop()
+                try:
+                    _WORKERS_VAR.reset(token)
+                finally:
+                    _notify_exit()
 
 
 _set_workers = set_workers
