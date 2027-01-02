@@ -1127,3 +1127,143 @@ def test_poisson_skips_gap_radius_when_return_info_false(monkeypatch):
     assert len(calls) >= 1
     assert pv_info.gap_radius == exact_r1
     assert np.allclose(pu, pu_i) and np.allclose(pv, pv_i)
+
+
+def test_global_mean_batched_dispatch_and_legacy_fallback(monkeypatch):
+    gf_mod = importlib.import_module("skybornspharm.gridfill")
+
+    class _FakeBackend:
+        def __init__(self, **attrs):
+            self.__dict__.update(attrs)
+
+    nlat, nlon, nt = 16, 32, 6
+    mask = np.zeros((nlat, nlon), dtype=bool)
+    mask[4:10, 6:16] = True
+    lat = np.linspace(90.0, -90.0, nlat)
+    lon = np.linspace(0.0, 360.0, nlon, endpoint=False)
+    base = np.stack(
+        [
+            200.0 + 15.0 * k + 8.0 * np.cos(np.deg2rad(lat))[:, None] * np.cos(np.deg2rad(lon))[None, :]
+            for k in range(nt)
+        ]
+    )
+    base[:, mask] = np.nan
+
+    real_be = gf_mod._gridfill_backend()
+    has_native_global_mean = gf_mod._backend_supports_global_mean(real_be)
+    assert isinstance(has_native_global_mean, bool)
+    assert gf_mod._map_backend_init_mode("global_mean", supports_global_mean=True) == "global_mean"
+    assert gf_mod._map_backend_init_mode("global_mean", supports_global_mean=False) == "zonal_mean"
+
+    # Legacy backend fallback: backend rejects init_mode="global_mean" with ValueError
+    legacy_calls: list[tuple[str, tuple[int, ...], str]] = []
+
+    def _legacy_guard(name: str, fn):
+        def _wrapped(*args, **kwargs):
+            im = kwargs.get("init_mode")
+            if im == "global_mean":
+                raise ValueError("unknown init_mode 'global_mean'")
+            legacy_calls.append((name, tuple(args[0].shape), str(im)))
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    legacy_be = _FakeBackend(
+        poisson_fill_corder=_legacy_guard("poisson", real_be.poisson_fill_corder),
+        spherical_poisson_fill=_legacy_guard("spherical", real_be.spherical_poisson_fill),
+        spherical_poisson_fill_uv=_legacy_guard("spherical_uv", real_be.spherical_poisson_fill_uv),
+        reduced_gaussian_poisson_fill=_legacy_guard("reduced", real_be.reduced_gaussian_poisson_fill),
+        reduced_gaussian_poisson_fill_uv=_legacy_guard(
+            "reduced_uv", real_be.reduced_gaussian_poisson_fill_uv
+        ),
+        SphericalPlan=real_be.SphericalPlan,
+        ReducedPlan=real_be.ReducedPlan,
+    )
+    monkeypatch.setattr(gf_mod, "_gridfill_backend", lambda: legacy_be)
+    assert gf_mod._backend_supports_global_mean(legacy_be) is False
+
+    user_copy = base.copy()
+    legacy_calls.clear()
+    legacy_out = gridfill(user_copy, mask=mask, method="poisson", init="global_mean", gridtype="regular")
+    assert len(legacy_calls) == nt
+    assert all(c == ("poisson", (1, nlat, nlon), "constant") for c in legacy_calls)
+    assert np.array_equal(user_copy, base, equal_nan=True)
+    assert np.isfinite(legacy_out).all()
+
+    plan = GridFillPlan(mask, method="harmonic", init="global_mean", gridtype="regular")
+    legacy_plan_out = plan.fill(base)
+    assert np.isfinite(legacy_plan_out).all()
+
+    # Verify probe caching and single batched backend dispatch (not nt calls).
+    call_shapes: list[tuple[str, tuple[int, ...], str]] = []
+
+    def _wrap_native_spy(name: str, fn):
+        def _wrapped(*args, **kwargs):
+            im = kwargs.get("init_mode")
+            call_shapes.append((name, tuple(args[0].shape), str(im)))
+            if not has_native_global_mean and im == "global_mean":
+                # Forward with legacy mode to exercise batched dispatch on older backends.
+                kwargs = {**kwargs, "init_mode": "constant"}
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    spy_be = _FakeBackend(
+        poisson_fill_corder=_wrap_native_spy("poisson", real_be.poisson_fill_corder),
+        spherical_poisson_fill=_wrap_native_spy("spherical", real_be.spherical_poisson_fill),
+        spherical_poisson_fill_uv=_wrap_native_spy("spherical_uv", real_be.spherical_poisson_fill_uv),
+        reduced_gaussian_poisson_fill=_wrap_native_spy("reduced", real_be.reduced_gaussian_poisson_fill),
+        reduced_gaussian_poisson_fill_uv=_wrap_native_spy(
+            "reduced_uv", real_be.reduced_gaussian_poisson_fill_uv
+        ),
+        SphericalPlan=real_be.SphericalPlan,
+        ReducedPlan=real_be.ReducedPlan,
+    )
+    monkeypatch.setattr(gf_mod, "_gridfill_backend", lambda: spy_be)
+
+    # Probe runs exactly once and is cached on spy_be
+    assert gf_mod._backend_supports_global_mean(spy_be) is True
+    assert gf_mod._backend_supports_global_mean(spy_be) is True
+    assert call_shapes == [("poisson", (1, 3, 3), "global_mean")]
+
+    u_batch = base.copy()
+    v_batch = 0.5 * base + 4.0
+    v_batch[:, mask] = np.nan
+
+    # Scalar Poisson & Harmonic single batched dispatch
+    for method_name, expected_tag in (("poisson", "poisson"), ("harmonic", "spherical")):
+        call_shapes.clear()
+        out_batch = gridfill(base, mask=mask, method=method_name, init="global_mean", gridtype="regular")
+        assert call_shapes == [(expected_tag, (nt, nlat, nlon), "global_mean")]
+        if has_native_global_mean:
+            for k in range(nt):
+                out_single = gridfill(
+                    base[k], mask=mask, method=method_name, init="global_mean", gridtype="regular"
+                )
+                assert np.array_equal(out_batch[k], out_single)
+
+    # Vector Cartesian & Component single batched dispatch
+    call_shapes.clear()
+    u_out, v_out = gridfill_vector(
+        u_batch, v_batch, mask=mask, method="harmonic", vector_mode="cartesian", init="global_mean"
+    )
+    assert call_shapes == [("spherical_uv", (nt, nlat, nlon), "global_mean")]
+    assert np.isfinite(u_out).all() and np.isfinite(v_out).all()
+
+    call_shapes.clear()
+    u_comp, v_comp = gridfill_vector(
+        u_batch, v_batch, mask=mask, method="poisson", vector_mode="component", init="global_mean"
+    )
+    assert call_shapes == [
+        ("poisson", (nt, nlat, nlon), "global_mean"),
+        ("poisson", (nt, nlat, nlon), "global_mean"),
+    ]
+    assert np.isfinite(u_comp).all() and np.isfinite(v_comp).all()
+
+    if has_native_global_mean:
+        plan_out = plan.fill(base)
+        for k in range(nt):
+            assert np.array_equal(plan_out[k], plan.fill(base[k]))
+        pu_out, pv_out = plan.fill_uv(u_batch, v_batch)
+        assert np.isfinite(pu_out).all() and np.isfinite(pv_out).all()
+        assert np.allclose(legacy_plan_out, plan_out, rtol=0.0, atol=1e-12)
