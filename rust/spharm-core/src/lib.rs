@@ -431,7 +431,7 @@ where
 /// Element-count threshold above which 1-D/2-D spectral operators (`lap`, `invlap`, `multsmoothfact`) release the GIL.
 const SPEC_OP_DETACH_THRESHOLD: usize = 262_144;
 
-/// Run a typed 1-D or 2-D spectral operator on `arr`, using an inline uninitialised `PyArray`
+/// Run a typed 1-D or 2-D spectral operator on `arr`, using an inline zero-initialized `PyArray`
 /// fast path below `SPEC_OP_DETACH_THRESHOLD` elements and releasing the GIL via `py.detach`
 /// for larger inputs.
 fn run_spec_op_array<'py, T, D, V, F>(
@@ -456,11 +456,11 @@ where
     let dim = arr.as_array().raw_dim();
     let total = nt * nmdim;
     if total < SPEC_OP_DETACH_THRESHOLD {
-        // SAFETY: Allocates a fresh uninitialized PyArray owned exclusively here with GIL held.
-        let out_arr = unsafe { PyArray::<Complex<T>, D>::new(py, dim, false) };
+        let out_arr = PyArray::<Complex<T>, D>::zeros(py, dim, false);
         {
-            // SAFETY: `out_arr` is freshly created, contiguous, unaliased, and filled completely below.
-            let dst = unsafe { out_arr.as_slice_mut() }
+            let mut rw = out_arr.readwrite();
+            let dst = rw
+                .as_slice_mut()
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             apply(src, dst, nt, nmdim, ntrunc);
         }
@@ -868,7 +868,7 @@ fn specintrp<'py>(
 ///
 /// Accepts a 1-D `(nmdim,)` or 2-D `(nt, nmdim)` complex64/complex128 array; the result has the same shape and dtype. `op_name` is only used in error messages. Raises `ValueError` for an invalid `rsphere`, an `nmdim` that is not triangular, or a rank other than 1 or 2; `TypeError` for a non-complex dtype.
 ///
-/// Small problems (fewer than 262144 complex elements) write straight into an uninitialised numpy output while holding the GIL; larger ones compute into a Vec with the GIL released.
+/// Small problems (fewer than 262144 complex elements) write straight into a zero-initialized numpy output while holding the GIL; larger ones compute into a Vec with the GIL released.
 ///
 /// Fortran: lap.f / lap and invlap.f / invlap
 fn run_lap_like<'py>(

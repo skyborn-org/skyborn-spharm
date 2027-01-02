@@ -962,3 +962,89 @@ def test_public_invlap_and_invlapspec_apis():
         invlap(np.zeros(7, dtype=np.complex128))
     with pytest.raises(ValidationError, match="invalid triangular spectral"):
         invlap(np.zeros((2, 7), dtype=np.complex128), layout="c")
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_spec_op_fast_and_detach_paths(dtype) -> None:
+    """Verify lap, invlap, and multsmoothfact across fast (<262144) and detached (>=262144) paths."""
+    from skybornspharm import getspecindx
+
+    rng = np.random.default_rng(2026)
+    rsphere = 6.3712e6
+    real_dtype = np.float32 if dtype is np.complex64 else np.float64
+    rtol = 1e-5 if dtype is np.complex64 else 1e-12
+    atol = 1e-5 if dtype is np.complex64 else 1e-12
+
+    cases = [
+        # (ntrunc, nt) covering 1D/2D below and above SPEC_OP_DETACH_THRESHOLD (262_144)
+        (15, None),  # 1D small: 136 elements
+        (15, 4),  # 2D small: 544 elements
+        (15, 0),  # 2D empty: (0, 136)
+        (724, None),  # 1D large: 263_175 elements (>= 262_144)
+        (90, 64),  # 2D large: 267_904 elements (>= 262_144)
+    ]
+
+    for ntrunc, nt in cases:
+        nmdim = (ntrunc + 1) * (ntrunc + 2) // 2
+        _, indxn = getspecindx(ntrunc)
+        lap_scale = -(indxn.astype(np.float64) * (indxn.astype(np.float64) + 1.0)) / (rsphere**2)
+        invlap_scale = np.zeros(nmdim, dtype=np.float64)
+        nz = indxn > 0
+        invlap_scale[nz] = -(rsphere**2) / (
+            indxn[nz].astype(np.float64) * (indxn[nz].astype(np.float64) + 1.0)
+        )
+        smooth = np.linspace(0.5, 1.5, ntrunc + 1, dtype=real_dtype)
+        smooth_scale = smooth[indxn].astype(real_dtype)
+
+        shape = (nmdim,) if nt is None else (nt, nmdim)
+        spec = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(dtype)
+
+        out_lap = _spharm_rs.lap(spec, rsphere)
+        out_inv = _spharm_rs.invlap(spec, rsphere)
+        out_sm = _spharm_rs.multsmoothfact(spec, smooth)
+
+        for out, scale in (
+            (out_lap, lap_scale.astype(real_dtype)),
+            (out_inv, invlap_scale.astype(real_dtype)),
+            (out_sm, smooth_scale),
+        ):
+            assert out.shape == shape
+            assert out.dtype == dtype
+            assert out.flags["C_CONTIGUOUS"]
+            np.testing.assert_allclose(out, spec * scale, rtol=rtol, atol=atol)
+
+    # Non-contiguous 1D (strided) and 2D (Fortran-order) inputs on the fast path
+    ntrunc_nc = 15
+    nmdim_nc = (ntrunc_nc + 1) * (ntrunc_nc + 2) // 2
+    smooth_nc = np.linspace(0.25, 1.25, ntrunc_nc + 1, dtype=real_dtype)
+
+    base_1d = (rng.standard_normal(2 * nmdim_nc) + 1j * rng.standard_normal(2 * nmdim_nc)).astype(dtype)
+    strided_1d = base_1d[::2]
+    assert not strided_1d.flags["C_CONTIGUOUS"]
+    for fn, args in (
+        (_spharm_rs.lap, (rsphere,)),
+        (_spharm_rs.invlap, (rsphere,)),
+        (_spharm_rs.multsmoothfact, (smooth_nc,)),
+    ):
+        res_nc = fn(strided_1d, *args)
+        res_c = fn(np.ascontiguousarray(strided_1d), *args)
+        assert res_nc.shape == (nmdim_nc,)
+        assert res_nc.dtype == dtype
+        assert res_nc.flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(res_nc, res_c, rtol=0, atol=0)
+
+    f_2d = np.asfortranarray(
+        (rng.standard_normal((5, nmdim_nc)) + 1j * rng.standard_normal((5, nmdim_nc))).astype(dtype)
+    )
+    assert not f_2d.flags["C_CONTIGUOUS"]
+    for fn, args in (
+        (_spharm_rs.lap, (rsphere,)),
+        (_spharm_rs.invlap, (rsphere,)),
+        (_spharm_rs.multsmoothfact, (smooth_nc,)),
+    ):
+        res_nc = fn(f_2d, *args)
+        res_c = fn(np.ascontiguousarray(f_2d), *args)
+        assert res_nc.shape == (5, nmdim_nc)
+        assert res_nc.dtype == dtype
+        assert res_nc.flags["C_CONTIGUOUS"]
+        np.testing.assert_allclose(res_nc, res_c, rtol=0, atol=0)
