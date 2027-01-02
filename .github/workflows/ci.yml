@@ -270,7 +270,10 @@ jobs:
               re.compile(r"^skyborn_spharm-[^/]+\.dist-info/.+$"),
           )
           with zipfile.ZipFile(whl) as zf:
-              bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
+              names = [n for n in zf.namelist() if not n.endswith("/")]
+              assert "skybornspharm/py.typed" in names, f"Missing py.typed in {whl.name}"
+              assert "skybornspharm/_spharm_rs.pyi" in names, f"Missing _spharm_rs.pyi in {whl.name}"
+              bad = [n for n in names if not any(p.match(n) for p in allowed)]
           assert not bad, f"Unexpected wheel entries: {bad}"
           PY
           python -B -m pip install --force-reinstall "$whl"
@@ -299,6 +302,64 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pytest_cwd"
           cd "$RUNNER_TEMP/pytest_cwd"
           python -B -m pytest -o addopts= -p no:cacheprovider -q "$GITHUB_WORKSPACE/tests"
+
+      - name: Downstream consumer mypy smoke check (PEP 561)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --no-cache-dir "mypy>=1.10"
+          CONSUMER_DIR="$RUNNER_TEMP/mypy_consumer"
+          rm -rf "$CONSUMER_DIR"
+          mkdir -p "$CONSUMER_DIR"
+          cat <<'PY' > "$CONSUMER_DIR/consumer_check.py"
+          import skybornspharm
+          from skybornspharm import (
+              ReducedGaussianSpharmt,
+              ReducedGaussianTransform,
+              Spharmt,
+              SpharmTransform,
+              gaussian_lats_wts,
+              gridfill,
+              invlap,
+              lap,
+              legendre,
+              regrid,
+              specintrp,
+          )
+          from skybornspharm._spharm_rs import (
+              RustReducedSpharmCore,
+              RustSpharmCore,
+              gaussian_lats_wts as rs_gaussian_lats_wts,
+          )
+
+          reveal_type(skybornspharm.__version__)
+          reveal_type(Spharmt)
+          reveal_type(SpharmTransform)
+          reveal_type(ReducedGaussianSpharmt)
+          reveal_type(ReducedGaussianTransform)
+          reveal_type(gaussian_lats_wts)
+          reveal_type(regrid)
+          reveal_type(lap)
+          reveal_type(invlap)
+          reveal_type(legendre)
+          reveal_type(specintrp)
+          reveal_type(gridfill)
+          reveal_type(RustSpharmCore)
+          reveal_type(RustReducedSpharmCore)
+          reveal_type(rs_gaussian_lats_wts)
+          PY
+          OUT=$(cd "$CONSUMER_DIR" && python -B -m mypy --no-incremental --cache-dir "$CONSUMER_DIR/.mypy_cache" --no-implicit-reexport consumer_check.py)
+          printf '%s\n' "$OUT"
+          python -B - "$OUT" <<'PY'
+          import re, sys
+
+          out = sys.argv[1]
+          revealed = re.findall(r'Revealed type is "([^"]+)"', out)
+          assert len(revealed) == 15, f"Expected 15 revealed types, got {len(revealed)}:\n{out}"
+          for typ in revealed:
+              assert typ != "Any" and typ != "builtins.object", f"Degraded revealed type: {typ!r}\n{out}"
+          print(f"Downstream PEP 561 mypy smoke check passed ({len(revealed)} non-Any revealed types)")
+          PY
 
   hygiene-check:
     name: Hygiene, Ruff, Mypy, Actionlint & Guardrails

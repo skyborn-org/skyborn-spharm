@@ -189,7 +189,10 @@ jobs:
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
               assert size_mb <= 5.0, f"Wheel {whl.name} exceeds 5 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
-                  bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
+                  names = [n for n in zf.namelist() if not n.endswith("/")]
+                  assert "skybornspharm/py.typed" in names, f"Missing py.typed in {whl.name}"
+                  assert "skybornspharm/_spharm_rs.pyi" in names, f"Missing _spharm_rs.pyi in {whl.name}"
+                  bad = [n for n in names if not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"
           PY
           python -B -m pip install --no-cache-dir dist/*cp312*.whl numpy pytest
@@ -278,7 +281,10 @@ jobs:
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
               assert size_mb <= 10.0, f"Wheel {whl.name} exceeds 10 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
-                  bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
+                  names = [n for n in zf.namelist() if not n.endswith("/")]
+                  assert "skybornspharm/py.typed" in names, f"Missing py.typed in {whl.name}"
+                  assert "skybornspharm/_spharm_rs.pyi" in names, f"Missing _spharm_rs.pyi in {whl.name}"
+                  bad = [n for n in names if not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"
           PY
           for py in 3.10 3.11 3.12 3.13 3.14 3.15; do
@@ -371,7 +377,10 @@ jobs:
               print(f"Verified {whl.name}: {size_mb:.2f} MiB")
               assert size_mb <= 10.0, f"Wheel {whl.name} exceeds 10 MiB: {size_mb:.2f} MiB"
               with zipfile.ZipFile(whl) as zf:
-                  bad = [n for n in zf.namelist() if not n.endswith("/") and not any(p.match(n) for p in allowed)]
+                  names = [n for n in zf.namelist() if not n.endswith("/")]
+                  assert "skybornspharm/py.typed" in names, f"Missing py.typed in {whl.name}"
+                  assert "skybornspharm/_spharm_rs.pyi" in names, f"Missing _spharm_rs.pyi in {whl.name}"
+                  bad = [n for n in names if not any(p.match(n) for p in allowed)]
               assert not bad, f"Unexpected entries in {whl.name}: {bad}"
           PY
           for py in 3.10 3.11 3.12 3.13 3.14 3.15; do
@@ -426,6 +435,8 @@ jobs:
           sdist = sdists[0]
           with tarfile.open(sdist, "r:gz") as tf:
               names = tf.getnames()
+          assert any(n.endswith("/src/skybornspharm/py.typed") for n in names), f"Missing py.typed in sdist {sdist.name}"
+          assert any(n.endswith("/src/skybornspharm/_spharm_rs.pyi") for n in names), f"Missing _spharm_rs.pyi in sdist {sdist.name}"
           bad = [n for n in names if any(tok in n for tok in ("__pycache__", ".pyc", "/target/", "/.git/"))]
           assert not bad, f"Unexpected entries in sdist {sdist.name}: {bad[:10]}"
           print(f"Verified sdist: {sdist.name} ({len(names)} entries)")
