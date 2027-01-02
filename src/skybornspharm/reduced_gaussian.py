@@ -28,6 +28,7 @@ from .spherical_harmonics import (
     _validate_gridfill_kwargs,
     _validate_layout,
     _validate_missing_policy,
+    set_workers as _set_workers,
     _validate_precision,
 )
 
@@ -604,8 +605,17 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """Analyze packed reduced Gaussian scalar data into `spharm` spectra."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.grdtospec(
+                    datagrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         datagrid = self._preprocess_scalar_missing(
             datagrid, "grdtospec", missing_policy, gridfill_kwargs
         )
@@ -631,8 +641,13 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         )
         return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
 
-    def spectogrd(self, dataspec: ComplexArray) -> FloatArray:
+    def spectogrd(
+        self, dataspec: ComplexArray, *, workers: int | None = None
+    ) -> FloatArray:
         """Synthesize `spharm` spectra onto the packed reduced Gaussian grid."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.spectogrd(dataspec)
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             dataspec, "spectogrd"
         )
@@ -689,8 +704,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> tuple[ComplexArray, ComplexArray]:
         """Compute vorticity and divergence spectra from packed reduced-grid winds."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getvrtdivspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtdivspec", missing_policy, gridfill_kwargs
         )
@@ -732,8 +757,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """Compute only vorticity spectral coefficients from packed winds."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getvrtspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtspec", missing_policy, gridfill_kwargs
         )
@@ -768,8 +803,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """Compute only divergence spectral coefficients from packed winds."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getdivspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getdivspec", missing_policy, gridfill_kwargs
         )
@@ -797,9 +842,16 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         return self._restore_spectral_output(div_2d, resolved_layout, batch_shape)
 
     def getuv(
-        self, vrtspec: ComplexArray, divspec: ComplexArray
+        self,
+        vrtspec: ComplexArray,
+        divspec: ComplexArray,
+        *,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray]:
         """Synthesize packed reduced-grid winds from vorticity/divergence spectra."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getuv(vrtspec, divspec)
         resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(vrtspec, divspec, "getuv")
         )
@@ -825,8 +877,13 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
             self._restore_grid_output(v_2d, resolved_layout, batch_shape),
         )
 
-    def getgrad(self, chispec: ComplexArray) -> tuple[FloatArray, FloatArray]:
+    def getgrad(
+        self, chispec: ComplexArray, *, workers: int | None = None
+    ) -> tuple[FloatArray, FloatArray]:
         """Compute the packed reduced-grid vector gradient of a scalar spectrum."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getgrad(chispec)
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             chispec, "getgrad"
         )
@@ -852,9 +909,16 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         )
 
     def getgrad_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
+        self,
+        spec_a: ComplexArray,
+        spec_b: ComplexArray,
+        *,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute packed reduced-grid gradients for two scalar spectra at once."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getgrad_pair(spec_a, spec_b)
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
@@ -1024,8 +1088,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> FloatArray:
         """Compute streamfunction from packed winds without materializing chi."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getpsi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         resolved_layout, nt, psi_2d, batch_shape = self._psichi_spec_2d(
             ugrid,
             vgrid,
@@ -1060,8 +1134,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> FloatArray:
         """Compute velocity potential from packed winds without materializing psi."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getchi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         resolved_layout, nt, chi_2d, batch_shape = self._psichi_spec_2d(
             ugrid,
             vgrid,
@@ -1096,8 +1180,18 @@ class ReducedGaussianSpharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray]:
         """Compute streamfunction and velocity potential from packed winds."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getpsichi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         resolved_layout, nt, (psi_2d, chi_2d), batch_shape = self._psichi_spec_2d(
             ugrid,
             vgrid,
