@@ -21,10 +21,13 @@ from typing import Any, Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from contextlib import nullcontext
+
 from . import _spharm_rs
 from .spherical_harmonics import (
     DEFAULT_EARTH_RADIUS,
     MIN_NLAT,
+    set_workers as _set_workers,
     MIN_NLON,
     FloatArray,
     IntArray,
@@ -1890,6 +1893,18 @@ class GridFillPlan:
                     operation_name="SphericalPlan initialization",
                 )
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_rust_plan"] = None
+        state["_core"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._rust_plan = None
+        self._core = None
+        self._build_backend_plan()
+
     def _prepare_scalar_work(
         self, data: FloatArray, inplace: bool, op_name: str
     ) -> tuple[
@@ -1942,8 +1957,12 @@ class GridFillPlan:
         *,
         inplace: bool = False,
         return_info: bool = False,
+        workers: int | None = None,
     ) -> FloatArray | tuple[FloatArray, GridFillInfo]:
         """Fill missing values in ``data`` using the precomputed plan."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.fill(data, inplace=inplace, return_info=return_info)
         raw, _, out_dtype, resolved_layout, batch_shape, work_c = (
             self._prepare_scalar_work(data, inplace, "GridFillPlan.fill")
         )
@@ -2043,8 +2062,18 @@ class GridFillPlan:
         inplace: bool = False,
         return_info: bool = False,
         vector_mode: VectorMode | None = None,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray] | tuple[FloatArray, FloatArray, GridFillInfo]:
         """Fill missing values in paired vector wind components ``(u, v)``."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.fill_uv(
+                    u,
+                    v,
+                    inplace=inplace,
+                    return_info=return_info,
+                    vector_mode=vector_mode,
+                )
         eff_vm = (
             self.vector_mode
             if vector_mode is None
@@ -2754,33 +2783,35 @@ def gridfill(
     inplace: bool = False,
     return_info: bool = False,
     plan: GridFillPlan | None = None,
+    workers: int | None = None,
 ) -> FloatArray | tuple[FloatArray, GridFillInfo]:
     """Fill missing values in global scalar fields on regular, Gaussian, or reduced Gaussian grids."""
-    return _gridfill_impl(
-        data,
-        mask=mask,
-        gridtype=gridtype,
-        lat=lat,
-        pl=pl,
-        rsphere=rsphere,
-        method=method,
-        init=init,
-        initial_value=initial_value,
-        tol=tol,
-        max_iter=max_iter,
-        relax=relax,
-        length_scale=length_scale,
-        blend_alpha=blend_alpha,
-        blend_length=blend_length,
-        ntrunc=ntrunc,
-        spectral_reg=spectral_reg,
-        layout=layout,
-        lat_order=lat_order,
-        precision=precision,
-        inplace=inplace,
-        return_info=return_info,
-        plan=plan,
-    )
+    with nullcontext() if workers is None else _set_workers(workers):
+        return _gridfill_impl(
+            data,
+            mask=mask,
+            gridtype=gridtype,
+            lat=lat,
+            pl=pl,
+            rsphere=rsphere,
+            method=method,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=layout,
+            lat_order=lat_order,
+            precision=precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+        )
 
 
 def gridfill_vector(
@@ -2812,6 +2843,7 @@ def gridfill_vector(
     inplace: bool = False,
     return_info: bool = False,
     plan: GridFillPlan | None = None,
+    workers: int | None = None,
 ) -> tuple[FloatArray, FloatArray] | tuple[FloatArray, FloatArray, GridFillInfo]:
     """Fill missing values in paired vector wind fields ``(u, v)`` on the sphere.
 
@@ -2822,32 +2854,33 @@ def gridfill_vector(
     ``method="poisson"``. Returns ``(u_filled, v_filled)`` or
     ``(u_filled, v_filled, GridFillInfo)`` when ``return_info=True``.
     """
-    return _gridfill_vector_impl(
-        u,
-        v,
-        mask=mask,
-        mask_u=mask_u,
-        mask_v=mask_v,
-        gridtype=gridtype,
-        lat=lat,
-        pl=pl,
-        rsphere=rsphere,
-        method=method,
-        vector_mode=vector_mode,
-        init=init,
-        initial_value=initial_value,
-        tol=tol,
-        max_iter=max_iter,
-        relax=relax,
-        length_scale=length_scale,
-        blend_alpha=blend_alpha,
-        blend_length=blend_length,
-        ntrunc=ntrunc,
-        spectral_reg=spectral_reg,
-        layout=layout,
-        lat_order=lat_order,
-        precision=precision,
-        inplace=inplace,
-        return_info=return_info,
-        plan=plan,
-    )
+    with nullcontext() if workers is None else _set_workers(workers):
+        return _gridfill_vector_impl(
+            u,
+            v,
+            mask=mask,
+            mask_u=mask_u,
+            mask_v=mask_v,
+            gridtype=gridtype,
+            lat=lat,
+            pl=pl,
+            rsphere=rsphere,
+            method=method,
+            vector_mode=vector_mode,
+            init=init,
+            initial_value=initial_value,
+            tol=tol,
+            max_iter=max_iter,
+            relax=relax,
+            length_scale=length_scale,
+            blend_alpha=blend_alpha,
+            blend_length=blend_length,
+            ntrunc=ntrunc,
+            spectral_reg=spectral_reg,
+            layout=layout,
+            lat_order=lat_order,
+            precision=precision,
+            inplace=inplace,
+            return_info=return_info,
+            plan=plan,
+        )

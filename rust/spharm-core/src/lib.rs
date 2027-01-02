@@ -23,7 +23,10 @@ pub mod precision;
 pub mod reduced;
 pub mod spectral;
 
+use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use num_complex::Complex;
 use numpy::ndarray::{
@@ -35,6 +38,7 @@ use numpy::{
 };
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use spharm_math::GridType;
 
 use crate::engine::{compute_tile_size, FullGridEngine, TypedTables, VectorMode};
@@ -44,7 +48,139 @@ use crate::spectral::{
     eval_specintrp, nmdim_from_ntrunc, ntrunc_from_nmdim,
 };
 
-/// Run `f`, releasing the Python GIL around it when `detach` is true.
+static ACTIVE_WORKER_SCOPES: AtomicUsize = AtomicUsize::new(0);
+static WORKERS_CONTEXT_VAR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+/// Return the default number of Rayon worker threads (from the global Rayon pool).
+#[inline]
+pub fn default_num_threads() -> usize {
+    rayon::current_num_threads().max(1)
+}
+
+/// Upper bound on distinct cached pool thread counts (logical CPU count, at least global pool size).
+#[inline]
+pub fn max_pool_threads() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    logical.max(default_num_threads()).max(1)
+}
+
+fn pool_cache() -> &'static RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>> {
+    static CACHE: OnceLock<RwLock<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn get_or_create_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    let target = num_threads.min(max_pool_threads()).max(1);
+    {
+        let guard = pool_cache()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool) = guard.get(&target) {
+            return Ok(Arc::clone(pool));
+        }
+    }
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(target)
+        .thread_name(move |idx| format!("spharm-w{target}-{idx}"))
+        .build()
+        .map(Arc::new)
+        .map_err(|err| format!("failed to build Rayon thread pool ({target} threads): {err}"))?;
+    let mut guard = pool_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.entry(target).or_insert_with(|| Arc::clone(&built));
+    Ok(Arc::clone(entry))
+}
+
+/// Execute `f` inside a cached bounded Rayon thread pool when `workers` is `Some(n)`,
+/// or directly on the global Rayon pool with zero dispatch overhead when `workers` is `None`.
+pub fn run_with_workers<F, R>(workers: Option<usize>, f: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match workers {
+        None => Ok(f()),
+        Some(0) => Err("workers must not be zero".to_string()),
+        Some(n) => {
+            let pool = get_or_create_pool(n)?;
+            Ok(pool.install(f))
+        }
+    }
+}
+
+#[inline]
+fn run_with_workers_or_fallback<F, R>(workers: Option<usize>, f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match workers {
+        None | Some(0) => f(),
+        Some(n) => match get_or_create_pool(n) {
+            Ok(pool) => pool.install(f),
+            Err(_) => f(),
+        },
+    }
+}
+
+#[inline]
+fn current_active_workers(py: Python<'_>) -> Option<usize> {
+    if ACTIVE_WORKER_SCOPES.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let var = WORKERS_CONTEXT_VAR
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            if let Ok(mod_workers) = py.import("skybornbackend._workers") {
+                if let Ok(v) = mod_workers.getattr("_WORKERS_VAR") {
+                    return Ok(v.unbind());
+                }
+            }
+            let mod_spharm = py.import("skybornspharm")?;
+            Ok(mod_spharm.getattr("_WORKERS_VAR")?.unbind())
+        })
+        .ok()?;
+    let value = var.bind(py).call_method0("get").ok()?;
+    if value.is_none() {
+        return None;
+    }
+    value.extract::<usize>().ok().filter(|&n| n > 0)
+}
+
+#[pyfunction]
+fn _enter_worker_scope() {
+    ACTIVE_WORKER_SCOPES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[pyfunction]
+fn _exit_worker_scope() {
+    let mut cur = ACTIVE_WORKER_SCOPES.load(Ordering::Relaxed);
+    while cur > 0 {
+        match ACTIVE_WORKER_SCOPES.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[pyfunction]
+fn _default_rayon_threads() -> usize {
+    default_num_threads()
+}
+
+#[pyfunction]
+fn _active_rayon_threads(py: Python<'_>) -> usize {
+    maybe_detach(py, true, rayon::current_num_threads)
+}
+
+/// Run `f`, releasing the Python GIL around it when `detach` is true and honoring any active `set_workers` scope.
 ///
 /// Callers pass `detach = true` only for large problems, because releasing and re-acquiring the GIL costs more than small transforms.
 ///
@@ -55,10 +191,17 @@ where
     F: FnOnce() -> R + Send,
     R: Send,
 {
+    let workers = current_active_workers(py);
     if detach {
-        py.detach(f)
+        match workers {
+            None => py.detach(f),
+            Some(n) => py.detach(move || run_with_workers_or_fallback(Some(n), f)),
+        }
     } else {
-        f()
+        match workers {
+            None => f(),
+            Some(n) => run_with_workers_or_fallback(Some(n), f),
+        }
     }
 }
 
@@ -1393,6 +1536,24 @@ impl RustSpharmCore {
         Ok(Self { engine })
     }
 
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let py = slf.py();
+        let cls = slf.get_type().into_any().unbind();
+        let borrow = slf.borrow();
+        let args = (
+            borrow.nlon(),
+            borrow.nlat(),
+            borrow.rsphere(),
+            borrow.gridtype(),
+            borrow.legfunc(),
+            borrow.max_ntrunc(),
+        )
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
+    }
+
     /// Number of longitudes of the grid (int).
     #[getter]
     fn nlon(&self) -> usize {
@@ -1985,6 +2146,17 @@ impl RustReducedSpharmCore {
         Ok(Self { engine })
     }
 
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let py = slf.py();
+        let cls = slf.get_type().into_any().unbind();
+        let borrow = slf.borrow();
+        let args = (borrow.engine.pl.clone(), borrow.rsphere(), borrow.legfunc())
+            .into_pyobject(py)?
+            .into_any()
+            .unbind();
+        Ok((cls, args))
+    }
+
     /// Number of latitude rows, `len(pl)` (int). The maximum spectral truncation is `nlat - 1`.
     #[getter]
     fn nlat(&self) -> usize {
@@ -2256,6 +2428,10 @@ impl RustReducedSpharmCore {
 #[pymodule]
 fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(_enter_worker_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(_exit_worker_scope, m)?)?;
+    m.add_function(wrap_pyfunction!(_default_rayon_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_active_rayon_threads, m)?)?;
     m.add_function(wrap_pyfunction!(gaussian_lats_wts, m)?)?;
     m.add_function(wrap_pyfunction!(getlegfunc, m)?)?;
     m.add_function(wrap_pyfunction!(ihgeod, m)?)?;
@@ -2301,5 +2477,26 @@ mod alloc_tests {
             result,
             Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod worker_pool_tests {
+    use super::*;
+
+    #[test]
+    fn test_run_with_workers_none_and_scoped() {
+        let global_threads = rayon::current_num_threads();
+        assert_eq!(
+            run_with_workers(None, rayon::current_num_threads),
+            Ok(global_threads)
+        );
+        assert!(run_with_workers(Some(0), || 1usize).is_err());
+        assert_eq!(run_with_workers(Some(1), rayon::current_num_threads), Ok(1));
+        let expected_two = 2usize.min(max_pool_threads());
+        assert_eq!(
+            run_with_workers(Some(2), rayon::current_num_threads),
+            Ok(expected_two)
+        );
     }
 }

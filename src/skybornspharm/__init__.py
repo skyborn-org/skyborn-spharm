@@ -25,22 +25,28 @@ from typing import Any
 from .gridfill import GridFillInfo, GridFillPlan, gridfill, gridfill_vector
 from .reduced_gaussian import ReducedGaussianSpharmt, ReducedGaussianTransform
 from .spherical_harmonics import (
+    _WORKERS_VAR as _WORKERS_VAR,
     SpherepackError,
     Spharmt,
     SpharmTransform,
     ValidationError,
+    _register_worker_scope_hooks,
     gaussian_lats_wts,
+    get_workers,
     getgeodesicpts,
     getspecindx,
     invlap,
     lap,
     legendre,
     regrid,
+    set_workers,
     specintrp,
 )
 
 __all__ = [
     "__version__",
+    "get_workers",
+    "set_workers",
     "Spharmt",
     "SpharmTransform",
     "SpherepackError",
@@ -75,7 +81,13 @@ def __getattr__(name: str) -> Any:
 
 
 try:
-    from ._spharm_rs import __version__
+    from ._spharm_rs import (
+        __version__,
+        _enter_worker_scope,
+        _exit_worker_scope,
+    )
+
+    _register_worker_scope_hooks(_enter_worker_scope, _exit_worker_scope)
 except ImportError:  # pragma: no cover
     try:
         __version__ = _pkg_version("skyborn-spharm")

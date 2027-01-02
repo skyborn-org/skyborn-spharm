@@ -45,8 +45,86 @@ from __future__ import annotations
 import math
 import sys
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+import operator
+import os
+import threading
 from typing import Any, Literal, cast
+
+import numpy as np
+from numpy.typing import NDArray
+
+from . import _spharm_rs
+
+try:
+    from skybornbackend._workers import (
+        _WORKERS_VAR as _WORKERS_VAR,
+        _register_worker_scope_hooks as _register_worker_scope_hooks,
+        get_workers as get_workers,
+        set_workers as set_workers,
+    )
+except ImportError:  # pragma: no cover - fallback when standalone backend lacks _workers
+    _WORKERS_VAR: ContextVar[int | None] = ContextVar(  # type: ignore[no-redef]
+        "skyborn_workers", default=None
+    )
+    _HOOK_LOCK = threading.Lock()
+    _SCOPE_HOOKS: list[tuple[Callable[[], None], Callable[[], None]]] = []
+    _ACTIVE_DEPTH = 0
+
+    def _register_worker_scope_hooks(
+        on_enter: Callable[[], None], on_exit: Callable[[], None]
+    ) -> None:
+        with _HOOK_LOCK:
+            pair = (on_enter, on_exit)
+            if pair in _SCOPE_HOOKS:
+                return
+            _SCOPE_HOOKS.append(pair)
+            for _ in range(_ACTIVE_DEPTH):
+                on_enter()
+
+    def get_workers() -> int:
+        val = _WORKERS_VAR.get()
+        if val is not None:
+            return val
+        default_threads = getattr(_spharm_rs, "_default_rayon_threads", None)
+        if callable(default_threads):
+            return int(default_threads())
+        return max(1, os.cpu_count() or 1)
+
+    @contextmanager
+    def set_workers(n: int | None) -> Iterator[int]:
+        global _ACTIVE_DEPTH
+        if n is None:
+            target: int | None = None
+        elif isinstance(n, bool):
+            raise ValueError("workers must be a positive integer or None, not bool")
+        else:
+            idx = operator.index(n)
+            if idx <= 0:
+                raise ValueError(f"workers must be >= 1, got {idx}")
+            target = idx
+        token = _WORKERS_VAR.set(target)
+        entered = False
+        try:
+            if target is not None:
+                with _HOOK_LOCK:
+                    _ACTIVE_DEPTH += 1
+                    entered = True
+                    for on_enter, _ in _SCOPE_HOOKS:
+                        on_enter()
+            yield get_workers()
+        finally:
+            if entered:
+                with _HOOK_LOCK:
+                    _ACTIVE_DEPTH = max(0, _ACTIVE_DEPTH - 1)
+                    for _, on_exit in reversed(_SCOPE_HOOKS):
+                        on_exit()
+            _WORKERS_VAR.reset(token)
+
+
+_set_workers = set_workers
 
 __all__ = [
     "Spharmt",
@@ -62,11 +140,6 @@ __all__ = [
     "legendre",
     "specintrp",
 ]
-
-import numpy as np
-from numpy.typing import NDArray
-
-from . import _spharm_rs
 
 # Type aliases for better readability
 GridType = Literal["regular", "gaussian"]
@@ -1355,6 +1428,7 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """
         Grid to spectral transform (spherical harmonic analysis).
@@ -1364,10 +1438,19 @@ class Spharmt(_TransformCommonMixin):
             ntrunc: Optional spectral truncation limit (default: nlat - 1)
             missing_policy: Optional override ('ignore', 'error', 'fill')
             gridfill_kwargs: Optional keyword overrides when missing_policy='fill'
+            workers: Optional Rayon worker thread count for this call
 
         Returns:
             Complex spherical harmonic coefficients preserving native precision and layout
         """
+        if workers is not None:
+            with _set_workers(workers):
+                return self.grdtospec(
+                    datagrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         datagrid = self._preprocess_scalar_missing(
             datagrid, "grdtospec", missing_policy, gridfill_kwargs
         )
@@ -1393,16 +1476,22 @@ class Spharmt(_TransformCommonMixin):
         )
         return self._restore_spectral_output(spec_2d, resolved_layout, batch_shape)
 
-    def spectogrd(self, dataspec: ComplexArray) -> FloatArray:
+    def spectogrd(
+        self, dataspec: ComplexArray, *, workers: int | None = None
+    ) -> FloatArray:
         """
         Spectral to grid transform (spherical harmonic synthesis).
 
         Args:
             dataspec: Complex spectral coefficients
+            workers: Optional Rayon worker thread count for this call
 
         Returns:
             Grid data preserving native precision and layout
         """
+        if workers is not None:
+            with _set_workers(workers):
+                return self.spectogrd(dataspec)
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             dataspec, "spectogrd"
         )
@@ -1432,8 +1521,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> tuple[ComplexArray, ComplexArray]:
         """Compute spectral coefficients of vorticity and divergence from vector wind."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getvrtdivspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtdivspec", missing_policy, gridfill_kwargs
         )
@@ -1475,8 +1574,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """Compute only vorticity spectral coefficients from vector wind."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getvrtspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getvrtspec", missing_policy, gridfill_kwargs
         )
@@ -1511,8 +1620,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> ComplexArray:
         """Compute only divergence spectral coefficients from vector wind."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getdivspec(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getdivspec", missing_policy, gridfill_kwargs
         )
@@ -1540,9 +1659,16 @@ class Spharmt(_TransformCommonMixin):
         return self._restore_spectral_output(div_2d, resolved_layout, batch_shape)
 
     def getuv(
-        self, vrtspec: ComplexArray, divspec: ComplexArray
+        self,
+        vrtspec: ComplexArray,
+        divspec: ComplexArray,
+        *,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray]:
         """Compute vector wind from spectral coefficients of vorticity and divergence."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getuv(vrtspec, divspec)
         if np.shape(vrtspec) != np.shape(divspec):
             raise ValidationError("vrtspec and divspec must have the same shape")
         resolved_layout, nt, _, vrt_2d, div_2d, batch_shape = (
@@ -1765,8 +1891,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> FloatArray:
         """Compute streamfunction from vector wind without materializing chi."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getpsi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         if missing_policy is None and gridfill_kwargs is None:
             return self.getpsichi_component(
                 ugrid, vgrid, ntrunc, component="psi", operation_name="getpsi"
@@ -1789,8 +1925,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> FloatArray:
         """Compute velocity potential from vector wind without materializing psi."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getchi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         if missing_policy is None and gridfill_kwargs is None:
             return self.getpsichi_component(
                 ugrid, vgrid, ntrunc, component="chi", operation_name="getchi"
@@ -1813,8 +1959,18 @@ class Spharmt(_TransformCommonMixin):
         *,
         missing_policy: MissingPolicy | None = None,
         gridfill_kwargs: Mapping[str, Any] | None = None,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray]:
         """Compute streamfunction and velocity potential from vector wind."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getpsichi(
+                    ugrid,
+                    vgrid,
+                    ntrunc,
+                    missing_policy=missing_policy,
+                    gridfill_kwargs=gridfill_kwargs,
+                )
         ugrid, vgrid = self._preprocess_uv_missing(
             ugrid, vgrid, "getpsichi", missing_policy, gridfill_kwargs
         )
@@ -1842,8 +1998,13 @@ class Spharmt(_TransformCommonMixin):
             self._restore_grid_output(chi_3d, resolved_layout, batch_shape),
         )
 
-    def getgrad(self, chispec: ComplexArray) -> tuple[FloatArray, FloatArray]:
+    def getgrad(
+        self, chispec: ComplexArray, *, workers: int | None = None
+    ) -> tuple[FloatArray, FloatArray]:
         """Compute vector gradient from spectral coefficients."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getgrad(chispec)
         resolved_layout, nt, _, spec_2d, batch_shape = self._prepare_spectral_input(
             chispec, "getgrad"
         )
@@ -1871,9 +2032,16 @@ class Spharmt(_TransformCommonMixin):
         )
 
     def getgrad_pair(
-        self, spec_a: ComplexArray, spec_b: ComplexArray
+        self,
+        spec_a: ComplexArray,
+        spec_b: ComplexArray,
+        *,
+        workers: int | None = None,
     ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
         """Compute vector gradients for two scalar spectra in one pass."""
+        if workers is not None:
+            with _set_workers(workers):
+                return self.getgrad_pair(spec_a, spec_b)
         resolved_layout, nt, _, a_2d, b_2d, batch_shape = (
             self._prepare_paired_spectral_inputs(spec_a, spec_b, "getgrad_pair")
         )
@@ -1999,8 +2167,20 @@ def regrid(
     *,
     missing_policy: MissingPolicy | None = None,
     gridfill_kwargs: Mapping[str, Any] | None = None,
+    workers: int | None = None,
 ) -> FloatArray:
     """Regrid data using spectral interpolation with optional smoothing and truncation."""
+    if workers is not None:
+        with _set_workers(workers):
+            return regrid(
+                grdin,
+                grdout,
+                datagrid,
+                ntrunc=ntrunc,
+                smooth=smooth,
+                missing_policy=missing_policy,
+                gridfill_kwargs=gridfill_kwargs,
+            )
     datagrid_arr = np.asarray(datagrid)
 
     if datagrid_arr.ndim < 2:
