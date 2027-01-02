@@ -697,10 +697,13 @@ mod tests {
         };
 
         for &(nlat, nlon) in &[
+            (3usize, 6usize),
             (16usize, 32usize),
             (17usize, 36usize),
             (64usize, 128usize),
             (65usize, 130usize),
+            (181usize, 360usize),
+            (182usize, 364usize),
         ] {
             let tables = ParityHarmonicTables::<f64>::new(nlat, nlon, GridType::Regular).unwrap();
             let imid = tables.imid;
@@ -789,6 +792,93 @@ mod tests {
             }
         }
 
+        // Edge cases: nlat = 2 and non-equispaced colatitude fallback
+        for &(nlat, mmax, perturb) in &[(2usize, 2usize, false), (17usize, 5usize, true)] {
+            let imid = (nlat + 1) / 2;
+            let dt = std::f64::consts::PI / ((nlat - 1) as f64);
+            let colats_nh: Vec<f64> = (0..imid)
+                .map(|i| (i as f64) * dt + if perturb && i > 0 { 1e-3 } else { 0.0 })
+                .collect();
+
+            let mut ref_z = vec![0.0_f64; mmax * nlat * imid];
+            compute_regular_scalar_z(nlat, mmax, &colats_nh, |m, n, row| {
+                ref_z[(m * nlat + n) * imid..][..imid].copy_from_slice(row);
+            });
+            let mut win_z = vec![0.0_f64; mmax * nlat * imid];
+            stream_regular_scalar_z_windowed(
+                nlat,
+                nlat - 1,
+                mmax,
+                &colats_nh,
+                4,
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            win_z[(m * nlat + n) * imid..][..imid].copy_from_slice(src);
+                        }
+                    }
+                },
+            );
+            for (idx, (&a, &b)) in win_z.iter().zip(ref_z.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "edge scalar Z diff nlat={nlat} perturb={perturb} idx={idx} win={a} ref={b}"
+                );
+            }
+
+            let mut ref_zv = vec![0.0_f64; mmax * nlat * imid];
+            let mut ref_zw = vec![0.0_f64; mmax * nlat * imid];
+            compute_regular_vector_zw(
+                nlat,
+                mmax,
+                &colats_nh,
+                |m, n, row| {
+                    ref_zv[(m * nlat + n) * imid..][..imid].copy_from_slice(row);
+                },
+                |m, n, row| {
+                    ref_zw[(m * nlat + n) * imid..][..imid].copy_from_slice(row);
+                },
+            );
+            let mut win_zv = vec![0.0_f64; mmax * nlat * imid];
+            let mut win_zw = vec![0.0_f64; mmax * nlat * imid];
+            stream_regular_vector_zw_windowed(
+                nlat,
+                nlat - 1,
+                mmax,
+                &colats_nh,
+                4,
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            win_zv[(m * nlat + n) * imid..][..imid].copy_from_slice(src);
+                        }
+                    }
+                },
+                |m_start, m_end, n_stride, buf| {
+                    for m in m_start..m_end {
+                        for n in m..nlat {
+                            let src = &buf[((m - m_start) * n_stride + n) * imid..][..imid];
+                            win_zw[(m * nlat + n) * imid..][..imid].copy_from_slice(src);
+                        }
+                    }
+                },
+            );
+            for (idx, (&a, &b)) in win_zv.iter().zip(ref_zv.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "edge vector ZV diff nlat={nlat} perturb={perturb} idx={idx} win={a} ref={b}"
+                );
+            }
+            for (idx, (&a, &b)) in win_zw.iter().zip(ref_zw.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "edge vector ZW diff nlat={nlat} perturb={perturb} idx={idx} win={a} ref={b}"
+                );
+            }
+        }
+
         // Bounded max_ntrunc = 31 on Regular nlat = 64
         let tables_31 =
             ParityHarmonicTables::<f64>::new_with_max_ntrunc(64, 128, GridType::Regular, 31)
@@ -809,6 +899,48 @@ mod tests {
                     assert!(
                         (dot - expected).abs() < 1e-12,
                         "bounded T31 m={m} r1={r1} r2={r2} dot={dot}"
+                    );
+                }
+            }
+        }
+
+        // Orthogonality check at high resolution (nlat = 361, odd nlat)
+        let tables_361 = ParityHarmonicTables::<f64>::new(361, 720, GridType::Regular).unwrap();
+        let sc_361 = tables_361.ensure_scalar();
+        let ze_361 = sc_361.z_even.as_ref().unwrap();
+        let zo_361 = sc_361.z_odd.as_ref().unwrap();
+        for &m in &[0usize, 1, 2, 3, 32, 180] {
+            let n_max = if m % 2 == 1 { 359 } else { 360 };
+            let ne = sc_361.p_even.rows_for_m(m, n_max);
+            let pe = sc_361.p_even.block_for_m(m, n_max);
+            let zeb = ze_361.block_for_m(m, n_max);
+            for r1 in 0..ne {
+                for r2 in 0..ne {
+                    let mut dot: f64 = (0..tables_361.imm1)
+                        .map(|i| 2.0 * zeb[r1 * tables_361.imid + i] * pe[r2 * tables_361.imid + i])
+                        .sum();
+                    let eq = tables_361.imid - 1;
+                    dot += zeb[r1 * tables_361.imid + eq] * pe[r2 * tables_361.imid + eq];
+                    let expected = if r1 == r2 { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - expected).abs() < 1e-12,
+                        "nlat=361 even m={m} r1={r1} r2={r2} dot={dot}"
+                    );
+                }
+            }
+
+            let no = sc_361.p_odd.rows_for_m(m, n_max);
+            let po = sc_361.p_odd.block_for_m(m, n_max);
+            let zob = zo_361.block_for_m(m, n_max);
+            for r1 in 0..no {
+                for r2 in 0..no {
+                    let dot: f64 = (0..tables_361.imm1)
+                        .map(|i| 2.0 * zob[r1 * tables_361.imm1 + i] * po[r2 * tables_361.imm1 + i])
+                        .sum();
+                    let expected = if r1 == r2 { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - expected).abs() < 1e-12,
+                        "nlat=361 odd m={m} r1={r1} r2={r2} dot={dot}"
                     );
                 }
             }
