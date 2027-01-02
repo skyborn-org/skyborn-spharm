@@ -67,6 +67,16 @@ pub(crate) const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// No direct Fortran counterpart (SPHEREPACK is serial).
 pub const PAR_WORK_THRESHOLD: usize = 32_768;
+/// Maximum allowed number of longitudes for a full latitude-longitude grid.
+pub const MAX_NLON: usize = 65_536;
+/// Maximum allowed number of latitudes for a full latitude-longitude grid.
+pub const MAX_NLAT: usize = 32_768;
+/// Maximum allowed grid points per horizontal plane (`nlat * nlon`).
+///
+/// Accommodates high-resolution atmospheric grids (such as T1279 and 4 km global grids) while
+/// rejecting pathological dimensions that overflow index arithmetic or trigger unbounded output
+/// allocations.
+pub const MAX_GRID_POINTS: usize = 268_435_456;
 
 /// Floating-point types (`f32`, `f64`) for which the `faer` matrix-product helpers are provided.
 ///
@@ -878,8 +888,22 @@ impl FullGridEngine {
         if nlon < 4 {
             return Err(format!("nlon must be >= 4, got {nlon}"));
         }
+        if nlon > MAX_NLON {
+            return Err(format!("nlon must be <= {MAX_NLON}, got {nlon}"));
+        }
         if nlat < 3 {
             return Err(format!("nlat must be >= 3, got {nlat}"));
+        }
+        if nlat > MAX_NLAT {
+            return Err(format!("nlat must be <= {MAX_NLAT}, got {nlat}"));
+        }
+        let plane = nlat.checked_mul(nlon).ok_or_else(|| {
+            format!("grid size nlat * nlon overflows usize for nlat={nlat}, nlon={nlon}")
+        })?;
+        if plane > MAX_GRID_POINTS {
+            return Err(format!(
+                "grid size nlat * nlon ({plane}) must be <= {MAX_GRID_POINTS} (nlat={nlat}, nlon={nlon})"
+            ));
         }
         if !(rsphere > 0.0) || !rsphere.is_finite() {
             return Err(format!("rsphere must be positive, got {rsphere}"));
@@ -3168,5 +3192,87 @@ impl TypedTables for f64 {
     #[inline]
     fn get_fft(engine: &FullGridEngine) -> &FftCache<Self> {
         &engine.fft_f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_grid_engine_accepts_high_resolution_climate_grids() {
+        // T1279 Gaussian grid (~3.3M points)
+        let t1279 = FullGridEngine::new(
+            2560,
+            1280,
+            6_371_200.0,
+            GridType::Gaussian,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(
+            t1279.is_ok(),
+            "T1279 grid should be accepted: {:?}",
+            t1279.err()
+        );
+
+        // 4 km global grid (~50M points)
+        let global_4km = FullGridEngine::new(
+            10_000,
+            5_000,
+            6_371_200.0,
+            GridType::Regular,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(
+            global_4km.is_ok(),
+            "4 km global grid should be accepted: {:?}",
+            global_4km.err()
+        );
+    }
+
+    #[test]
+    fn full_grid_engine_rejects_oversized_dimensions_and_plane() {
+        let bad_nlon = FullGridEngine::new(
+            MAX_NLON + 1,
+            4,
+            6_371_200.0,
+            GridType::Regular,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(bad_nlon.is_err());
+
+        let bad_nlat = FullGridEngine::new(
+            8,
+            MAX_NLAT + 1,
+            6_371_200.0,
+            GridType::Regular,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(bad_nlat.is_err());
+
+        // Individual dimensions within bounds, but product nlat * nlon exceeds MAX_GRID_POINTS.
+        let bad_plane = FullGridEngine::new(
+            MAX_NLON,
+            MAX_NLAT,
+            6_371_200.0,
+            GridType::Regular,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(bad_plane.is_err());
+
+        let overflow = FullGridEngine::new(
+            usize::MAX,
+            usize::MAX,
+            6_371_200.0,
+            GridType::Regular,
+            "computed".to_string(),
+            Some(0),
+        );
+        assert!(overflow.is_err());
     }
 }

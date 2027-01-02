@@ -98,6 +98,9 @@ _private_vars = (
 DEFAULT_EARTH_RADIUS = 6.3712e6
 MIN_NLON = 4
 MIN_NLAT = 3
+MAX_NLON = 65_536
+MAX_NLAT = 32_768
+MAX_GRID_POINTS = 268_435_456
 DEGREES_TO_RADIANS = math.pi / 180.0
 RADIANS_TO_DEGREES = 180.0 / math.pi
 _DTYPE_F32 = np.dtype(np.float32)
@@ -611,7 +614,7 @@ def _call_backend(
     """Invoke a Rust backend function, wrapping unexpected errors as SpherepackError."""
     try:
         return func(*args, **kwargs)
-    except (SpherepackError, ValidationError):
+    except (SpherepackError, ValidationError, MemoryError, OverflowError):
         raise
     except Exception as exc:
         raise SpherepackError(f"{operation_name} failed: {exc}") from exc
@@ -965,7 +968,9 @@ class Spharmt(_TransformCommonMixin):
                 f"rsphere must be positive and finite, got {rsphere}",
             ),
             (nlon >= MIN_NLON, f"nlon must be >= {MIN_NLON}, got {nlon}"),
+            (nlon <= MAX_NLON, f"nlon must be <= {MAX_NLON}, got {nlon}"),
             (nlat >= MIN_NLAT, f"nlat must be >= {MIN_NLAT}, got {nlat}"),
+            (nlat <= MAX_NLAT, f"nlat must be <= {MAX_NLAT}, got {nlat}"),
             (
                 gridtype in ("regular", "gaussian"),
                 f'gridtype must be "regular" or "gaussian", got "{gridtype}"',
@@ -979,6 +984,13 @@ class Spharmt(_TransformCommonMixin):
         for condition, error_msg in validators:
             if not condition:
                 raise ValidationError(error_msg)
+
+        plane = int(nlat) * int(nlon)
+        if plane > MAX_GRID_POINTS:
+            raise ValidationError(
+                f"grid size nlat * nlon ({plane}) must be <= {MAX_GRID_POINTS} "
+                f"(nlat={nlat}, nlon={nlon})"
+            )
 
     @staticmethod
     def _validate_max_ntrunc(nlat: int, max_ntrunc: int | None) -> int:

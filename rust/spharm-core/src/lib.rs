@@ -33,7 +33,7 @@ use numpy::{
     Complex32, Complex64, IntoPyArray, PyArray, PyArray1, PyArrayMethods, PyReadonlyArray,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use spharm_math::GridType;
 
@@ -91,6 +91,73 @@ fn to_py_err(msg: String) -> PyErr {
     } else {
         PyValueError::new_err(msg)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GridAllocError {
+    Overflow(String),
+    OutOfMemory(String),
+}
+
+/// Compute `nt * nlat * nlon` with checked arithmetic, ensure the byte size fits within Rust's
+/// `isize::MAX` allocation limit, and fallibly allocate a zero-filled `Vec<T>`.
+fn try_alloc_zeroed_grid_buf_inner<T: Copy>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+    zero: T,
+) -> Result<Vec<T>, GridAllocError> {
+    let len = nt
+        .checked_mul(nlat)
+        .and_then(|v| v.checked_mul(nlon))
+        .ok_or_else(|| {
+            GridAllocError::Overflow(format!(
+                "output grid element count overflows usize for shape ({nt}, {nlat}, {nlon})"
+            ))
+        })?;
+    let bytes = len
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            GridAllocError::Overflow(format!(
+                "output grid byte size overflows allocation limit for shape ({nt}, {nlat}, {nlon})"
+            ))
+        })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|err| {
+        GridAllocError::OutOfMemory(format!(
+            "failed to allocate {bytes} bytes for output grid shape ({nt}, {nlat}, {nlon}): {err}"
+        ))
+    })?;
+    buf.resize(len, zero);
+    Ok(buf)
+}
+
+/// Checked fallible allocation of a `(nt, nlat, nlon)` output grid buffer, mapping arithmetic
+/// overflow to Python `OverflowError` and allocation failure to Python `MemoryError`.
+fn try_alloc_grid_buf<T: crate::precision::ShtFloat>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+) -> PyResult<Vec<T>> {
+    try_alloc_zeroed_grid_buf_inner(nt, nlat, nlon, T::ZERO).map_err(|err| match err {
+        GridAllocError::Overflow(msg) => PyOverflowError::new_err(msg),
+        GridAllocError::OutOfMemory(msg) => PyMemoryError::new_err(msg),
+    })
+}
+
+/// Checked fallible allocation of four `(nt, nlat, nlon)` output grid buffers.
+fn try_alloc_grid_buf_4<T: crate::precision::ShtFloat>(
+    nt: usize,
+    nlat: usize,
+    nlon: usize,
+) -> PyResult<(Vec<T>, Vec<T>, Vec<T>, Vec<T>)> {
+    Ok((
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+        try_alloc_grid_buf(nt, nlat, nlon)?,
+    ))
 }
 
 /// Check that the sphere radius is positive and finite; otherwise raise `ValueError`.
@@ -184,7 +251,26 @@ where
                 .map_err(|e| PyValueError::new_err(e.to_string()));
         }
     }
-    *own = v.iter().copied().collect();
+    let len = r.checked_mul(c).ok_or_else(|| {
+        PyOverflowError::new_err(format!(
+            "spectral array element count overflows usize for shape ({r}, {c})"
+        ))
+    })?;
+    let bytes = len
+        .checked_mul(std::mem::size_of::<Complex<T>>())
+        .filter(|&b| isize::try_from(b).is_ok())
+        .ok_or_else(|| {
+            PyOverflowError::new_err(format!(
+                "spectral array byte size overflows allocation limit for shape ({r}, {c})"
+            ))
+        })?;
+    own.clear();
+    own.try_reserve_exact(len).map_err(|err| {
+        PyMemoryError::new_err(format!(
+            "failed to allocate {bytes} bytes for spectral array shape ({r}, {c}): {err}"
+        ))
+    })?;
+    own.extend(v.iter().copied());
     ArrayView2::from_shape((r, c), own).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
@@ -902,7 +988,10 @@ impl RustSpharmCore {
         )?;
         let nmdim = nmdim_from_ntrunc(ntrunc);
         let mut out = vec![T::complex_zero(); nt * nmdim];
-        let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
+        let detach = nt
+            .saturating_mul(self.engine.nlat)
+            .saturating_mul(self.engine.nlon)
+            >= engine::PAR_WORK_THRESHOLD;
         maybe_detach(py, detach, || {
             self.engine
                 .grdtospec(&view, &mut out, ntrunc, south_to_north)
@@ -936,7 +1025,10 @@ impl RustSpharmCore {
             )));
         }
         let nmdim = nmdim_from_ntrunc(ntrunc);
-        let detach = nt * self.engine.nlat * self.engine.nlon >= engine::PAR_WORK_THRESHOLD;
+        let detach = nt
+            .saturating_mul(self.engine.nlat)
+            .saturating_mul(self.engine.nlon)
+            >= engine::PAR_WORK_THRESHOLD;
         run_vec_mode(py, nt, nmdim, detach, mode, |vrt, div| {
             self.engine
                 .getvrtdivspec(&u, &v, vrt, div, ntrunc, south_to_north, mode)
@@ -969,11 +1061,11 @@ impl RustSpharmCore {
         let nlat = self.engine.nlat;
         let nlon = self.engine.nlon;
         let plane = nlat * nlon;
-        let mut psi = vec![T::ZERO; nt * plane];
-        let mut chi = vec![T::ZERO; nt * plane];
+        let mut psi = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
+        let mut chi = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
 
         if nt > 0 {
-            maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+            maybe_detach(py, psi.len() >= engine::PAR_WORK_THRESHOLD, || {
                 // Two spectral work buffers per field (vrt -> psispec, div -> chispec in place).
                 let per_field_bytes = 2 * nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
@@ -1044,10 +1136,10 @@ impl RustSpharmCore {
         let nlat = self.engine.nlat;
         let nlon = self.engine.nlon;
         let plane = nlat * nlon;
-        let mut out = vec![T::ZERO; nt * plane];
+        let mut out = try_alloc_grid_buf::<T>(nt, nlat, nlon)?;
 
         if nt > 0 {
-            maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+            maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
                 let per_field_bytes = nmdim * std::mem::size_of::<Complex<T>>();
                 let tile_max = compute_tile_size(per_field_bytes, nt);
                 let mut spec = vec![T::complex_zero(); tile_max * nmdim];
@@ -1129,9 +1221,8 @@ impl RustSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<Py<PyAny>> {
-        let plane = self.engine.nlat * self.engine.nlon;
-        let mut out = vec![T::ZERO; nt * plane];
-        maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+        let mut out = try_alloc_grid_buf::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        maybe_detach(py, out.len() >= engine::PAR_WORK_THRESHOLD, || {
             self.engine.spectogrd(&vc, ntrunc, &mut out, south_to_north)
         })
         .map_err(to_py_err)?;
@@ -1147,10 +1238,9 @@ impl RustSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let plane = self.engine.nlat * self.engine.nlon;
-        let mut out_u = vec![T::ZERO; nt * plane];
-        let mut out_v = vec![T::ZERO; nt * plane];
-        maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+        let mut out_u = try_alloc_grid_buf::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        let mut out_v = try_alloc_grid_buf::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
             self.engine.getuv(
                 Some(&vv),
                 Some(&dv),
@@ -1177,10 +1267,9 @@ impl RustSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-        let plane = self.engine.nlat * self.engine.nlon;
-        let mut out_u = vec![T::ZERO; nt * plane];
-        let mut out_v = vec![T::ZERO; nt * plane];
-        maybe_detach(py, nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+        let mut out_u = try_alloc_grid_buf::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        let mut out_v = try_alloc_grid_buf::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        maybe_detach(py, out_u.len() >= engine::PAR_WORK_THRESHOLD, || {
             self.engine.getuv(
                 None,
                 Some(&vc),
@@ -1208,12 +1297,10 @@ impl RustSpharmCore {
         ntrunc: usize,
         south_to_north: bool,
     ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
-        let plane = self.engine.nlat * self.engine.nlon;
-        let mut au = vec![T::ZERO; nt * plane];
-        let mut av = vec![T::ZERO; nt * plane];
-        let mut bu = vec![T::ZERO; nt * plane];
-        let mut bv = vec![T::ZERO; nt * plane];
-        maybe_detach(py, 2 * nt * plane >= engine::PAR_WORK_THRESHOLD, || {
+        let (mut au, mut av, mut bu, mut bv) =
+            try_alloc_grid_buf_4::<T>(nt, self.engine.nlat, self.engine.nlon)?;
+        let work = au.len().saturating_mul(2);
+        maybe_detach(py, work >= engine::PAR_WORK_THRESHOLD, || {
             self.engine.getgrad_pair(
                 &va,
                 &vb,
@@ -2199,4 +2286,40 @@ fn _spharm_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustSpharmCore>()?;
     m.add_class::<RustReducedSpharmCore>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::{try_alloc_zeroed_grid_buf_inner, GridAllocError};
+
+    #[test]
+    fn grid_buf_allocates_valid_and_empty_shapes() {
+        let buf = try_alloc_zeroed_grid_buf_inner::<f64>(2, 4, 8, 0.0);
+        assert_eq!(buf.as_ref().map(Vec::len), Ok(64));
+
+        let empty = try_alloc_zeroed_grid_buf_inner::<f32>(0, 4, 8, 0.0);
+        assert_eq!(empty.as_ref().map(Vec::len), Ok(0));
+    }
+
+    #[test]
+    fn grid_buf_rejects_element_and_byte_overflow() {
+        let elem_overflow = try_alloc_zeroed_grid_buf_inner::<f64>(usize::MAX, 4, 8, 0.0);
+        assert!(matches!(elem_overflow, Err(GridAllocError::Overflow(_))));
+
+        // Fits in usize elements, but byte count exceeds isize::MAX.
+        let nt_byte_overflow = (isize::MAX as usize) / std::mem::size_of::<f64>() + 1;
+        let byte_overflow = try_alloc_zeroed_grid_buf_inner::<f64>(nt_byte_overflow, 1, 1, 0.0);
+        assert!(matches!(byte_overflow, Err(GridAllocError::Overflow(_))));
+    }
+
+    #[test]
+    fn grid_buf_returns_oom_instead_of_aborting_on_unallocatable_size() {
+        // 1 PiB of f64 elements: fits in isize::MAX bytes on 64-bit, impossible to allocate.
+        let huge_nt = (1usize << 47) / 32;
+        let result = try_alloc_zeroed_grid_buf_inner::<f64>(huge_nt, 4, 8, 0.0);
+        assert!(matches!(
+            result,
+            Err(GridAllocError::OutOfMemory(_) | GridAllocError::Overflow(_))
+        ));
+    }
 }
