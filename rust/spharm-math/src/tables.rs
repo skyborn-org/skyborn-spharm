@@ -179,28 +179,6 @@ impl<T> ParityTable<T> {
         &self.data[start..start + nrows * self.stride]
     }
 
-    /// Store `values[..stride]` as the row for `(m, n)`, converting from `f64` to `T`.
-    ///
-    /// Requires `n - m` to match the table parity (debug-asserted). Local row is `(n - m)/2`.
-    /// No direct Fortran counterpart.
-    #[inline]
-    pub(crate) fn set_row_from_f64(&mut self, m: usize, n: usize, values: &[f64])
-    where
-        T: SpharmFloat,
-    {
-        debug_assert!(m < self.mmax && n >= m && n < self.nlat);
-        debug_assert_eq!((n - m) % 2 == 0, self.is_even_nm);
-        if self.stride == 0 {
-            return;
-        }
-        let local_row = (n - m) / 2;
-        let row_idx = self.row_offsets[m] + local_row;
-        let dst = &mut self.data[row_idx * self.stride..(row_idx + 1) * self.stride];
-        for (d, &v) in dst.iter_mut().zip(values.iter().take(self.stride)) {
-            *d = T::from_basis_f64(v);
-        }
-    }
-
     /// Total heap bytes allocated by this table's value buffer and row offset index.
     #[inline]
     pub fn bytes_allocated(&self) -> usize {
@@ -334,6 +312,7 @@ impl<T> VectorTables<T> {
 /// permuting `km0, km1, km2`); here the loop is over `n` with a 3-level ring over `n`, `n-1`,
 /// `n-2`, and `m = 0, 1` also use recurrences in `n` instead of Fortran's separate `p0n`, `p1n` tables.
 /// All arithmetic is `f64`.
+#[cfg(test)]
 pub(crate) fn stream_pbar_nh<F>(
     nlat: usize,
     max_n: usize,
@@ -462,7 +441,12 @@ pub(crate) fn stream_pbar_nh<F>(
 }
 
 #[inline]
-fn store_row_slice<T: SpharmFloat>(blk: &mut [T], local_row: usize, stride: usize, src: &[f64]) {
+pub(crate) fn store_row_slice<T: SpharmFloat>(
+    blk: &mut [T],
+    local_row: usize,
+    stride: usize,
+    src: &[f64],
+) {
     if stride == 0 {
         return;
     }

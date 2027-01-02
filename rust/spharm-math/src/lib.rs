@@ -53,6 +53,9 @@ pub use tables::{GridType, ParityHarmonicTables, ParityTable, ScalarTables, Vect
 pub trait SpharmFloat: Copy + Send + Sync + Debug + 'static {
     /// The additive identity of the storage type, used to zero-initialize tables.
     const ZERO: Self;
+    /// `true` when the storage type preserves full `f64` precision (`f64`), allowing
+    /// derivative tables to be computed directly from cached scalar tables without precision loss.
+    const IS_F64: bool;
     /// Converts an `f64` result into the storage type (a rounding cast for `f32`).
     fn from_f64(v: f64) -> Self;
     /// Converts a harmonic basis value (`P`, `V`, `W`, `Z`) into storage precision, flushing
@@ -66,6 +69,7 @@ pub trait SpharmFloat: Copy + Send + Sync + Debug + 'static {
 /// Single precision storage, the precision of the Fortran `real` tables; narrowing uses `as f32`.
 impl SpharmFloat for f32 {
     const ZERO: Self = 0.0;
+    const IS_F64: bool = false;
     #[inline]
     fn from_f64(v: f64) -> Self {
         v as f32
@@ -87,6 +91,7 @@ impl SpharmFloat for f32 {
 /// Double precision storage, lossless.
 impl SpharmFloat for f64 {
     const ZERO: Self = 0.0;
+    const IS_F64: bool = true;
     #[inline]
     fn from_f64(v: f64) -> Self {
         v
@@ -978,5 +983,379 @@ mod tests {
         assert!(ReducedRowBasis::<f64>::new(&overflow_pl).is_err());
         let huge_pl = [alloc::MAX_REDUCED_NPOINTS / 2; 3];
         assert!(ReducedRowBasis::<f64>::new(&huge_pl).is_err());
+    }
+
+    /// Verifies `FixedMState::emit_dp_into` (including North Pole and `n = 0`) and parallel
+    /// `ReducedRowBasis` parity against `ParityHarmonicTables` across even and odd `nlat`,
+    /// including polar latitudes at high `m` (`nlat = 320, m = 319`).
+    #[test]
+    fn test_reduced_parallel_basis_parity_even_odd_and_high_m_poles() {
+        // 1. Direct emit_dp_into check including North Pole (Regular grid) and n = 0
+        let reg_tables = ParityHarmonicTables::<f64>::new(17, 36, GridType::Regular).unwrap();
+        let reg_vec = reg_tables.ensure_vector();
+        let imid = reg_tables.imid;
+        let mut state = FixedMState::new(imid);
+        let mut dp_buf = vec![0.0_f64; imid];
+        for m in 0..=8 {
+            state.init_strip(&reg_tables.geom, m, 0, imid);
+            for n in m..=15 {
+                if n > m {
+                    state.step_to_next(&reg_tables.geom, m, n);
+                }
+                state.emit_dp_into(&reg_tables.geom, m, n, &mut dp_buf);
+                if n == 0 {
+                    assert!(dp_buf.iter().all(|&v| v == 0.0));
+                    continue;
+                }
+                let scale = ((n * (n + 1)) as f64).sqrt();
+                let local_row = (n - m) / 2;
+                if (n - m) % 2 == 0 {
+                    let v_blk = reg_vec.v_even.block_for_m(m, 15);
+                    for i in 0..reg_tables.imm1 {
+                        let expected = scale * v_blk[local_row * reg_tables.imm1 + i];
+                        let diff = (dp_buf[i] - expected).abs();
+                        assert!(
+                            diff < 1e-12,
+                            "regular emit_dp_into even m={m} n={n} i={i} got={} ref={expected} diff={diff}",
+                            dp_buf[i]
+                        );
+                    }
+                } else {
+                    let v_blk = reg_vec.v_odd.block_for_m(m, 15);
+                    for i in 0..imid {
+                        let expected = scale * v_blk[local_row * imid + i];
+                        let diff = (dp_buf[i] - expected).abs();
+                        assert!(
+                            diff < 1e-12,
+                            "regular emit_dp_into odd m={m} n={n} i={i} got={} ref={expected} diff={diff}",
+                            dp_buf[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. ReducedRowBasis vs ParityHarmonicTables across even and odd nlat (including ntrunc = 0)
+        for &nlat in &[3usize, 16, 17, 64, 65] {
+            let pl = vec![2 * nlat; nlat];
+            let rb = ReducedRowBasis::<f64>::new(&pl).unwrap();
+            let pt = ParityHarmonicTables::<f64>::new(nlat, 2 * nlat, GridType::Gaussian).unwrap();
+            let sc = pt.ensure_scalar();
+            let vt = pt.ensure_vector();
+
+            // ntrunc = 0 edge case
+            let b0 = rb.ensure_dbasis(0).unwrap();
+            assert_eq!(b0.ntrunc, 0);
+            assert!((b0.p_even.block_for_m(0, 0)[0] - 0.5_f64.sqrt()).abs() < 1e-15);
+            assert!(b0.dp_even.as_ref().unwrap().data.iter().all(|&v| v == 0.0));
+
+            // Full truncation nlat - 1
+            let ntrunc = nlat - 1;
+            let b = rb.ensure_dbasis(ntrunc).unwrap();
+            assert_eq!(b.ntrunc, ntrunc);
+            let dpe = b.dp_even.as_ref().unwrap();
+            let dpo = b.dp_odd.as_ref().unwrap();
+
+            for m in 0..=ntrunc {
+                // Scalar P parity
+                let pe_red = b.p_even.block_for_m(m, ntrunc);
+                let pe_full = sc.p_even.block_for_m(m, ntrunc);
+                assert_eq!(pe_red.len(), pe_full.len());
+                for (idx, (&a, &c)) in pe_red.iter().zip(pe_full.iter()).enumerate() {
+                    assert!(
+                        (a - c).abs() < 1e-12,
+                        "p_even mismatch nlat={nlat} m={m} idx={idx} a={a} c={c}"
+                    );
+                }
+
+                let po_red = b.p_odd.block_for_m(m, ntrunc);
+                let po_full = sc.p_odd.block_for_m(m, ntrunc);
+                assert_eq!(po_red.len(), po_full.len());
+                for (idx, (&a, &c)) in po_red.iter().zip(po_full.iter()).enumerate() {
+                    assert!(
+                        (a - c).abs() < 1e-12,
+                        "p_odd mismatch nlat={nlat} m={m} idx={idx} a={a} c={c}"
+                    );
+                }
+
+                // Derivative dP/dtheta == sqrt(n*(n+1)) * V_n^m
+                // ParityHarmonicTables excludes n == nlat - 1 for even m (SPHEREPACK ndo rule).
+                let n_max_v = if m % 2 == 0 {
+                    ntrunc.saturating_sub(1)
+                } else {
+                    ntrunc
+                };
+                let ne = dpe.rows_for_m(m, n_max_v);
+                let dp_e = dpe.block_for_m(m, n_max_v);
+                let v_e = vt.v_even.block_for_m(m, n_max_v);
+                for r in 0..ne {
+                    let n = m + 2 * r;
+                    let scale = ((n * (n + 1)) as f64).sqrt();
+                    for i in 0..rb.imm1 {
+                        let expected = scale * v_e[r * rb.imm1 + i];
+                        let diff = (dp_e[r * rb.imm1 + i] - expected).abs();
+                        let tol = 1e-12 * (1.0 + scale + expected.abs());
+                        assert!(
+                            diff < tol,
+                            "dp_even mismatch nlat={nlat} m={m} n={n} i={i} got={} ref={expected} diff={diff}",
+                            dp_e[r * rb.imm1 + i]
+                        );
+                    }
+                }
+
+                let no = dpo.rows_for_m(m, n_max_v);
+                let dp_o = dpo.block_for_m(m, n_max_v);
+                let v_o = vt.v_odd.block_for_m(m, n_max_v);
+                for r in 0..no {
+                    let n = m + 1 + 2 * r;
+                    let scale = ((n * (n + 1)) as f64).sqrt();
+                    for i in 0..rb.imid {
+                        let expected = scale * v_o[r * rb.imid + i];
+                        let diff = (dp_o[r * rb.imid + i] - expected).abs();
+                        let tol = 1e-12 * (1.0 + scale + expected.abs());
+                        assert!(
+                            diff < tol,
+                            "dp_odd mismatch nlat={nlat} m={m} n={n} i={i} got={} ref={expected} diff={diff}",
+                            dp_o[r * rb.imid + i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Polar latitudes at high m (O160: nlat = 320, T = 319)
+        let nlat = 320usize;
+        let ntrunc = 319usize;
+        let pl = vec![2 * nlat; nlat];
+        let rb = ReducedRowBasis::<f64>::new(&pl).unwrap();
+        let b = rb.ensure_dbasis(ntrunc).unwrap();
+        let pt = ParityHarmonicTables::<f64>::new(nlat, 2 * nlat, GridType::Gaussian).unwrap();
+        let sc = pt.ensure_scalar();
+        let vt = pt.ensure_vector();
+        let dpe = b.dp_even.as_ref().unwrap();
+        let dpo = b.dp_odd.as_ref().unwrap();
+
+        for &m in &[0usize, 1, 159, 318, 319] {
+            let pe_r = b.p_even.block_for_m(m, ntrunc);
+            let pe_f = sc.p_even.block_for_m(m, ntrunc);
+            for (idx, (&a, &c)) in pe_r.iter().zip(pe_f.iter()).enumerate() {
+                assert!(a.is_finite());
+                assert!((a - c).abs() < 1e-12, "O160 p_even m={m} idx={idx}");
+            }
+
+            let n_max_v = if m % 2 == 0 { ntrunc - 1 } else { ntrunc };
+            let ne = dpe.rows_for_m(m, n_max_v);
+            let dp_e = dpe.block_for_m(m, n_max_v);
+            let v_e = vt.v_even.block_for_m(m, n_max_v);
+            for r in 0..ne {
+                let n = m + 2 * r;
+                let scale = ((n * (n + 1)) as f64).sqrt();
+                for i in 0..4 {
+                    let got = dp_e[r * rb.imm1 + i];
+                    let expected = scale * v_e[r * rb.imm1 + i];
+                    assert!(got.is_finite());
+                    let tol = if m == 0 {
+                        1e-12 * (1.0 + scale * rb.geom.inv_sin_th[i] + expected.abs())
+                    } else {
+                        1e-12 * (1.0 + scale + expected.abs())
+                    };
+                    assert!(
+                        (got - expected).abs() < tol,
+                        "O160 polar dp_even m={m} n={n} i={i} got={got} ref={expected}"
+                    );
+                }
+            }
+
+            let no = dpo.rows_for_m(m, n_max_v);
+            let dp_o = dpo.block_for_m(m, n_max_v);
+            let v_o = vt.v_odd.block_for_m(m, n_max_v);
+            for r in 0..no {
+                let n = m + 1 + 2 * r;
+                let scale = ((n * (n + 1)) as f64).sqrt();
+                for i in 0..4 {
+                    let got = dp_o[r * rb.imid + i];
+                    let expected = scale * v_o[r * rb.imid + i];
+                    assert!(got.is_finite());
+                    let tol = if m == 0 {
+                        1e-12 * (1.0 + scale * rb.geom.inv_sin_th[i] + expected.abs())
+                    } else {
+                        1e-12 * (1.0 + scale + expected.abs())
+                    };
+                    assert!(
+                        (got - expected).abs() < tol,
+                        "O160 polar dp_odd m={m} n={n} i={i} got={got} ref={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Verifies that `ReducedRowBasis` reuses cached max-truncation tables for smaller truncations,
+    /// grows exponentially up to `nlat - 1`, and attaches derivative tables incrementally without
+    /// rebuilding or copying cached scalar tables (for both `f64` and `f32`, even and odd `nlat`).
+    #[test]
+    fn test_reduced_basis_cache_reuse_growth_and_incremental_deriv() {
+        use std::sync::Arc;
+
+        for &nlat in &[64usize, 65usize] {
+            let pl = vec![2 * nlat; nlat];
+
+            // f64 path (incremental derivatives from cached scalar tables)
+            let rb64 = ReducedRowBasis::<f64>::new(&pl).unwrap();
+            assert_eq!(rb64.cached_table_bytes(), 0);
+
+            let b31 = rb64.ensure_basis(31).unwrap();
+            assert_eq!(b31.ntrunc, 31);
+            assert!(b31.dp_even.is_none() && b31.dp_odd.is_none());
+            let scalar_bytes = rb64.cached_table_bytes();
+            assert_eq!(scalar_bytes, b31.bytes_allocated());
+
+            // Smaller truncation reuses exact same Arc and zero extra bytes
+            let b15 = rb64.ensure_basis(15).unwrap();
+            assert!(Arc::ptr_eq(&b31, &b15));
+            assert_eq!(rb64.cached_table_bytes(), scalar_bytes);
+
+            // ensure_dbasis(31) attaches derivatives without rebuilding or copying p_even/p_odd
+            let d31 = rb64.ensure_dbasis(31).unwrap();
+            assert_eq!(d31.ntrunc, 31);
+            assert!(Arc::ptr_eq(&b31.p_even, &d31.p_even));
+            assert!(Arc::ptr_eq(&b31.p_odd, &d31.p_odd));
+            assert!(d31.dp_even.is_some() && d31.dp_odd.is_some());
+            assert!(rb64.cached_table_bytes() > scalar_bytes);
+
+            // Smaller truncation ensure_dbasis reuses exact same Arc
+            let d15 = rb64.ensure_dbasis(15).unwrap();
+            assert!(Arc::ptr_eq(&d31, &d15));
+
+            // Incremental f64 derivatives match fresh single-pass build
+            let fresh64 = ReducedRowBasis::<f64>::new(&pl).unwrap();
+            let f31 = fresh64.ensure_dbasis(31).unwrap();
+            for (idx, (&a, &b)) in d31
+                .dp_even
+                .as_ref()
+                .unwrap()
+                .data
+                .iter()
+                .zip(f31.dp_even.as_ref().unwrap().data.iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 1e-12,
+                    "f64 incremental dp_even mismatch nlat={nlat} idx={idx} inc={a} fresh={b}"
+                );
+            }
+            for (idx, (&a, &b)) in d31
+                .dp_odd
+                .as_ref()
+                .unwrap()
+                .data
+                .iter()
+                .zip(f31.dp_odd.as_ref().unwrap().data.iter())
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 1e-12,
+                    "f64 incremental dp_odd mismatch nlat={nlat} idx={idx} inc={a} fresh={b}"
+                );
+            }
+
+            // Exponential growth: 31 -> request 40 grows to min(max(40, 62), nlat - 1) = 62
+            let b40 = rb64.ensure_basis(40).unwrap();
+            assert_eq!(b40.ntrunc, 62);
+            // Capped at nlat - 1
+            let d_max = rb64.ensure_dbasis(nlat - 1).unwrap();
+            assert_eq!(d_max.ntrunc, nlat - 1);
+
+            // f32 path (incremental derivatives via FixedMState in f64, preserving exact f32 values)
+            let rb32 = ReducedRowBasis::<f32>::new(&pl).unwrap();
+            let bf31 = rb32.ensure_basis(31).unwrap();
+            let df31 = rb32.ensure_dbasis(31).unwrap();
+            assert!(Arc::ptr_eq(&bf31.p_even, &df31.p_even));
+            assert!(Arc::ptr_eq(&bf31.p_odd, &df31.p_odd));
+
+            let fresh32 = ReducedRowBasis::<f32>::new(&pl).unwrap();
+            let ff31 = fresh32.ensure_dbasis(31).unwrap();
+            assert_eq!(
+                df31.dp_even.as_ref().unwrap().data,
+                ff31.dp_even.as_ref().unwrap().data
+            );
+            assert_eq!(
+                df31.dp_odd.as_ref().unwrap().data,
+                ff31.dp_odd.as_ref().unwrap().data
+            );
+        }
+    }
+
+    /// Confirms that simultaneous `ensure_basis` and `ensure_dbasis` calls across multiple threads
+    /// produce identical valid tables without deadlocks or partially initialized state.
+    #[test]
+    fn test_reduced_basis_concurrent_ensure_basis_and_dbasis() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let nlat = 65usize;
+        let pl = vec![128usize; nlat];
+        let rb = Arc::new(ReducedRowBasis::<f64>::new(&pl).unwrap());
+        let ref_rb = ReducedRowBasis::<f64>::new(&pl).unwrap();
+        let ref_full = ref_rb.ensure_dbasis(63).unwrap();
+
+        let n_threads = 8usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+
+        for tid in 0..n_threads {
+            let rb_c = Arc::clone(&rb);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let req = match tid % 4 {
+                    0 => 15,
+                    1 => 31,
+                    2 => 47,
+                    _ => 63,
+                };
+                bar_c.wait();
+                if tid % 2 == 0 {
+                    let b = rb_c.ensure_basis(req).unwrap();
+                    assert!(b.ntrunc >= req);
+                    (req, false, b)
+                } else {
+                    let b = rb_c.ensure_dbasis(req).unwrap();
+                    assert!(b.ntrunc >= req);
+                    assert!(b.dp_even.is_some() && b.dp_odd.is_some());
+                    (req, true, b)
+                }
+            }));
+        }
+
+        for h in handles {
+            let (req, want_deriv, b) = h.join().unwrap();
+            for m in 0..=req {
+                let pe = b.p_even.block_for_m(m, req);
+                let ref_pe = ref_full.p_even.block_for_m(m, req);
+                assert_eq!(pe.len(), ref_pe.len());
+                for (&a, &c) in pe.iter().zip(ref_pe.iter()) {
+                    assert!((a - c).abs() < 1e-12);
+                }
+                if want_deriv {
+                    let dpe = b.dp_even.as_ref().unwrap().block_for_m(m, req);
+                    let ref_dpe = ref_full.dp_even.as_ref().unwrap().block_for_m(m, req);
+                    assert_eq!(dpe.len(), ref_dpe.len());
+                    for (&a, &c) in dpe.iter().zip(ref_dpe.iter()) {
+                        assert!((a - c).abs() < 1e-12);
+                    }
+                    let dpo = b.dp_odd.as_ref().unwrap().block_for_m(m, req);
+                    let ref_dpo = ref_full.dp_odd.as_ref().unwrap().block_for_m(m, req);
+                    assert_eq!(dpo.len(), ref_dpo.len());
+                    for (&a, &c) in dpo.iter().zip(ref_dpo.iter()) {
+                        assert!((a - c).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+
+        // Subsequent calls reuse the final cached table
+        let final_a = rb.ensure_dbasis(63).unwrap();
+        let final_b = rb.ensure_basis(15).unwrap();
+        assert!(Arc::ptr_eq(&final_a, &final_b));
     }
 }

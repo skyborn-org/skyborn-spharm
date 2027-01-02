@@ -17,20 +17,26 @@
 //!   tables store only the northern rows (`imid = (nlat + 1) / 2`), split by the parity of `n - m` into
 //!   an equatorially even table and an equatorially odd table (the latter needs only `nlat / 2`
 //!   rows, since an odd function vanishes at the equator).
-//! - The Fortran basis comes from `legin` using the workspace of `shagsp`; here values are streamed in
-//!   `f64` by `tables::stream_pbar_nh` and narrowed to `T` when stored.
-//! - The derivative basis is computed in `f64` from the unrounded `f64` values; Fortran computes it from
-//!   the already rounded single precision basis.
+//! - The Fortran basis comes from `legin` using the workspace of `shagsp`; here values are built
+//!   in `f64` in parallel across zonal wavenumbers `m` via [`FixedMState`] and narrowed to `T` when
+//!   stored.
+//! - The derivative basis is computed in `f64` from unrounded `f64` values (either directly from the
+//!   cached `f64` scalar tables or via [`FixedMState`] for `f32`); Fortran computes it from the
+//!   already rounded single precision basis.
 //! - Fortran rebuilds the basis (and the FFT `wsave` tables, deliberately without any process-wide cache)
-//!   on every call; here a basis is cached per `ntrunc` behind a lock. No FFT tables or workspace
-//!   arrays exist in this module.
+//!   on every call; here a single growing max-truncation basis is cached behind an `RwLock` + build
+//!   `Mutex`, so lower-truncation requests slice directly from the cached tables and derivative tables
+//!   attach incrementally without rebuilding cached scalar tables. No FFT tables or workspace arrays
+//!   exist in this module.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+use rayon::prelude::*;
 
 use crate::alloc::{try_vec_with_capacity, MAX_GAUSSIAN_NLAT, MAX_REDUCED_NPOINTS};
 use crate::gauss::gaussian_colats_wts;
-use crate::tables::{stream_pbar_nh, ParityTable};
+use crate::otf::{FixedMState, GeometryTrig};
+use crate::tables::{store_row_slice, ParityTable};
 use crate::SpharmFloat;
 
 /// Parity-split associated Legendre basis and $\theta$-derivative basis for a reduced Gaussian grid
@@ -47,22 +53,33 @@ use crate::SpharmFloat;
 ///
 /// Difference from Fortran: only northern-hemisphere rows are stored, split by `n - m` parity (see the
 /// module documentation); the southern rows follow from the symmetry with sign `(-1)^(n-m)` for `P` and
-/// the opposite sign for the derivative.
+/// the opposite sign for the derivative. Scalar and derivative tables are independently reference-counted
+/// (`Arc`) so derivative tables can attach incrementally without copying cached scalar tables.
 #[derive(Debug, Clone)]
 pub struct ReducedBasisData<T> {
-    /// Spectral truncation (`ntrunc` in Fortran) for which the tables were built.
+    /// Maximum spectral truncation (`ntrunc` in Fortran) for which the tables were built.
     pub ntrunc: usize,
     /// Table of $\bar{P}_n^m$ for even `n - m`.
-    pub p_even: ParityTable<T>,
+    pub p_even: Arc<ParityTable<T>>,
     /// Table of $\bar{P}_n^m$ for odd `n - m`.
-    pub p_odd: ParityTable<T>,
+    pub p_odd: Arc<ParityTable<T>>,
     /// Table of $d\bar{P}_n^m/d\theta$ for even `n - m`; `None` unless the derivative basis was requested (`ensure_dbasis`).
-    pub dp_even: Option<ParityTable<T>>,
+    pub dp_even: Option<Arc<ParityTable<T>>>,
     /// Table of $d\bar{P}_n^m/d\theta$ for odd `n - m`; `None` unless the derivative basis was requested (`ensure_dbasis`).
-    pub dp_odd: Option<ParityTable<T>>,
+    pub dp_odd: Option<Arc<ParityTable<T>>>,
 }
 
-/// Reduced Gaussian grid metadata, Gaussian geometry, and lazy `ntrunc`-keyed parity basis cache.
+impl<T> ReducedBasisData<T> {
+    /// Total heap bytes allocated by all populated tables in this basis set.
+    pub fn bytes_allocated(&self) -> usize {
+        self.p_even.bytes_allocated()
+            + self.p_odd.bytes_allocated()
+            + self.dp_even.as_ref().map_or(0, |t| t.bytes_allocated())
+            + self.dp_odd.as_ref().map_or(0, |t| t.bytes_allocated())
+    }
+}
+
+/// Reduced Gaussian grid metadata, Gaussian geometry, and lazy growing max-truncation parity basis cache.
 ///
 /// Fortran: reduced_gaussian_scalar.f90, the bookkeeping at the start of `reduced_gaussian_grdtospec` and
 /// `reduced_gaussian_spectogrd` (`offsets`, `total`, `max_nlon`, `pair_count`, `half_nlat`,
@@ -99,8 +116,12 @@ pub struct ReducedRowBasis<T: SpharmFloat> {
     pub sin_theta_f64: Vec<f64>,
     /// Full-sphere $\sin\theta_j$ cast to `T` (length `nlat`).
     pub sin_theta: Vec<T>,
-    /// Lazily built bases keyed by `ntrunc`. No Fortran counterpart (Fortran recomputes the basis on each call).
-    cache: RwLock<BTreeMap<usize, Arc<ReducedBasisData<T>>>>,
+    /// Precomputed northern-hemisphere trigonometric arrays and sectorial seed constants for parallel fixed-`m` recurrences.
+    pub geom: GeometryTrig,
+    /// Lazily built single growing max-truncation basis cache. No Fortran counterpart (Fortran recomputes the basis on each call).
+    cache: RwLock<Option<Arc<ReducedBasisData<T>>>>,
+    /// Serializes cache growth and incremental derivative attachment so concurrent callers do not duplicate builds.
+    build_lock: Mutex<()>,
 }
 
 /// Construction, validation and lazy basis computation for a reduced Gaussian grid.
@@ -163,6 +184,7 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         let sin_theta_f64: Vec<f64> = colats_rad.iter().map(|&th| th.sin()).collect();
         let weights: Vec<T> = weights_f64.iter().map(|&w| T::from_f64(w)).collect();
         let sin_theta: Vec<T> = sin_theta_f64.iter().map(|&s| T::from_f64(s)).collect();
+        let geom = GeometryTrig::new(nlat, &colats_rad[..imid]);
 
         Ok(Self {
             pl: pl.to_vec(),
@@ -179,8 +201,19 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
             weights,
             sin_theta_f64,
             sin_theta,
-            cache: RwLock::new(BTreeMap::new()),
+            geom,
+            cache: RwLock::new(None),
+            build_lock: Mutex::new(()),
         })
+    }
+
+    /// Total heap bytes currently allocated by the cached basis tables.
+    pub fn cached_table_bytes(&self) -> usize {
+        self.cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |b| b.bytes_allocated())
     }
 
     /// For a symmetric `pl`, return the first northern-hemisphere row index `j in 0..=pair_count`
@@ -247,173 +280,381 @@ impl<T: SpharmFloat> ReducedRowBasis<T> {
         Ok(())
     }
 
-    /// Lazily compute/fetch parity-split $\bar{P}_n^m$ basis up to `ntrunc`.
+    /// Lazily compute/fetch parity-split $\bar{P}_n^m$ basis covering at least `ntrunc`.
     ///
-    /// Returns the cached parity-split basis for `ntrunc`, computing it on first use (no derivative tables).
+    /// Returns the cached parity-split basis immediately when the cached truncation is already
+    /// `>= ntrunc`; otherwise grows the cache in parallel across zonal wavenumbers `m`.
     /// Errors: see [`ReducedRowBasis::validate_ntrunc`].
     ///
     /// Fortran: reduced_gaussian_scalar.f90 / reduced_gaussian_legendre_basis
     ///
-    /// Difference from Fortran: cached per `ntrunc` and stored only for the northern rows (see the module
-    /// documentation).
+    /// Difference from Fortran: cached as a single growing max-truncation table and stored only for
+    /// the northern rows (see the module documentation).
     pub fn ensure_basis(&self, ntrunc: usize) -> Result<Arc<ReducedBasisData<T>>, String> {
         self.validate_ntrunc(ntrunc)?;
-        if let Some(existing) = self
-            .cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ntrunc)
         {
-            return Ok(Arc::clone(existing));
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref existing) = *guard {
+                if existing.ntrunc >= ntrunc {
+                    return Ok(Arc::clone(existing));
+                }
+            }
         }
 
-        let built = Arc::new(self.build_basis(ntrunc, false));
-        let mut guard = self
+        let _build_guard = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *guard {
+                Some(ref existing) if existing.ntrunc >= ntrunc => {
+                    return Ok(Arc::clone(existing));
+                }
+                Some(ref existing) => ntrunc
+                    .max(existing.ntrunc.saturating_mul(2))
+                    .min(self.nlat - 1),
+                None => ntrunc,
+            }
+        };
+
+        let built = Arc::new(self.build_scalar_basis(target));
+        let mut wguard = self
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.entry(ntrunc).or_insert_with(|| Arc::clone(&built));
-        Ok(Arc::clone(entry))
+        *wguard = Some(Arc::clone(&built));
+        Ok(built)
     }
 
-    /// Lazily compute/fetch parity-split $\bar{P}_n^m$ AND $d\bar{P}_n^m/d\theta$ basis up to `ntrunc`.
+    /// Lazily compute/fetch parity-split $\bar{P}_n^m$ AND $d\bar{P}_n^m/d\theta$ basis covering at
+    /// least `ntrunc`.
     ///
-    /// Returns the cached basis for `ntrunc` including the derivative tables `dp_even` and `dp_odd`,
-    /// rebuilding it if a cached entry has no derivative tables. Errors: see
-    /// [`ReducedRowBasis::validate_ntrunc`].
+    /// If the cached scalar basis already covers `ntrunc` without derivative tables, attaches
+    /// `dp_even` and `dp_odd` incrementally in parallel without rebuilding or copying `p_even` and
+    /// `p_odd`. If no basis exists or the cached truncation is smaller than `ntrunc`, builds both
+    /// scalar and derivative tables in a single parallel pass over `m`.
+    /// Errors: see [`ReducedRowBasis::validate_ntrunc`].
     ///
     /// Fortran: reduced_gaussian_scalar.f90 / reduced_gaussian_legendre_derivative_basis (builds the basis,
     /// then calls `reduced_gaussian_legendre_derivative_from_basis`).
     pub fn ensure_dbasis(&self, ntrunc: usize) -> Result<Arc<ReducedBasisData<T>>, String> {
         self.validate_ntrunc(ntrunc)?;
-        if let Some(existing) = self
-            .cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&ntrunc)
         {
-            if existing.dp_even.is_some() && existing.dp_odd.is_some() {
-                return Ok(Arc::clone(existing));
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref existing) = *guard {
+                if existing.ntrunc >= ntrunc
+                    && existing.dp_even.is_some()
+                    && existing.dp_odd.is_some()
+                {
+                    return Ok(Arc::clone(existing));
+                }
             }
         }
 
-        let built = Arc::new(self.build_basis(ntrunc, true));
-        let mut guard = self
+        let _build_guard = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let existing_opt = {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().map(Arc::clone)
+        };
+
+        let built = match existing_opt {
+            Some(existing)
+                if existing.ntrunc >= ntrunc
+                    && existing.dp_even.is_some()
+                    && existing.dp_odd.is_some() =>
+            {
+                return Ok(existing);
+            }
+            Some(existing) if existing.ntrunc >= ntrunc => {
+                // Attach derivative tables incrementally without rebuilding or copying scalar tables.
+                let target = existing.ntrunc;
+                let (dp_even, dp_odd) = if T::IS_F64 {
+                    self.build_deriv_from_scalar(target, &existing.p_even, &existing.p_odd)
+                } else {
+                    self.build_deriv_otf(target)
+                };
+                Arc::new(ReducedBasisData {
+                    ntrunc: target,
+                    p_even: Arc::clone(&existing.p_even),
+                    p_odd: Arc::clone(&existing.p_odd),
+                    dp_even: Some(Arc::new(dp_even)),
+                    dp_odd: Some(Arc::new(dp_odd)),
+                })
+            }
+            Some(existing) => {
+                let target = ntrunc
+                    .max(existing.ntrunc.saturating_mul(2))
+                    .min(self.nlat - 1);
+                Arc::new(self.build_full_basis(target))
+            }
+            None => Arc::new(self.build_full_basis(ntrunc)),
+        };
+
+        let mut wguard = self
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(&ntrunc) {
-            if existing.dp_even.is_some() && existing.dp_odd.is_some() {
-                return Ok(Arc::clone(existing));
-            }
-        }
-        guard.insert(ntrunc, Arc::clone(&built));
+        *wguard = Some(Arc::clone(&built));
         Ok(built)
     }
 
-    /// Builds the parity-split tables for `ntrunc`, with the derivative tables when `with_deriv` is set.
+    /// Build scalar parity tables (`p_even`, `p_odd`) up to `target` in parallel across `m`.
+    fn build_scalar_basis(&self, target: usize) -> ReducedBasisData<T> {
+        let n_dim = target + 1;
+        let mmax = target + 1;
+        let imid = self.imid;
+        let imm1 = self.imm1;
+
+        let mut p_even = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+        let mut p_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
+
+        {
+            let even_blocks = p_even.split_m_blocks_mut();
+            let odd_blocks = p_odd.split_m_blocks_mut();
+            even_blocks
+                .into_par_iter()
+                .zip(odd_blocks.into_par_iter())
+                .for_each_init(
+                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                    |(state, p_row), ((m, _, pe_blk), (_, _, po_blk))| {
+                        state.init_strip(&self.geom, m, 0, imid);
+                        for n in m..=target {
+                            if n > m {
+                                state.step_to_next(&self.geom, m, n);
+                            }
+                            state.emit_p_into(p_row);
+                            let local_row = (n - m) / 2;
+                            if (n - m) % 2 == 0 {
+                                store_row_slice(pe_blk, local_row, imid, p_row);
+                            } else {
+                                store_row_slice(po_blk, local_row, imm1, p_row);
+                            }
+                        }
+                    },
+                );
+        }
+
+        ReducedBasisData {
+            ntrunc: target,
+            p_even: Arc::new(p_even),
+            p_odd: Arc::new(p_odd),
+            dp_even: None,
+            dp_odd: None,
+        }
+    }
+
+    /// Build both scalar (`p_even`, `p_odd`) and derivative (`dp_even`, `dp_odd`) parity tables
+    /// up to `target` in one parallel pass over `m`.
+    fn build_full_basis(&self, target: usize) -> ReducedBasisData<T> {
+        let n_dim = target + 1;
+        let mmax = target + 1;
+        let imid = self.imid;
+        let imm1 = self.imm1;
+
+        let mut p_even = ParityTable::allocate_zero(n_dim, mmax, imid, true);
+        let mut p_odd = ParityTable::allocate_zero(n_dim, mmax, imm1, false);
+        let mut dp_even = ParityTable::allocate_zero(n_dim, mmax, imm1, true);
+        let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
+
+        {
+            let pe_blocks = p_even.split_m_blocks_mut();
+            let po_blocks = p_odd.split_m_blocks_mut();
+            let dpe_blocks = dp_even.split_m_blocks_mut();
+            let dpo_blocks = dp_odd.split_m_blocks_mut();
+
+            pe_blocks
+                .into_par_iter()
+                .zip(po_blocks.into_par_iter())
+                .zip(dpe_blocks.into_par_iter())
+                .zip(dpo_blocks.into_par_iter())
+                .for_each_init(
+                    || {
+                        (
+                            FixedMState::new(imid),
+                            vec![0.0_f64; imid],
+                            vec![0.0_f64; imid],
+                        )
+                    },
+                    |(state, p_row, dp_row),
+                     ((((m, _, pe_blk), (_, _, po_blk)), (_, _, dpe_blk)), (_, _, dpo_blk))| {
+                        state.init_strip(&self.geom, m, 0, imid);
+                        for n in m..=target {
+                            if n > m {
+                                state.step_to_next(&self.geom, m, n);
+                            }
+                            state.emit_p_into(p_row);
+                            let local_row = (n - m) / 2;
+                            if (n - m) % 2 == 0 {
+                                store_row_slice(pe_blk, local_row, imid, p_row);
+                                if n >= 1 {
+                                    state.emit_dp_into(&self.geom, m, n, dp_row);
+                                    store_row_slice(dpe_blk, local_row, imm1, dp_row);
+                                }
+                            } else {
+                                store_row_slice(po_blk, local_row, imm1, p_row);
+                                if n >= 1 {
+                                    state.emit_dp_into(&self.geom, m, n, dp_row);
+                                    store_row_slice(dpo_blk, local_row, imid, dp_row);
+                                }
+                            }
+                        }
+                    },
+                );
+        }
+
+        ReducedBasisData {
+            ntrunc: target,
+            p_even: Arc::new(p_even),
+            p_odd: Arc::new(p_odd),
+            dp_even: Some(Arc::new(dp_even)),
+            dp_odd: Some(Arc::new(dp_odd)),
+        }
+    }
+
+    /// Compute derivative tables (`dp_even`, `dp_odd`) directly from cached `f64` scalar tables
+    /// in parallel across `m`.
     ///
-    /// Derivative relation (Fortran `reduced_gaussian_legendre_derivative_from_basis`, loop over
-    /// `n = max(1, m) .. ntrunc`):
+    /// Derivative relation (Fortran `reduced_gaussian_legendre_derivative_from_basis`):
     /// $$\frac{d\bar{P}_n^m}{d\theta} = \frac{n\cos\theta\,\bar{P}_n^m
     /// - c_{nm}\,\bar{P}_{n-1}^m}{\sin\theta}, \quad
     /// c_{nm} = \sqrt{\frac{(2n+1)(n^2-m^2)}{2n-1}},$$
     /// where the second term is absent for `n == m`.
-    ///
-    /// Fortran: reduced_gaussian_scalar.f90 / reduced_gaussian_legendre_basis and
-    /// reduced_gaussian_legendre_derivative_from_basis
-    fn build_basis(&self, ntrunc: usize, with_deriv: bool) -> ReducedBasisData<T> {
-        let mmax = ntrunc + 1;
-        let max_n_dim = ntrunc + 1;
-        // Allocate the parity tables. Row counts: P with even n-m is symmetric about the equator and needs imid rows; P with odd n-m is antisymmetric (zero on the equator) and needs imm1 rows. For the derivative the roles swap: dP/dtheta with even n-m is odd about the equator (imm1 rows), with odd n-m even (imid rows).
-        let mut p_even = ParityTable::allocate_zero(max_n_dim, mmax, self.imid, true);
-        let mut p_odd = ParityTable::allocate_zero(max_n_dim, mmax, self.imm1, false);
-
-        let mut dp_even = if with_deriv {
-            Some(ParityTable::allocate_zero(max_n_dim, mmax, self.imm1, true))
-        } else {
-            None
-        };
-        let mut dp_odd = if with_deriv {
-            Some(ParityTable::allocate_zero(
-                max_n_dim, mmax, self.imid, false,
-            ))
-        } else {
-            None
-        };
-
+    fn build_deriv_from_scalar(
+        &self,
+        target: usize,
+        p_even: &ParityTable<T>,
+        p_odd: &ParityTable<T>,
+    ) -> (ParityTable<T>, ParityTable<T>) {
+        let n_dim = target + 1;
+        let mmax = target + 1;
         let imid = self.imid;
         let imm1 = self.imm1;
-        let colats_nh = &self.colats_rad[..imid];
-        let mut dp_buf = if with_deriv {
-            vec![0.0_f64; imid]
-        } else {
-            Vec::new()
-        };
-        let cos_nh: Vec<f64> = if with_deriv {
-            colats_nh.iter().map(|&th| th.cos()).collect()
-        } else {
-            Vec::new()
-        };
-        let sin_nh = &self.sin_theta_f64[..imid];
 
-        // Stream the northern-hemisphere P_n^m rows degree by degree: for each n the callback receives the orders 0..=m_lim in `cur_p` (m-major blocks of imid rows) and the degree n-1 rows in `prev_p`, which the derivative recurrence needs.
-        stream_pbar_nh(
-            self.nlat,
-            ntrunc,
-            mmax,
-            colats_nh,
-            |n, m_lim, cur_p, prev_p| {
-                for m in 0..=m_lim {
-                    let row = &cur_p[m * imid..(m + 1) * imid];
-                    // Southern rows follow from basis(js, nm) = (-1)^(n-m) * basis(i, nm) in Fortran, so only the northern rows are stored, in the table selected by the parity of n - m.
-                    if (n - m) % 2 == 0 {
-                        p_even.set_row_from_f64(m, n, row);
-                    } else {
-                        p_odd.set_row_from_f64(m, n, row);
-                    }
+        let mut dp_even = ParityTable::allocate_zero(n_dim, mmax, imm1, true);
+        let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
 
-                    // dP/dtheta; the n = 0 function is constant, so its derivative is zero (Fortran starts at n = max(1, m)).
-                    if with_deriv && n >= 1 {
+        {
+            let dpe_blocks = dp_even.split_m_blocks_mut();
+            let dpo_blocks = dp_odd.split_m_blocks_mut();
+            let cos_th = &self.geom.cos_th;
+            let inv_sin_th = &self.geom.inv_sin_th;
+            let cot_th = &self.geom.cot_th;
+
+            dpe_blocks
+                .into_par_iter()
+                .zip(dpo_blocks.into_par_iter())
+                .for_each(|((m, _, dpe_blk), (_, _, dpo_blk))| {
+                    let pe_blk = p_even.block_for_m(m, target);
+                    let po_blk = p_odd.block_for_m(m, target);
+                    let mf = m as f64;
+                    let n_start = m.max(1);
+
+                    for n in n_start..=target {
                         let nf = n as f64;
-                        if n > m {
-                            let mf = m as f64;
-                            // coeff = sqrt((2n+1)(n^2 - m^2)/(2n-1)), Fortran `coeff`.
-                            let coeff = (((2.0 * nf + 1.0) * (nf * nf - mf * mf))
-                                / (2.0 * nf - 1.0))
-                                .sqrt();
-                            let prev_row = &prev_p[m * imid..(m + 1) * imid];
-                            for i in 0..imid {
-                                // Fortran: deriv = n*cos(theta)*basis(j,nm) - coeff*basis(j,prev_nm); dbasis(j,nm) = deriv/sin(theta).
-                                dp_buf[i] =
-                                    (nf * cos_nh[i] * row[i] - coeff * prev_row[i]) / sin_nh[i];
+                        let local_row = (n - m) / 2;
+                        if (n - m) % 2 == 0 {
+                            let pe_row = &pe_blk[local_row * imid..(local_row + 1) * imid];
+                            let dst = &mut dpe_blk[local_row * imm1..(local_row + 1) * imm1];
+                            if n == m {
+                                for i in 0..imm1 {
+                                    dst[i] = T::from_basis_f64(nf * cot_th[i] * pe_row[i].to_f64());
+                                }
+                            } else {
+                                let coeff = (((2.0 * nf + 1.0) * (nf - mf) * (nf + mf))
+                                    / (2.0 * nf - 1.0))
+                                    .sqrt();
+                                let po_prev = &po_blk[(local_row - 1) * imm1..local_row * imm1];
+                                for i in 0..imm1 {
+                                    let val = (nf * cos_th[i])
+                                        .mul_add(pe_row[i].to_f64(), -coeff * po_prev[i].to_f64())
+                                        * inv_sin_th[i];
+                                    dst[i] = T::from_basis_f64(val);
+                                }
                             }
                         } else {
-                            for i in 0..imid {
-                                // n == m: Fortran `prev_nm = 0`, so only the first term remains.
-                                dp_buf[i] = (nf * cos_nh[i] * row[i]) / sin_nh[i];
+                            let coeff = (((2.0 * nf + 1.0) * (nf - mf) * (nf + mf))
+                                / (2.0 * nf - 1.0))
+                                .sqrt();
+                            let po_row = &po_blk[local_row * imm1..(local_row + 1) * imm1];
+                            let pe_prev = &pe_blk[local_row * imid..(local_row + 1) * imid];
+                            let dst = &mut dpo_blk[local_row * imid..(local_row + 1) * imid];
+                            for i in 0..imm1 {
+                                let val = (nf * cos_th[i])
+                                    .mul_add(po_row[i].to_f64(), -coeff * pe_prev[i].to_f64())
+                                    * inv_sin_th[i];
+                                dst[i] = T::from_basis_f64(val);
                             }
-                        }
-
-                        // Even n - m: dP/dtheta is odd about the equator, keep the imm1 rows north of it. Odd n - m: keep all imid rows.
-                        if (n - m) % 2 == 0 {
-                            if let Some(ref mut dpe) = dp_even {
-                                dpe.set_row_from_f64(m, n, &dp_buf[..imm1]);
+                            if imid > imm1 {
+                                // At the equator (nlat odd), odd-parity P_n^m vanishes so only the
+                                // -c_{nm} * P_{n-1}^m / sin(theta) term contributes.
+                                dst[imm1] = T::from_basis_f64(
+                                    -coeff * pe_prev[imm1].to_f64() * inv_sin_th[imm1],
+                                );
                             }
-                        } else if let Some(ref mut dpo) = dp_odd {
-                            dpo.set_row_from_f64(m, n, &dp_buf);
                         }
                     }
-                }
-            },
-        );
-
-        ReducedBasisData {
-            ntrunc,
-            p_even,
-            p_odd,
-            dp_even,
-            dp_odd,
+                });
         }
+
+        (dp_even, dp_odd)
+    }
+
+    /// Compute derivative tables (`dp_even`, `dp_odd`) in `f64` via `FixedMState` in parallel
+    /// across `m`, used for `f32` storage to preserve full `f64` derivative precision.
+    fn build_deriv_otf(&self, target: usize) -> (ParityTable<T>, ParityTable<T>) {
+        let n_dim = target + 1;
+        let mmax = target + 1;
+        let imid = self.imid;
+        let imm1 = self.imm1;
+
+        let mut dp_even = ParityTable::allocate_zero(n_dim, mmax, imm1, true);
+        let mut dp_odd = ParityTable::allocate_zero(n_dim, mmax, imid, false);
+
+        {
+            let dpe_blocks = dp_even.split_m_blocks_mut();
+            let dpo_blocks = dp_odd.split_m_blocks_mut();
+
+            dpe_blocks
+                .into_par_iter()
+                .zip(dpo_blocks.into_par_iter())
+                .for_each_init(
+                    || (FixedMState::new(imid), vec![0.0_f64; imid]),
+                    |(state, dp_row), ((m, _, dpe_blk), (_, _, dpo_blk))| {
+                        state.init_strip(&self.geom, m, 0, imid);
+                        for n in m..=target {
+                            if n > m {
+                                state.step_to_next(&self.geom, m, n);
+                            }
+                            if n >= 1 {
+                                state.emit_dp_into(&self.geom, m, n, dp_row);
+                                let local_row = (n - m) / 2;
+                                if (n - m) % 2 == 0 {
+                                    store_row_slice(dpe_blk, local_row, imm1, dp_row);
+                                } else {
+                                    store_row_slice(dpo_blk, local_row, imid, dp_row);
+                                }
+                            }
+                        }
+                    },
+                );
+        }
+
+        (dp_even, dp_odd)
     }
 }
