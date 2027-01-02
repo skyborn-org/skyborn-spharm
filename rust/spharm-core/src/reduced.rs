@@ -87,6 +87,7 @@ use crate::engine::{
 };
 use crate::fft::{run_c2r, run_r2c, FftCache, FftPair};
 use crate::precision::ShtFloat;
+use crate::scratch::PrecisionScratchPools;
 use crate::spectral::{
     apply_invlap_batch, build_invlap_factors, nmdim_from_ntrunc, spectral_offset,
 };
@@ -185,6 +186,8 @@ pub struct ReducedEngine {
     plans_f64: OnceLock<ReducedRowPlans<f64>>,
     fft_f32: FftCache<f32>,
     fft_f64: FftCache<f64>,
+    /// Thread-safe per-precision pools of reusable tile scratch workspaces.
+    scratch: PrecisionScratchPools,
 }
 
 /// Construction, ring-offset helpers and the packed reduced-Gaussian transforms.
@@ -308,6 +311,7 @@ impl ReducedEngine {
             plans_f64: OnceLock::new(),
             fft_f32: FftCache::new(),
             fft_f64: FftCache::new(),
+            scratch: PrecisionScratchPools::new(),
         })
     }
 
@@ -440,8 +444,6 @@ impl ReducedEngine {
         if nt == 0 {
             return Ok(());
         }
-        // Fortran: `dataspec(:, :) = (0.0, 0.0)`.
-        out_spec[..nt * nmdim].fill(T::complex_zero());
 
         // Gaussian weights, parity-split Legendre tables and the ring-pair counts
         // (`imid`, `imm1`, `pair_count`) for this `ntrunc`.
@@ -471,12 +473,15 @@ impl ReducedEngine {
             let max_cols = 2 * max_tile;
             let max_fe_stride = padded_stride(imid * max_cols);
             let max_fo_stride = padded_stride(imm1 * max_cols);
-            let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
-            let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
             let max_rows = basis_data.p_even.rows_for_m(0, ntrunc).max(1);
-            let mut spec_tri = vec![T::ZERO; nmdim * max_cols];
-            let mut fft_e_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-            let mut fft_o_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
+            let mut ws = self.scratch.checkout::<T>();
+            let (f_even, f_odd, spec_tri, fft_e_ki, fft_o_ki) = ws.scalar_analysis(
+                mmax * max_fe_stride,
+                mmax * max_fo_stride,
+                nmdim * max_cols,
+                max_tile * imid * mmax,
+                max_tile * imm1 * mmax,
+            );
 
             let mut start = 0usize;
             while start < nt {
@@ -808,6 +813,7 @@ impl ReducedEngine {
                 nmdim,
                 || (),
                 |(), k, out_row| -> Result<(), String> {
+                    out_row.fill(T::complex_zero());
                     let mut real_row = vec![T::ZERO; rb.max_nlon];
                     let mut cpx_buf = vec![T::complex_zero(); rb.max_nlon / 2 + 1];
                     let mut scratch = vec![T::complex_zero(); max_r2c_scratch];
@@ -1019,8 +1025,8 @@ impl ReducedEngine {
             let max_fe_stride = padded_stride(imid * max_cols);
             let max_fo_stride = padded_stride(imm1 * max_cols);
 
-            let mut f_even = vec![T::ZERO; mmax * max_fe_stride];
-            let mut f_odd = vec![T::ZERO; mmax * max_fo_stride];
+            let mut ws = self.scratch.checkout::<T>();
+            let (f_even, f_odd) = ws.real_pair(mmax * max_fe_stride, mmax * max_fo_stride);
             let max_rows = basis_data.p_even.rows_for_m(0, ntrunc).max(1);
 
             let mut start = 0usize;
@@ -1421,11 +1427,14 @@ impl ReducedEngine {
         if nt == 0 {
             return Ok(());
         }
-        if let Some(ref mut v) = out_vrt {
-            v[..nt * nmdim].fill(T::complex_zero());
-        }
-        if let Some(ref mut d) = out_div {
-            d[..nt * nmdim].fill(T::complex_zero());
+        if mode == VectorMode::VrtOnly {
+            if let Some(ref mut d) = out_div {
+                d[..nt * nmdim].fill(T::complex_zero());
+            }
+        } else if mode == VectorMode::DivOnly {
+            if let Some(ref mut v) = out_vrt {
+                v[..nt * nmdim].fill(T::complex_zero());
+            }
         }
 
         let rb = self.basis::<T>()?;
@@ -1473,22 +1482,33 @@ impl ReducedEngine {
             let max_tile =
                 compute_tile_size_with_budget(per_field_bytes, nt, analysis_scratch_budget_bytes());
 
-            let mut u_sum_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-            let mut u_diff_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
-            let mut v_sum_ki = vec![T::complex_zero(); max_tile * imid * mmax];
-            let mut v_diff_ki = vec![T::complex_zero(); max_tile * imm1 * mmax];
-
             let max_cols = col_mult * max_tile;
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
-
-            let mut rhs_pe = vec![T::ZERO; mmax * max_imid_stride];
-            let mut rhs_dpe = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut rhs_po = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut rhs_dpo = vec![T::ZERO; mmax * max_imid_stride];
-
             let max_rows = basis_data.p_even.rows_for_m(0, ntrunc).max(1);
-            let mut spec_tri = vec![T::ZERO; nmdim * max_cols];
+
+            let mut ws = self.scratch.checkout::<T>();
+            let (
+                rhs_pe,
+                rhs_dpe,
+                rhs_po,
+                rhs_dpo,
+                spec_tri,
+                u_sum_ki,
+                u_diff_ki,
+                v_sum_ki,
+                v_diff_ki,
+            ) = ws.vector_analysis(
+                mmax * max_imid_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imid_stride,
+                nmdim * max_cols,
+                max_tile * imid * mmax,
+                max_tile * imm1 * mmax,
+                max_tile * imid * mmax,
+                max_tile * imm1 * mmax,
+            );
 
             let mut start = 0usize;
             while start < nt {
@@ -2034,7 +2054,13 @@ impl ReducedEngine {
                 start += tile;
             }
         } else {
-            // Non-symmetric fallback
+            // Non-symmetric fallback accumulates directly into `out_vrt`/`out_div`.
+            if let Some(ref mut v) = out_vrt {
+                v[..nt * nmdim].fill(T::complex_zero());
+            }
+            if let Some(ref mut d) = out_div {
+                d[..nt * nmdim].fill(T::complex_zero());
+            }
             let full_plans = plans;
             let nlat = self.nlat;
             for k in 0..nt {
@@ -2314,10 +2340,13 @@ impl ReducedEngine {
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
 
-            let mut sp_e = vec![T::ZERO; mmax * max_imid_stride];
-            let mut sp_o = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut sdp_e = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut sdp_o = vec![T::ZERO; mmax * max_imid_stride];
+            let mut ws = self.scratch.checkout::<T>();
+            let (sp_e, sp_o, sdp_e, sdp_o) = ws.real_quad(
+                mmax * max_imid_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imid_stride,
+            );
 
             let mut start = 0usize;
             while start < nt {
@@ -2974,10 +3003,13 @@ impl ReducedEngine {
             let max_imid_stride = padded_stride(imid * max_cols);
             let max_imm1_stride = padded_stride(imm1 * max_cols);
 
-            let mut sp_e = vec![T::ZERO; mmax * max_imid_stride];
-            let mut sp_o = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut sdp_e = vec![T::ZERO; mmax * max_imm1_stride];
-            let mut sdp_o = vec![T::ZERO; mmax * max_imid_stride];
+            let mut ws = self.scratch.checkout::<T>();
+            let (sp_e, sp_o, sdp_e, sdp_o) = ws.real_quad(
+                mmax * max_imid_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imm1_stride,
+                mmax * max_imid_stride,
+            );
 
             let mut start = 0usize;
             while start < nt {
@@ -3673,5 +3705,112 @@ mod tests {
         assert_eq!(grad_pair, 26_214_400);
         assert!(compute_tile_size_with_budget(grad_single, nt, MAX_SYNTHESIS_SCRATCH_BYTES) >= 16);
         assert!(compute_tile_size_with_budget(grad_pair, nt, MAX_SYNTHESIS_SCRATCH_BYTES) >= 8);
+    }
+
+    #[test]
+    fn test_reduced_analysis_tile_scratch_within_64mib_across_resolutions() {
+        use crate::engine::MAX_SCRATCH_BYTES;
+
+        for ntrunc in [127usize, 255, 511] {
+            let nlat = ntrunc + 1;
+            let imid = (nlat + 1) / 2;
+            let imm1 = nlat / 2;
+            let mmax = ntrunc + 1;
+            let nmdim = nmdim_from_ntrunc(ntrunc);
+            for elem_bytes in [std::mem::size_of::<f32>(), std::mem::size_of::<f64>()] {
+                for nt in [1usize, 8, 32] {
+                    // Scalar analysis (grdtospec): f_even, f_odd, spec_tri, fft_e_ki, fft_o_ki
+                    let scalar_pfb =
+                        scalar_analysis_per_field_bytes(mmax, imid, imm1, nmdim, elem_bytes);
+                    let scalar_tile =
+                        compute_tile_size_with_budget(scalar_pfb, nt, MAX_SCRATCH_BYTES);
+                    let s_cols = 2 * scalar_tile;
+                    let s_bytes = (mmax * padded_stride(imid * s_cols)
+                        + mmax * padded_stride(imm1 * s_cols)
+                        + nmdim * s_cols
+                        + 2 * scalar_tile * (imid + imm1) * mmax)
+                        * elem_bytes;
+                    assert!(
+                        s_bytes <= MAX_SCRATCH_BYTES,
+                        "grdtospec T{ntrunc} nt={nt} elem={elem_bytes}: {s_bytes} > {MAX_SCRATCH_BYTES}"
+                    );
+
+                    // Vector analysis (getvrtdivspec VrtDiv): 4 RHS + spec_tri + 4 complex FFT buffers
+                    let col_mult = 4usize;
+                    let vec_pfb = vector_analysis_per_field_bytes(
+                        mmax, imid, imm1, nmdim, col_mult, elem_bytes,
+                    );
+                    let vec_tile = compute_tile_size_with_budget(vec_pfb, nt, MAX_SCRATCH_BYTES);
+                    let v_cols = col_mult * vec_tile;
+                    let v_bytes = (2 * mmax * padded_stride(imid * v_cols)
+                        + 2 * mmax * padded_stride(imm1 * v_cols)
+                        + nmdim * v_cols
+                        + 4 * vec_tile * (imid + imm1) * mmax)
+                        * elem_bytes;
+                    assert!(
+                        v_bytes <= MAX_SCRATCH_BYTES,
+                        "getvrtdivspec T{ntrunc} nt={nt} elem={elem_bytes}: {v_bytes} > {MAX_SCRATCH_BYTES}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_reduced_dirty_output_buffers_symmetric_and_asymmetric() {
+        let sentinel = Complex::new(123.0_f64, -456.0_f64);
+        for pl in [vec![16, 20, 24, 20, 16], vec![16, 20, 24, 22, 18]] {
+            let engine = ReducedEngine::new(pl, 6.3712e6, "stored".to_string()).expect("engine");
+            let ntrunc = engine.nlat - 1;
+            let nmdim = nmdim_from_ntrunc(ntrunc);
+            let nt = 2usize;
+            let u: Vec<f64> = (0..nt * engine.npoints)
+                .map(|i| ((i as f64) * 0.29).sin())
+                .collect();
+            let v: Vec<f64> = (0..nt * engine.npoints)
+                .map(|i| ((i as f64) * 0.41).cos())
+                .collect();
+            let u_view = ndarray::ArrayView2::from_shape((nt, engine.npoints), &u).expect("u view");
+            let v_view = ndarray::ArrayView2::from_shape((nt, engine.npoints), &v).expect("v view");
+
+            let mut clean_s = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+            let mut dirty_s = vec![sentinel; nt * nmdim];
+            engine
+                .grdtospec(&u_view, &mut clean_s, ntrunc, false)
+                .expect("clean");
+            engine
+                .grdtospec(&u_view, &mut dirty_s, ntrunc, false)
+                .expect("dirty");
+            assert_eq!(dirty_s, clean_s);
+
+            let mut clean_v = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+            let mut clean_d = vec![Complex::new(0.0_f64, 0.0); nt * nmdim];
+            let mut dirty_v = vec![sentinel; nt * nmdim];
+            let mut dirty_d = vec![sentinel; nt * nmdim];
+            engine
+                .getvrtdivspec(
+                    &u_view,
+                    &v_view,
+                    Some(&mut clean_v),
+                    Some(&mut clean_d),
+                    ntrunc,
+                    false,
+                    VectorMode::VrtDiv,
+                )
+                .expect("clean vec");
+            engine
+                .getvrtdivspec(
+                    &u_view,
+                    &v_view,
+                    Some(&mut dirty_v),
+                    Some(&mut dirty_d),
+                    ntrunc,
+                    false,
+                    VectorMode::VrtDiv,
+                )
+                .expect("dirty vec");
+            assert_eq!(dirty_v, clean_v);
+            assert_eq!(dirty_d, clean_d);
+        }
     }
 }

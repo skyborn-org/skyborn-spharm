@@ -11,9 +11,27 @@ use spharm_math::SpharmFloat;
 
 /// Sealing module: only `f32` and `f64` can implement `ShtFloat`, so downstream crates cannot add other element types.
 pub(crate) mod sealed {
-    pub trait Sealed {}
-    impl Sealed for f32 {}
-    impl Sealed for f64 {}
+    use crate::scratch::{PrecisionScratchPools, ScratchPool};
+
+    pub trait Sealed: Sized {
+        fn select_scratch_pool(pools: &PrecisionScratchPools) -> &ScratchPool<Self>
+        where
+            Self: super::ShtFloat;
+    }
+
+    impl Sealed for f32 {
+        #[inline]
+        fn select_scratch_pool(pools: &PrecisionScratchPools) -> &ScratchPool<Self> {
+            &pools.f32_pool
+        }
+    }
+
+    impl Sealed for f64 {
+        #[inline]
+        fn select_scratch_pool(pools: &PrecisionScratchPools) -> &ScratchPool<Self> {
+            &pools.f64_pool
+        }
+    }
 }
 
 /// Real scalar type (`f32` or `f64`) over which all spherical-harmonic kernels are generic.

@@ -21,6 +21,7 @@ pub mod fft;
 pub(crate) mod otf_engine;
 pub mod precision;
 pub mod reduced;
+pub(crate) mod scratch;
 pub mod spectral;
 
 use std::f64::consts::FRAC_PI_2;

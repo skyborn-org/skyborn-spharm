@@ -1267,6 +1267,16 @@ impl FullGridEngine {
         if let Some(err) = first_err {
             return Err(err);
         }
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
+        if m_active_len < nmdim {
+            for out_row in out_spec[..nt * nmdim].chunks_mut(nmdim) {
+                out_row[m_active_len..nmdim].fill(T::complex_zero());
+            }
+        }
         Ok(())
     }
 
@@ -2391,6 +2401,11 @@ impl FullGridEngine {
         }
 
         // Apply n_factors[n] scaling and (n == 0 || (n == nlat - 1 && m % 2 == 0)) zeroing once.
+        let m_active_len = if mmax == 0 {
+            0
+        } else {
+            spectral_offset(mmax, ntrunc)
+        };
         let scale_field = |row: &mut [Complex<T>], negate: bool| {
             for m in 0..mmax {
                 let m_base = spectral_offset(m, ntrunc);
@@ -2405,6 +2420,9 @@ impl FullGridEngine {
                         *val = Complex::new(nf * val.re, nf * val.im);
                     }
                 }
+            }
+            if m_active_len < nmdim {
+                row[m_active_len..nmdim].fill(T::complex_zero());
             }
         };
 
